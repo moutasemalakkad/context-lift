@@ -321,8 +321,18 @@ usage. It does not extract a BI tool's existing definitions.
 **The caveat.** Looker's demo project is small and 0% described. A large
 enterprise Looker project maintained by analysts for years may carry a high
 description share, and this round says nothing about that case. The claim is
-conditional on the description share — which is exactly what makes it usable,
+conditional on the description share, which is exactly what makes it usable,
 because that share costs one free command to measure before anyone pays.
+
+**Legacy 2022 schema mismatch (noted 2026-12-02).** Looker's 2022-02-09
+commit (`88d68c3`) also targets an older schema where the `orders` table keys
+on `orders.id` (and includes derived fields `is_first_purchase` and
+`order_profit`), whereas BigQuery's `bigquery-public-data.thelook_ecommerce.orders`
+uses `orders.order_id`. `examples/thelook/lookml-arm/rules/00-from-lookml.md`
+therefore hands the agent `order_items.order_id = orders.id` and `COUNT(id)`
+on `orders`, which confounds the `+2.0 points, NOT PROVEN (p = 0.6875)`
+outcome and the two broken questions (`tl018`, `ta002`) with a stale 2022
+schema mismatch alongside the 0 of 9 description share.
 
 **What to do with it.** Run `contextlift semantic --lookml` on the project first
 and read the description share. If it is near zero, the extraction is worth
@@ -361,9 +371,12 @@ paired ablation on 1350 observations (450 questions x 3 reps, execution accuracy
 ```
 
 Read the arm names carefully: *without context* is the blob and *with context*
-is the selection, so the negative sign means the blob won. It won by 1.6
-points, which at 450 questions this set cannot resolve — it can only prove a
-change above about 5 points.
+is the selection, so the negative sign means the blob won. Note on levels: the
+v0.1.0 `ablate` output above printed the per-answer rate difference (-1.6
+points across 1,350 answers) beside the per-question 95% interval `[-5.6, +1.1]`.
+The matched per-question lift from `fixed 25 / broke 35 of 450 questions` is
+**-2.2 points**, which at 450 questions this set still cannot resolve (it can
+only prove a change above about 5 points).
 
 **One database moved enough to call.** Toxicology:
 
@@ -374,9 +387,11 @@ change above about 5 points.
   ruling          : REAL LOSS
 ```
 
-Nineteen questions that the blob answered correctly were broken by receiving
-their own evidence sentence and nothing else. Not by receiving *less* useful
-text — by receiving *only* the useful text.
+At the question level (`fixed 7 / broke 19 of 139`), the matched per-question
+lift is **-8.6 points** `[-15.7, -1.6]` (v0.1.0 printed per-answer -7.7%
+above). Nineteen questions that the blob answered correctly were broken by
+receiving their own evidence sentence and nothing else. Not by receiving
+*less* useful text, by receiving *only* the useful text.
 
 **What this does not establish.** It does not say retrieval is useless. It says
 that on three BIRD databases, with a 22 KB blob that fits comfortably in the
@@ -426,12 +441,16 @@ carcinogenic molecules. The mistake is `label` in the SELECT list. Counted
 anywhere in the statement the arms are 205 against 182 and there is nothing to
 see.
 
-**The competing explanation was tested and lost.** If the blob's advantage were
-breadth — the value you need being spread across several sentences — then the
-broken questions would be ones whose values appear nowhere else. Of the 19
-broken questions, **0** name a value that appears in no other sentence. That
-explanation is refuted. Over-salience is not thereby proven; it is what
-survives.
+**The competing breadth explanation (WITHDRAWN 2026-12-02).** An earlier
+version of this section claimed that of the 19 broken questions, 0 named a
+value appearing in no other sentence and called breadth refuted. That check in
+`scripts/salience_counts.py` had inverted logic: it extracted quoted literals
+from the question's own evidence sentence (`mine`) and checked
+`elsewhere == 0`, instead of checking whether literals required by `gold_sql`
+were absent from `mine` and present in another sentence of the blob. The script
+has been fixed in v0.2.0, and the "0 of 19 refutes breadth" claim is withdrawn
+until the fixed script is re-run on the raw toxicology work directory. Over-salience
+remains directional and unproven, and cross-sentence breadth is not refuted.
 
 **This number has a correction attached.** While the session was running the
 same effect was counted by eye as 37 select-list mentions against 9, and a
@@ -464,6 +483,14 @@ The guess at why, and it is a guess: the model can write valid SQL from the
 schema alone, so "not enough information" is not a state it recognises. It does
 not need the context to produce an answer. It needs the context to produce the
 *right* answer, and it cannot tell those apart from the inside.
+
+**Missing positive control (noted 2026-12-02).** This run included no positive
+control: no questions had required tables, columns, or business definitions
+deliberately stripped so that `INSUFFICIENT` was the known right answer.
+Without a positive control proving the model and prompt reliably emit
+`INSUFFICIENT` when context is genuinely missing, a 1.4% escalation rate
+cannot distinguish refusal to escalate from an unresponsive prompt protocol or
+from selected sentences that already sufficed on most questions.
 
 **An honest gap.** Both arms were given the same `--out` path, so the second
 run overwrote the first. The strict arm survives on disk. The soft arm's rate
@@ -542,14 +569,19 @@ paired ablation on 1350 observations (450 questions x 3 reps, execution accuracy
     p = 0.3075   not significant at 0.05
 ```
 
-Per database: toxicology +1.0 (p = 0.5488), card_games +1.6 (p = 0.2891),
-thrombosis_prediction −0.9 (p = 1.0000). Repairing 40 wrong literals bought
-six tenths of a point, and toxicology — the database with 26 of the 40 —
-moved least of the two that moved at all.
+At the question level (`fixed 15 / broke 9 of 450`), the matched per-question
+lift is **+1.3 points** `[-0.8, +3.5]` (v0.1.0 printed the per-answer rate
+difference +0.6% above). Per database (per-answer rates in the v0.1.0 log):
+toxicology +1.0 (question-level +2.2 from 7 fixed / 4 broke of 139, p = 0.5488),
+card_games +1.6 (question-level +2.4 from 6 fixed / 2 broke of 168, p = 0.2891),
+thrombosis_prediction -0.9 (question-level -0.7 from 2 fixed / 3 broke of 143,
+p = 1.0000). Repairing 40 wrong literals did not clear significance on any
+database, and toxicology, the database with 26 of the 40, moved +1.0 per
+answer against its +2 kill threshold.
 
-**The arm did its job by failing.** The typo is not why toxicology lost 7.7
-points, so over-salience survives by elimination. An arm designed to kill a
-hypothesis, which then does not, is worth more than one designed to confirm it.
+**The arm did its job by failing.** The typo is not why toxicology lost points
+under selection. An arm designed to kill a hypothesis, which then does not, is
+worth more than one designed to confirm it.
 
 **Keep the tool anyway, at a lower rank.** The repair is free, runs offline,
 and found two distinct defect classes: whitespace in toxicology
@@ -625,12 +657,13 @@ The control held: −17.0 points [−21.5, −13.1], **92 questions broken again
 14 fixed**, p = 0.0000. The two ends of the table agree. What did not survive
 is the ordering of the middle.
 
-**A withdrawal, and it was mine.** At one repetition `irrelevant-context` —
-five extra sentences naming columns no question uses — was the *worst* of the
-four realistic defects at −2.9, and this file said it was closer to the −24.3
-distractor result than Practice 15 predicts, calling it a lead worth
-following. At three repetitions it is the **least** harmful of the four, at
-−0.3 with an interval reaching +3.8. The lead is withdrawn.
+**A withdrawal, and it was mine.** At one repetition `irrelevant-context`
+(five extra sentences naming columns no question uses) was the *worst* of the
+four realistic defects at -2.9, and this file said it was closer to the -24.3
+distractor result (which is itself now withdrawn below) than Practice 15
+predicts, calling it a lead worth following. At three repetitions it is the
+**least** harmful of the four, at -0.3 with an interval reaching +3.8. The lead
+is withdrawn.
 
 It was one sample of a quantity whose interval already spanned six points.
 At 450 questions the four realistic defects are not distinguishable from each
@@ -646,15 +679,42 @@ the +0.2% on `unknown-column` would need **more than 5,000 questions**. A
 defect costing nothing on a clean schema may cost a great deal on a
 900-dataset estate where the wrong table is expensive.
 
-## The 22 worked examples were costing 27 points, 2026-09-14
+## The 22 worked examples were costing 27 points, 2026-09-14 (WITHDRAWN)
 
-Run it: `make classes-thelook PROJECT=<project>`. Evidence:
+**WITHDRAWN 2026-12-02 (v0.2.0).** The -27.0 points `[-37.8, -16.2]` worked-examples
+penalty, the earlier -24.3 points `[-34.8, -13.9]` worked-examples penalty
+quoted in `docs/PRACTICES.md` (Practice 13) and `docs/ONBOARDING.md`, and the
+cost-per-correct halving from `$0.0004` to `$0.0002` below are all **invalid**
+and withdrawn until re-measured live against BigQuery and the Conversational
+Analytics API with the fixed `_cmd_classes`.
+
+**What broke.** In `src/context_lift/cli.py`, `_cmd_classes` scored raw
+`CaApiRunner` responses without applying `_lookups()` (which `round.py` uses
+to handle stored-example `matchedQuery` hits where `pred_sql` is `None` and
+`matched_example` is set). Without `_lookups()`, `_cmd_classes` graded 22 CA
+API `matchedQuery` hits in the full arm as `0/22` `PRED_ERROR`. Removing the
+22 worked examples in `minus examples` stopped those `matchedQuery` hits so
+the agent generated SQL normally instead, creating the artificial 39% to 66%
+jump (-27.0 points, 21 fixed and 1 broke) and artificially inflating the full
+arm's cost per correct answer from `$0.0002` to `$0.0004` by shrinking its
+denominator of correct answers.
+
+The original section and verbatim output from
+[`docs/evidence/classes-thelook-cost.txt`](evidence/classes-thelook-cost.txt)
+are preserved below strictly as an archived record of the withdrawn claim,
+matching the retraction standard in `docs/METHODOLOGY.md` section 4.
+
+---
+
+### Archived withdrawn text (2026-09-14)
+
+Run it (re-run required with fixed `_cmd_classes`): `make classes-thelook PROJECT=<project>`. Evidence:
 [`docs/evidence/classes-thelook-cost.txt`](evidence/classes-thelook-cost.txt).
 
 Every result above measures whether authored context helps *in total*. This
-one asks a narrower question: **which class of it is doing the work?** One arm
-carries all four classes. Four more each remove exactly one class and change
-nothing else — same 74 questions, same schema, same model.
+one asked a narrower question: **which class of it is doing the work?** One arm
+carried all four classes. Four more each removed exactly one class and changed
+nothing else: same 74 questions, same schema, same model.
 
 ```
 what each class is worth, on 74 working question(s):
@@ -664,15 +724,15 @@ what each class is worth, on 74 working question(s):
   rules                      +5.4 points [-5.1, +15.9]  34% without it against 39% with, 6 fixed 10 broke, 50 item(s)  not shown either way
 ```
 
-A negative number means the arm scored **better without that class**. The
-worked examples were not helping. They were costing 27 points: 66% against
-39%, 21 questions fixed by their removal against 1 broken, and an interval
-that does not reach zero. On 74 questions the floor is about 12 points
-(`power.smallest_resolvable(74)`), so this is the only one of the four rows
-that clears its own floor. The other three are reported as *not shown either
-way*, which is not the same as costing nothing.
+A negative number means the arm scored **better without that class**. Under
+the buggy v0.1.0 `_cmd_classes`, the output read as if the 22 worked examples
+were costing 27 points (66% against 39%, 21 fixed against 1 broken) and
+cleared the 12-point power floor (`power.smallest_resolvable(74)`), while the
+other three rows read *not shown either way* (which is not the same as costing
+nothing). Because the full arm's 22 `matchedQuery` hits were graded as 0/22
+`PRED_ERROR`, that conclusion does not stand.
 
-**Then the cost side, and the two axes disagree.**
+**The archived cost block (also invalidated by the misgraded denominator):**
 
 ```
   cost: $0.0361 of query bill across 370 answer(s)
@@ -680,25 +740,20 @@ way*, which is not the same as costing nothing.
     minus examples $0.0113  $0.0002/answer  $0.0002/correct answer
 ```
 
-Removing the examples **raised** the query bill, $0.0107 to $0.0113, and at
-the same time **halved** the cost per correct answer, $0.0004 to $0.0002. The
-arm scanned more data and got far more right, so per useful answer it came out
-twice as cheap. Cost per answer alone calls that arm more expensive. Cost per
-correct alone hides that it scanned more. This is the run that made the tool
-print both.
+In the archived output, removing examples **raised** the query bill ($0.0107
+to $0.0113) while appearing to have **halved** the cost per correct answer
+($0.0004 to $0.0002). Cost per answer alone calls that arm more expensive; cost
+per correct alone hides that it scanned more. That general reporting principle
+(printing both axes) remains sound, while the `$0.0004` to `$0.0002` doubling
+itself was an artifact of grading 22 `matchedQuery` hits as `PRED_ERROR` in the
+full arm and is withdrawn.
 
-**Why this is the most useful number in the file.** The whole framework has
-been answering "did the context help". A NOT PROVEN on a whole spec leaves
-nowhere to go. A 27-point loss attributed to one of four classes is an
-instruction: the next round drops the examples. And the cheapest test is
-narrower still — remove a single example and re-run, which is what the tool
-prints underneath.
-
-**What this does not establish.** It is not a claim about worked examples.
-It is a claim about *these 22* on *this seven-table schema* with *this model*,
-and the established distractor result runs the other way — a worked example
-handed to the wrong question costs 24.3 points, which is a reason a *bank* of
-22 could hurt while a well-matched example helps. One model, one public
-dataset, one repetition per arm. The dollar figures are warehouse query bill
-only; model calls are billed separately on the run's own `spent:` line, and
-neither line is the whole bill.
+**What this does not establish.** Even before the `_lookups()` bug was found,
+this run was one model, one seven-table public dataset, and one repetition per
+arm, so it is not a claim about worked examples in general (and the earlier
+-24.3 points distractor figure came from the same buggy `_cmd_classes` path
+and is likewise withdrawn). The dollar figures are warehouse query bill only;
+model calls are billed separately on the run's own `spent:` line, and neither
+line is the whole bill. Re-running `make classes-thelook PROJECT=<project>`
+with the fixed `_cmd_classes` is required before publishing new class-level
+numbers.

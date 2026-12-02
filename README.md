@@ -13,7 +13,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/results-dark.svg">
-  <img alt="Accuracy gain from written business context across four measured runs, with 95% paired intervals. Three runs on context people wrote gain between 9.7 and 30.8 points. The same kind of metadata read out of a BI tool by machine gains 2.0 points and is NOT PROVEN." src="docs/assets/results-light.svg" width="780">
+  <img alt="Accuracy gain from written business context across three measured runs, with 95% paired intervals. All three runs on context people wrote gain between 10.1 and 30.8 points per question." src="docs/assets/results-light.svg" width="780">
 </picture>
 
 <i>Every run this project has measured. Prose a person wrote pays, every time.<br/>
@@ -87,25 +87,33 @@ tool working, not failing.
 
 | where the context came from | questions | lift | ruling |
 |---|---|---|---|
-| BIRD evidence sentences, 3 databases — `make example-bird` | 39 | 30.8% → 61.5%, **+30.8** | REAL GAIN, p=0.0075 |
-| BIRD evidence sentences, 11 databases — `make example-bird-enterprise` | 65 | **+18.5** [+6.5, +30.4] | REAL GAIN, p=0.0044 |
-| rules written by hand, 97-table warehouse — [`examples/beaver`](examples/beaver) | 69 | 5.3% → 15.0%, **+9.7** [+2.0, +18.3] | REAL GAIN, p=0.0391 |
+| BIRD evidence sentences, 3 databases (`make example-bird`; K=1, no holdout split) | 39 | 30.8% to 61.5%, **+30.8** [+11.8, +49.8] | REAL GAIN, p=0.0075 |
+| BIRD evidence sentences, 11 databases (`make example-bird-enterprise`; 25.4% selective coverage, oracle table routing) | 65 | **+18.5** [+6.5, +30.4] | REAL GAIN, p=0.0044 |
+| verified-query worked examples, 97-table warehouse ([`examples/beaver`](examples/beaver); hand-written rules scored -0.7 on working set) | 69 | **+10.1** [+2.0, +18.3] | REAL GAIN, p=0.0391 |
 
-Every lift above is **per question**, with its 95% paired interval. Answering
-one question three times gives three answers, not three independent facts, so
-a per-answer figure has a larger denominator and a narrower interval. The two
-levels are not interchangeable, so this table uses one of them throughout.
+Every lift above is **per question** (`100*(fixed - broke)/n`), with its 95%
+paired interval. Answering one question three times gives three answers, not
+three independent facts, so a per-answer figure has a larger denominator and a
+narrower interval (on BEAVER, per-answer accuracy moved from 5.3% to 15.0%,
++9.7 points over 207 answers; per question, 8 fixed and 1 broke of 69 is +10.1
+points). The two levels are not interchangeable, so this table uses per-question
+figures throughout. Note the boundary conditions printed in each row:
+`example-bird` is a single repetition (K=1) with no holdout split,
+`example-bird-enterprise` covers 25.4% of the fresh holdout (65 of 256
+questions) under oracle table routing, and BEAVER's gain came from
+verified-query worked examples after hand-written rules measured -0.7 points.
 
 Each row lives in [`docs/assets/results.json`](docs/assets/results.json) and
 names the committed file its numbers come from, plus the test that pins that
 file. `tests/test_results_chart.py` re-reads every source and fails if a row
-and its source disagree, so the chart cannot drift from the data. Two larger
-rows are described in [docs/CASE_STUDY.md](docs/CASE_STUDY.md) rather than
-drawn here: a 596-question warehouse holdout, the same 11-database study read
-per answer instead of per question, and a round on a BI model whose metrics
-carried no written descriptions.
+and its source disagree, or if a question-level lift diverges from
+`100*(fixed - broke)/n`, so the chart cannot drift from the data. Larger
+uncommitted or null rows are described in [docs/CASE_STUDY.md](docs/CASE_STUDY.md)
+rather than drawn here: a 596-question warehouse holdout, the same 11-database
+study read per answer instead of per question, and a round on a BI model whose
+metrics carried no written descriptions.
 
-That last one answers the question every customer asks first — *can't you just
+That last one answers the question every customer asks first: *can't you just
 read my BI tool?* The answer turns on one number, the share of metrics with a
 description, and `contextlift semantic --lookml <repo>` prints it for free
 before anyone spends anything.
@@ -113,19 +121,20 @@ before anyone spends anything.
 ## Four results that changed what we build
 
 The table above is the tool agreeing with the plan. These four did not, and
-each one redirected a round. Every row links the committed run output it was
+each one redirected a round (the first has since been withdrawn after finding a
+scoring bug in `_cmd_classes`). Every row links the committed run output it was
 read from.
 
 | measured | result |
 |---|---|
-| 22 worked examples, one class removed at a time — [run output](docs/evidence/classes-thelook-cost.txt) | **-27.0 points** [-37.8, -16.2]. 66% without them against 39% with. Deleting them fixed 21 questions and broke 1 |
-| oracle retrieval against sending the whole 22 KB blob, 450 BIRD questions × 3 reps — [run output](docs/evidence/blob-vs-selection.txt) | the blob won. -1.6 overall, NOT PROVEN. On Toxicology alone **-7.7 points** [-15.7, -1.6], p = 0.0290, **REAL LOSS**. 19 questions broken by receiving only their own evidence sentence |
-| a BI model's metric definitions, read out by machine — [run output](examples/thelook/lookml-arm/round-2026-09-12.txt) | 0 of 9 metrics carried a written description. **+2.0 points**, p=0.6875, NOT PROVEN, and 2 questions that were right without it came back wrong |
-| Self-Route: send less and let the model ask for more — [run output](docs/evidence/self-route.txt) | **2 of 139 questions escalated, 1.4%**. A firmer instruction did not raise the rate, so there is no escalation to price |
+| 22 worked examples, one class removed at a time ([run output](docs/evidence/classes-thelook-cost.txt)) | **WITHDRAWN 2026-12-02.** Previously published as -27.0 points [-37.8, -16.2] (66% without them against 39% with, 21 fixed and 1 broke), -24.3 points in an earlier run, and a cost-per-correct drop from $0.0004 to $0.0002. `_cmd_classes` omitted `_lookups()` and graded 22 CA API `matchedQuery` hits as 0/22 `PRED_ERROR`, invalidating those figures until re-measured live with the fixed `_cmd_classes`. |
+| oracle retrieval against sending the whole 22 KB blob, 450 BIRD questions x 3 reps ([run output](docs/evidence/blob-vs-selection.txt)) | the blob won. **-2.2 points** per question overall (25 fixed / 35 broke of 450, [-5.6, +1.1], NOT PROVEN; v0.1.0 printed per-answer -1.6%). On Toxicology alone **-8.6 points** per question (7 fixed / 19 broke of 139, [-15.7, -1.6], p = 0.0290, **REAL LOSS**; per-answer -7.7%). 19 questions broken by receiving only their own evidence sentence. |
+| a BI model's metric definitions, read out by machine ([run output](examples/thelook/lookml-arm/round-2026-09-12.txt)) | 0 of 9 metrics carried a written description. **+2.0 points**, p=0.6875, NOT PROVEN, and 2 questions that were right without it came back wrong. Caveat: the 2022 LookML source also has a legacy schema mismatch (`orders.id` in `examples/thelook/lookml-arm/rules/00-from-lookml.md` vs `orders.order_id` on BigQuery). |
+| Self-Route: send less and let the model ask for more ([run output](docs/evidence/self-route.txt)) | **2 of 139 questions escalated, 1.4%**. A firmer instruction did not raise the rate, so there is no escalation to price. Caveat: no positive control (questions with required context deliberately stripped) was included to verify the model triggers `INSUFFICIENT`. |
 
-Each row is one schema, one model, one run. The first is not a finding about
-worked examples; it is a finding about those 22 on that seven-table schema, and
-a well-matched example measured the other way. Every section in
+Each row is one schema, one model, one run. Row 1 is retained as an explicit
+retraction rather than deleted silently, matching the withdrawal rule in
+[docs/METHODOLOGY.md](docs/METHODOLOGY.md) section 4. Every section in
 [docs/CASE_STUDY.md](docs/CASE_STUDY.md) ends by stating what it does not
 establish.
 

@@ -128,3 +128,12 @@ def test_the_limits_are_stated_including_the_power_floor(text):
     assert "does not generalise to an estate" in flat
     assert "does not say worked examples are bad" in flat, (
         "one schema's 22 examples are not a claim about worked examples")
+
+
+def test_the_retraction_notice_is_present_for_the_lookups_bug(text):
+    """CR-1: the archived evidence file must open with the WITHDRAWN banner
+    explaining the _cmd_classes missing _lookups() defect."""
+    head = " ".join(text[:1500].split())
+    for token in ("WITHDRAWN", "_cmd_classes", "_lookups()", "matchedQuery",
+                  "0/22", "PRED_ERROR", "-27.0", "-24.3", "$0.0004", "$0.0002"):
+        assert token in head, f"retraction banner missing {token!r}"

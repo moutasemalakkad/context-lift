@@ -50,7 +50,7 @@ Issues = "https://github.com/moutasemalakkad/context-lift/issues"
 [project.optional-dependencies]
 # Cloud / LLM backends live behind extras so the fast path stays stdlib-only.
 bigquery = ["google-cloud-bigquery>=3.0"]
-# <3.0.0: 3.x changes function calling on generate_content, which chat.py drives by hand.
+# <3.0.0: pin google-genai below 3.x to keep the tested generate_content API stable.
 gemini = ["google-genai>=1.0,<3.0.0"]
 lookml = ["lkml>=1.3.7"]
 # The third warehouse. No server to stand up, installs in milliseconds, and

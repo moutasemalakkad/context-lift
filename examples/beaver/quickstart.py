@@ -16,8 +16,9 @@ def load_result(path: pathlib.Path = HERE / "result.json") -> dict:
         "sampled", "gate_clean", "gate_flagged", "working", "reserved",
         "paired_questions", "paired_answers", "baseline_correct",
         "treatment_correct", "baseline_percent", "treatment_percent",
-        "lift_points", "lift_ci_points", "question_fixed", "question_broke",
-        "broken_ids", "mcnemar_p", "verdict", "template_twins_banned",
+        "answer_lift_points", "question_lift_points", "lift_ci_points",
+        "question_fixed", "question_broke", "broken_ids", "mcnemar_p",
+        "verdict", "template_twins_banned",
     }
     missing = required - result.keys()
     if missing:
@@ -34,10 +35,16 @@ def load_result(path: pathlib.Path = HERE / "result.json") -> dict:
         raise ValueError("baseline percentage does not match its counts")
     if round(treatment, 1) != result["treatment_percent"]:
         raise ValueError("treatment percentage does not match its counts")
-    if round(treatment - baseline, 1) != result["lift_points"]:
-        raise ValueError("lift does not match the arm counts")
+    if round(treatment - baseline, 1) != result["answer_lift_points"]:
+        raise ValueError("answer lift does not match the arm counts")
     if len(result["broken_ids"]) != result["question_broke"]:
         raise ValueError("broken ids do not match the regression count")
+    question_lift = (
+        100 * (result["question_fixed"] - result["question_broke"])
+        / result["paired_questions"]
+    )
+    if round(question_lift, 1) != result["question_lift_points"]:
+        raise ValueError("question lift does not match fixed minus broke")
     return result
 
 
@@ -55,7 +62,8 @@ def render(r: dict) -> str:
    verified examples: {r['examples_working_lift_points']:+.1f} points on the working set (selected)
 
 3  CASH THE CLAIM ON UNSEEN QUESTIONS
-   {r['baseline_percent']:.1f}%  ->  {r['treatment_percent']:.1f}%   ({r['lift_points']:+.1f} points, 95% CI {lo:+.1f} to {hi:+.1f})
+   {r['baseline_percent']:.1f}%  ->  {r['treatment_percent']:.1f}%  (per answer: {r['answer_lift_points']:+.1f} points over {r['paired_answers']} answers)
+   {r['question_lift_points']:+.1f} points per question (95% paired CI {lo:+.1f} to {hi:+.1f}) over {r['paired_questions']} questions
    {r['verdict']} (McNemar p={r['mcnemar_p']:.4f}): {r['question_fixed']} fixed, {r['question_broke']} broke ({broken})
 
 GUARDRAILS THAT CHANGE THE MEANING

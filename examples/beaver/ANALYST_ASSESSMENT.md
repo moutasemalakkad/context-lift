@@ -111,11 +111,12 @@ verified-query arm before the outer holdout was touched.
 For the one final holdout reading, `curate-examples` rebuilt the bank from all
 195 working questions and banned **3 template twins**. One question was removed
 from both arms because its execution was unpaired, and another was excluded in
-both arms, leaving **69 paired questions (207 answers)**. Schema-only accuracy
-was **5.3% [3.0%, 9.3%]**; verified-query examples reached **15.0% [10.8%,
-20.5%]**. The lift was **+9.7 points [2.0, 18.3]**. At question level the bank
-fixed 8 and broke 1 (`dw_247`), with `p = 0.0391`: the ruling is **REAL GAIN**,
-but it is not a clean win because context broke a question. At answer level it
+both arms, leaving **69 paired questions (207 answers)**. Per-answer schema-only
+accuracy was **5.3% [3.0%, 9.3%]**; verified-query examples reached **15.0%
+[10.8%, 20.5%]** (+9.7 points per answer). At question level the bank fixed 8
+and broke 1 (`dw_247`), a **+10.1-point question-level lift [+2.0, +18.3]** with
+`p = 0.0391`: the ruling is **REAL GAIN**, but it is not a clean win because
+context broke a question. At answer level it
 fixed 25 and broke 5; `dw_2481` and `dw_3806` were unstable rather than stable
 question-level regressions.
 

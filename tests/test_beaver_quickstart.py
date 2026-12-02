@@ -1,5 +1,6 @@
 import copy
 import importlib.util
+import json
 import pathlib
 
 import pytest
@@ -17,7 +18,8 @@ def test_committed_receipt_is_consistent_and_renders_the_decision():
     output = quickstart.render(result)
 
     assert "5.3%  ->  15.0%" in output
-    assert "+9.7 points, 95% CI +2.0 to +18.3" in output
+    assert "per answer: +9.7 points over 207 answers" in output
+    assert "+10.1 points per question (95% paired CI +2.0 to +18.3) over 69 questions" in output
     assert "REAL GAIN (McNemar p=0.0391): 8 fixed, 1 broke (dw_247)" in output
     assert "3 template twins banned" in output
     assert "not a clean win" in output
@@ -31,7 +33,8 @@ def test_committed_receipt_is_consistent_and_renders_the_decision():
         ("paired_answers", 206, "three repetitions"),
         ("baseline_percent", 9.9, "baseline percentage"),
         ("treatment_percent", 9.9, "treatment percentage"),
-        ("lift_points", 9.9, "lift"),
+        ("answer_lift_points", 9.9, "answer lift"),
+        ("question_lift_points", 9.7, "question lift"),
         ("question_broke", 2, "broken ids"),
     ],
 )
@@ -39,7 +42,6 @@ def test_receipt_reader_refuses_inconsistent_summaries(tmp_path, field, value, m
     result = copy.deepcopy(quickstart.load_result())
     result[field] = value
     path = tmp_path / "result.json"
-    import json
     path.write_text(json.dumps(result), encoding="utf-8")
 
     with pytest.raises(ValueError, match=message):

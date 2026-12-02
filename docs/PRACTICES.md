@@ -65,7 +65,7 @@ Six of 43. Five paid rounds measured the wrong context.
 supposed to help?* Then mine the datasets that writing covers.
 
 ```
-uv run python scripts/doc_coverage.py candidates.csv golds.csv
+uv run python scripts/doc_coverage.py --manifest catalog/in_scope.yaml candidates.csv golds.csv
 ```
 
 A second thing that check finds, and it is worth taking to the customer: the
@@ -109,7 +109,7 @@ enterprise warehouse:**
 Had the context been as good as the example bank that scored `p < 0.0001`, a
 29-question reserved half had a 2.5% chance of saying so.
 
-**Do this.** Nothing, it is automatic — `contextlift round` refuses now. To see
+**Do this.** Nothing, it is automatic: `contextlift round` refuses now. To see
 the numbers for a set you are planning:
 
 ```
@@ -117,7 +117,9 @@ uv run python scripts/resolvable_lift.py
 contextlift round --target-lift 50 ...    # if you really expect 50 points
 ```
 
-`--force` runs anyway and prints `FORCED` on the page.
+Pass `--target-lift POINTS` to declare a larger expected effect instead of the
+6.9-point default, or add more held-out questions so the set clears the
+six-disagreement floor.
 
 ---
 
@@ -366,68 +368,58 @@ several weeks nobody did.
 
 ---
 
-## 13. An example handed to the wrong question is a distractor, measured
+## 13. Unrouted worked examples: measurement withdrawn pending live re-run
 
-**Measured 2026-09-12 by direct ablation**, which is why it overrides the
-inference it replaces. `contextlift classes --spec examples/thelook/spec
---golds examples/thelook/golds.csv --run`: one class removed per arm, 74
-working questions, 370 model calls.
+**WITHDRAWN 2026-12-02 (v0.2.0).** This section previously reported a
+`-24.3 points [-34.8, -13.9]` worked-examples penalty (66% without examples vs
+42% with, 19 fixed and 1 broke) from `contextlift classes --spec
+examples/thelook/spec --golds examples/thelook/golds.csv --run`, and a follow-up
+run in `docs/CASE_STUDY.md` (`docs/evidence/classes-thelook-cost.txt`) reported
+`-27.0 points [-37.8, -16.2]` and a cost-per-correct halving from `$0.0004` to
+`$0.0002`. **Both figures and the cost-per-correct doubling are invalid and
+withdrawn.**
 
-```
-  examples              -24.3 points [-34.8, -13.9]   66% without it vs 42% with
-                                                       19 fixed, 1 broke
-  rules                 +12.2 points [+3.0, +21.3]     30% without vs 42% with
-                                                       2 fixed, 11 broke
-  terms                  +1.4 points [-5.6, +8.4]      not shown either way
-  authored descriptions  -0.0 points [-6.5, +6.5]      not shown either way
-```
+**What broke.** `_cmd_classes` in `src/context_lift/cli.py` scored raw
+`CaApiRunner` responses without applying `_lookups()`, which `round.py` uses
+to handle Conversational Analytics API `matchedQuery` hits (`pred_sql=None`,
+`matched_example` set). Because `_lookups()` was missing, `_cmd_classes` graded
+22 CA API `matchedQuery` hits in the full arm as `0/22` `PRED_ERROR`. Removing
+the 22 worked examples stopped those `matchedQuery` hits, creating the
+artificial 24 to 27 point penalty and halving the full arm's cost per correct
+answer. The other rows from that same pre-fix `classes` table (`rules +12.2`,
+`terms +1.4`, `authored descriptions -0.0`) shared that buggy full arm and
+likewise await live re-measurement with the fixed `_cmd_classes`.
 
-The full arm scored 42% against 39.2% on the committed round two days
-earlier, so this reproduces rather than drifts.
+**What still holds from unaffected measurements and literature.**
 
-**It does not say examples are bad.** On a 596-question benchmark a
-leak-checked example bank measured **+6.9** (`docs/CASE_STUDY.md`). The
-difference is hit rate:
+- On the 596-question BEAVER holdout (scored via `generate` and `ablate`, not
+  `classes` or CA API), a leak-checked, retrieved worked-example bank measured
+  **+6.9 points** (`p < 0.0001`, `docs/CASE_STUDY.md`), and on the committed
+  69-question seed-77 holdout (`examples/beaver/result.json`) verified-query
+  examples measured **+10.1 points per question** `[+2.0, +18.3]` (`p = 0.0391`).
+- In the published LLM literature, irrelevant or distracting context degrades
+  model accuracy: Shi et al. (ICML 2023, https://arxiv.org/abs/2302.00093,
+  *"Large Language Models Can Be Easily Distracted by Irrelevant Context"*) and
+  Chroma Research (2025, *"Context Rot"*, https://research.trychroma.com/context-rot).
+  An earlier revision of this section mistakenly cited *"The Death of Schema
+  Linking?"*, which argues the opposite (that full schemas without aggressive
+  filtering work as well or better on modern LLMs); that citation has been
+  replaced.
 
-```
-  bank size             22 examples, 9,063 bytes
-  matched a question    about 1 in 3
-  carried anyway        the other 2 in 3
-```
-
-Two thirds of questions were handed 9 KB of SQL answering something else.
-Irrelevant context is measurably worse than none
-(https://arxiv.org/pdf/2408.07702).
-
-**So the practice is about routing.** An example given to the question it
-matches is the strongest lever measured anywhere in this project. The same
-example given to every question is a drag. `routing.py` and
-`--context-per-question` already exist; use them, or do not ship examples.
-
-**What it cost to learn this: $0.08.** 725 BigQuery jobs over 0.0121 TiB,
-read from the billing ledger rather than a cost sheet (practice 12). The
-budget was capped at $20 and never approached, because the public dataset is
-small. Four measured answers about what to write, for eight cents, on data
-anybody can use. Compare that with five paid rounds on a customer estate that
-could not resolve anything (practice 3).
-
-**And it splits "business rules" into two things that measure differently.**
-The word-to-column glossary is +1.4 and not shown either way. The
-conventions that decide *how to answer* — which rows to exclude, what shape
-the answer takes — are +12.2 and the largest effect here. Asking a customer
-for "business rules" gets the first and misses the second.
-
-**What this corrects.** `docs/ONBOARDING.md` ranked examples third and the
-glossary last, citing +6.9 and +1.9 from a different dataset. The direct
-ablation reversed both. The doc is corrected in place with the reason, and
-this is the clearest case yet for practice 3: an effect inferred from another
-experiment is not a measurement of yours.
+**Do this until re-measured.** Route worked examples per question using
+`routing.py` and `--context-per-question` rather than shipping a large unrouted
+SQL bank blindly, and treat the size of any unrouted worked-examples penalty on
+`examples/thelook` as **unmeasured** until `make classes-thelook` is re-run
+live with the fixed `_cmd_classes`.
 
 ---
 
 ## What is still unproven, stated plainly
 
 - **Practices 6 and 7** are hypotheses with a mechanism, not measurements.
+- **Practice 13's unrouted worked-examples penalty (-24.3 / -27.0 points)** is
+  withdrawn due to the `_cmd_classes` missing `_lookups()` bug and awaits a
+  live re-run with the fixed `_cmd_classes`.
 - **The direction of practice 4's cost line** is unresolved: 17 questions got
   cheaper, 13 dearer, `p = 0.5847`.
 - **No customer-written context has been measured by this framework yet.** The
@@ -444,9 +436,18 @@ join paths, and no meaning.
 **The measurement.** Looker's own public project for thelook reports
 `9 metrics, 0 with a written description (0%)`. Read into a context arm and
 scored on 102 questions it produced **+2.0 points, NOT PROVEN (p = 0.6875),
-safety MIXED** — 4 fixed, 2 broke. The hand-written rules for the same dataset
-measured **+12.2 points**. Full output:
+safety MIXED** (4 fixed, 2 broke). By contrast, the committed hand-written
+rules round for the same dataset measured **+20.0 points** held out
+(`p = 0.0312`, `docs/WALKTHROUGH.md`). Full LookML output:
 `examples/thelook/lookml-arm/round-2026-09-12.txt`.
+
+**Legacy 2022 schema mismatch caveat.** Looker's 2022-02-09 LookML project also
+carries a schema mismatch against BigQuery's `thelook_ecommerce`:
+`examples/thelook/lookml-arm/rules/00-from-lookml.md` writes
+`order_items.order_id = orders.id` and `COUNT(id)` on `orders`, whereas the
+BigQuery `orders` table keys on `orders.order_id`. That legacy mismatch
+confounds the `+2.0` result and the two broken questions alongside the 0%
+description share.
 
 **Why, structurally.** A LookML measure has a `type` and an expression, so it
 can say `SUM(sale_price)`. It has no field for which rows count. That sentence
@@ -471,18 +472,20 @@ matches the question, even if you can match it perfectly.
 **The measurement, 2026-09-13.** Two arms over the same 450 BIRD questions,
 three repetitions each, gate-cleaned golds only. One arm received every
 evidence sentence for its database. The other received only its own
-question's sentence — an *oracle* retriever, meaning perfect selection, which
-is the ceiling no real retriever can beat.
+question's sentence, an *oracle* retriever (perfect selection, the ceiling no
+real retriever can beat).
 
 ```
-  blob        42.9%  [40.3%, 45.5%]     6,711 prompt tokens per call
-  selection   41.3%  [38.7%, 44.0%]       822 prompt tokens per call
-  lift         -1.6% [-5.6%, +1.1%]    fixed 25 / broke 35 of 450
-                                       p = 0.2451   NOT PROVEN
+  blob        42.9%  [40.3%, 45.5%]     6,711 prompt tokens per call  (per answer)
+  selection   41.3%  [38.7%, 44.0%]       822 prompt tokens per call  (per answer)
+  question lift  -2.2% [-5.6%, +1.1%]   fixed 25 / broke 35 of 450
+                                        p = 0.2451   NOT PROVEN
+  (v0.1.0 printed per-answer -1.6% beside the per-question CI)
 
-  per database   toxicology             -7.7   p = 0.0290   REAL LOSS
-                 thrombosis_prediction  +3.5   p = 0.3323   NOT PROVEN
-                 card_games             -0.8   p = 0.6291   NOT PROVEN
+  per database (question lift; v0.1.0 per-answer in parentheses)
+    toxicology             -8.6 (-7.7)  p = 0.0290   REAL LOSS
+    thrombosis_prediction  +3.5 (+3.5)  p = 0.3323   NOT PROVEN
+    card_games             -1.8 (-0.8)  p = 0.6291   NOT PROVEN
 ```
 
 Full output: `docs/evidence/blob-vs-selection.txt`. Rebuild with
@@ -510,25 +513,32 @@ pairs differing only in whether they name an unneeded column, assigned rather
 than observed, and that experiment has not been run. Full output:
 `docs/evidence/over-salience.txt`.
 
-**The competing explanation was tested and refuted.** If breadth were the
-blob's advantage, the broken questions would name values appearing in no other
-sentence. Of the 19 broken questions, **0** do.
+**The competing breadth explanation (WITHDRAWN 2026-12-02).** An earlier
+version of this section claimed 0 of 19 broken questions needed a literal from
+another sentence and called breadth refuted. That check in
+`scripts/salience_counts.py` had inverted logic (it checked `elsewhere == 0`
+on the question's own sentence instead of checking whether `gold_sql` literals
+were absent from `mine` and present elsewhere). The script is fixed in v0.2.0
+and the `0 of 19` refutation is withdrawn until re-run on the raw toxicology
+work directory.
 
-**A typo was the other candidate, and it also lost.** One sentence reads
+**A typo was the other candidate, and it lost.** One sentence reads
 `bond_type = ' = '`, with spaces inside the quotes, matching no row; the typo
 is in 23 of the blob's 145 sentences, so the blob dilutes it while the
 selection arm copies it verbatim. Repairing every such literal against the
-real column values moved the pooled result **+0.6 points, p = 0.3075**, and
-toxicology only +1.0 against a stated kill threshold of +2. The typo is not
-the explanation. See `docs/evidence/repaired-literals.txt`; the repair itself
-is worth running as free hygiene, not as a source of lift.
+real column values moved the pooled per-question result **+1.3 points**
+(`15 fixed / 9 broke of 450`, `p = 0.3075`; v0.1.0 printed per-answer `+0.6`),
+and toxicology moved only `+1.0` per answer against its stated `+2` kill
+threshold. The typo is not the explanation. See
+`docs/evidence/repaired-literals.txt`; the repair itself is worth running as
+free hygiene, not as a source of lift.
 
-**This does not contradict practice 13, it bounds it.** Practice 13 measured a
-worked example handed to the wrong question at **-24.3 points** and cites
-irrelevant context being worse than none. The difference is what the
-irrelevant text *is*. An example is a shape to copy, so a wrong one is
-actively followed. A glossary line is reference, so a wrong one is inert. Keep
-examples targeted. Do not target reference.
+**Relation to practice 13.** Practice 13's previously quoted `-24.3 points`
+worked-examples penalty has been withdrawn due to the `_cmd_classes`
+`_lookups()` bug and awaits live re-measurement. The distinction between
+targeted worked examples (SQL templates) and shared reference rules (glossary
+and conventions) remains a design hypothesis rather than an established
+contrast on `examples/thelook`.
 
 **In a catalog.** This is why an estate-tier or domain-tier rules file stays in
 the spec repo and is delivered in the request, rather than being split across
@@ -538,7 +548,7 @@ about revenue and output conventions, not about one table.
 
 **What this does not establish.** 450 questions can only resolve a change
 above about 5 points, so a small real benefit to selection could hide inside
-`-1.6`. And BIRD's golds return raw codes such as `'+'`, which is what makes
+`-2.2`. And BIRD's golds return raw codes such as `'+'`, which is what makes
 decoding them a failure; an estate whose consumers want decoded values would
 not fail this way.
 

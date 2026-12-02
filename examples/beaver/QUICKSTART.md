@@ -21,8 +21,9 @@ BEAVER / verified-query context
    broad rules: -0.7 points (not selected)
    verified examples: +12.8 points on the working set (selected)
 3  CASH THE CLAIM ON UNSEEN QUESTIONS
-   5.3%  ->  15.0%   (+9.7 points, 95% CI +2.0 to +18.3)
-   REAL GAIN (McNemar p=0.0391): 8 fixed, 1 broke
+   5.3%  ->  15.0%  (per answer: +9.7 points over 207 answers)
+   +10.1 points per question (95% paired CI +2.0 to +18.3) over 69 questions
+   REAL GAIN (McNemar p=0.0391): 8 fixed, 1 broke (dw_247)
 ```
 
 This is deliberately a **receipt reader**, not a benchmark runner. It checks
@@ -60,11 +61,13 @@ holdout.
 
 ### 3. Lift and regressions belong in the same sentence
 
-On the fresh holdout, verified examples raised execution accuracy from **5.3%
-to 15.0%**: **+9.7 points**, with a paired 95% interval of **+2.0 to +18.3**.
-The question-level test fixed eight and broke one (`dw_247`), with McNemar
-`p = 0.0391`. The ruling is **REAL GAIN**, but not a clean win. The quickstart
-prints both facts rather than turning a positive average into a victory lap.
+On the fresh holdout, verified examples raised per-answer execution accuracy
+from **5.3% to 15.0%** (+9.7 points over 207 answers) and produced a
+per-question lift of **+10.1 points**, with a paired 95% interval of **+2.0 to
++18.3**. The question-level test fixed eight and broke one (`dw_247`), with
+McNemar `p = 0.0391`. The ruling is **REAL GAIN**, but not a clean win. The
+quickstart prints both facts rather than turning a positive average into a
+victory lap.
 
 ### 4. Leakage is measured, not promised
 

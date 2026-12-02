@@ -283,34 +283,33 @@ def test_formats_doc_is_linked_and_matches_schema_constants():
 # number has to break a test here rather than ship.
 SURPRISE_ROWS = (
     ("docs/evidence/classes-thelook-cost.txt",
-     ["-27.0 points [-37.8, -16.2]",
-      "66% without it against 39% with, 21 fixed 1 broke"],
-     ["-27.0 points", "[-37.8, -16.2]", "66% without them against 39% with",
-      "fixed 21 questions and broke 1"]),
+     ["WITHDRAWN", "_cmd_classes", "_lookups()", "matchedQuery", "PRED_ERROR",
+      "-27.0 points [-37.8, -16.2]"],
+     ["WITHDRAWN", "-27.0 points", "[-37.8, -16.2]", "_cmd_classes",
+      "_lookups()", "matchedQuery", "PRED_ERROR", "$0.0004", "$0.0002", "-24.3"]),
     ("docs/evidence/blob-vs-selection.txt",
-     ["-7.7%", "[-15.7%, -1.6%]", "0.0290", "REAL LOSS"],
-     ["-7.7 points", "[-15.7, -1.6]", "0.0290", "REAL LOSS"]),
+     ["-7.7%", "[-15.7%, -1.6%]", "0.0290", "REAL LOSS",
+      "fixed 7 / broke 19 of 139 questions",
+      "fixed 25 / broke 35 of 450 questions"],
+     ["-2.2 points", "-8.6 points", "[-15.7, -1.6]", "0.0290", "REAL LOSS"]),
     ("examples/thelook/lookml-arm/round-2026-09-12.txt",
      ["held out: 102 questions, +2.0 points", "0.6875", "NOT PROVEN"],
-     ["+2.0 points", "0.6875", "NOT PROVEN"]),
+     ["+2.0 points", "0.6875", "NOT PROVEN", "orders.id", "orders.order_id"]),
     ("docs/evidence/self-route.txt",
-     ["2 of 139 escalated", "1.4%"],
-     ["2 of 139 questions escalated, 1.4%"]),
+     ["2 of 139 escalated", "1.4%", "MISSING POSITIVE CONTROL"],
+     ["2 of 139 questions escalated, 1.4%", "positive control"]),
 )
 
 
 def test_the_readme_surprises_still_match_the_runs_they_link_to():
     """The four counter-intuitive rows are the ones worth quoting, so they are
     the ones worth pinning. Each row names a run output; this asserts the
-    figure is in the README AND still in that file. No warehouse, no model."""
-    # Flattened, because a table cell that rewraps is the same claim and an
-    # assertion that breaks on a reflow teaches people to reflow around the
-    # test instead of keeping the claim true.
-    readme = " ".join((REPO / "README.md").read_text().split())
+    figure (or retraction/caveat) is in the README AND still in that file."""
+    readme = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
     assert "Four results that changed what we build" in readme
 
     for path, in_evidence, in_readme in SURPRISE_ROWS:
-        evidence = (REPO / path).read_text()
+        evidence = (REPO / path).read_text(encoding="utf-8")
         assert path in readme, f"README stopped linking {path}"
         for figure in in_evidence:
             assert figure in evidence, f"{path} no longer contains {figure!r}"
@@ -318,14 +317,30 @@ def test_the_readme_surprises_still_match_the_runs_they_link_to():
             assert figure in readme, f"README no longer prints {figure!r} for {path}"
 
 
-def test_the_readme_says_what_the_examples_result_does_not_claim():
-    """-27 points is the most quotable number this project has produced, and
-    the case study is explicit that it is about those 22 examples on that one
-    schema. If the README carries the number it has to carry the limit, or the
-    README becomes the overclaiming version of the case study."""
-    readme = " ".join((REPO / "README.md").read_text().split())
+def test_the_readme_retracts_the_corrupted_examples_result():
+    """The -27.0% / -24.3% worked-examples penalty came from _cmd_classes
+    missing _lookups() and grading 22 CA API matchedQuery hits as 0/22
+    PRED_ERROR. The README must carry an explicit retraction until re-run."""
+    readme = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
 
+    assert "WITHDRAWN" in readme
     assert "-27.0 points" in readme
-    assert "not a finding about worked examples" in readme
+    assert "_cmd_classes" in readme
+    assert "_lookups()" in readme
+    assert "0/22" in readme
+    assert "PRED_ERROR" in readme
     assert "one schema, one model, one run" in readme
+
+
+def test_the_readme_table_notes_boundary_conditions_and_correct_beaver_label():
+    """CR-2 and CR-3: BEAVER must be labelled verified-query worked examples
+    with question-level lift +10.1, and both BIRD rows must state their
+    boundary conditions explicitly."""
+    readme = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
+
+    assert "K=1, no holdout split" in readme
+    assert "25.4% selective coverage, oracle table routing" in readme
+    assert "verified-query worked examples, 97-table warehouse" in readme
+    assert "rules written by hand, 97-table warehouse" not in readme
+    assert "**+10.1** [+2.0, +18.3]" in readme
 

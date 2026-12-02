@@ -17,7 +17,8 @@ remember to write it down, because the warehouse already knows.
 
 WHAT THIS REFUSES TO DO, AND IT IS THE POINT. A shape analysts follow half the
 time is not a convention. Writing it as a rule would put a coin flip into the
-context, and wrong context measures WORSE than none (arXiv 2408.07702). So
+context, and irrelevant or misleading context degrades model accuracy (Shi et
+al., ICML 2023, arXiv:2302.00093; Chroma Context Rot, 2025). So
 there are two gates, and they are different things kept separate:
 
     support     fewer than --min-support queries -> "not enough evidence"

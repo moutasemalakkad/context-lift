@@ -232,9 +232,10 @@ advertisement.
 **The honest sentence is "written conventions make the agent match the
 business", not "the agent learned the business".** Several of those seven
 lines resolve ambiguity in questions the author wrote. A business that
-already has a semantic layer - LookML, dbt, Cube, Apache Ossie - has these
-conventions declared once, and `contextlift semantic` reads them; a declared
-metric beats a rule somebody has to remember to write.
+already has a semantic layer in LookML or Apache Ossie has these
+conventions declared once, and `contextlift semantic` reads both (`--lookml`
+and `--ossie`); a declared metric beats a rule somebody has to remember to
+write.
 
 **The same person wrote the questions and the context here.** That
 circularity is real and the held-out split narrows it rather than removing

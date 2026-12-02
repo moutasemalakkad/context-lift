@@ -47,10 +47,18 @@ WHY THE ESCAPE HATCH GOES UNUSED, stated as a guess and not a result. The
 model can write syntactically valid SQL from the schema alone, so "not enough
 information" is not a state it recognises. It does not need the context to
 produce an answer; it needs the context to produce the RIGHT answer, and it
-cannot tell those apart from the inside. Testing that would need questions
-whose context is deliberately insufficient, which this set does not contain.
+cannot tell those apart from the inside.
 
-WHAT THIS DOES NOT SHOW. One database, one model, one repetition. It does not
-refute the paper, which measured long-context document QA and not text-to-SQL,
-and it says nothing about a cheaper escalation signal computed outside the
-model -- a retrieval score, or a schema-coverage check on the selected text.
+MISSING POSITIVE CONTROL (noted 2026-12-02). This run included no positive
+control: no subset of questions had required tables, columns, or business
+definitions deliberately stripped so that `INSUFFICIENT` was the known ground
+truth. Without a positive control proving the model and prompt reliably emit
+`INSUFFICIENT` when information is genuinely missing, a 1.4% escalation rate
+cannot separate refusal to escalate from an unresponsive prompt protocol or
+from selected context that already covered most questions.
+
+WHAT THIS DOES NOT SHOW. One database, one model, one repetition, and no
+positive control. It does not refute the paper, which measured long-context
+document QA and not text-to-SQL, and it says nothing about a cheaper
+escalation signal computed outside the model, such as a retrieval score or a
+schema-coverage check on the selected text.

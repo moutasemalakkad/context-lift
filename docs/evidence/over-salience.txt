@@ -19,6 +19,15 @@ the column the evidence keeps naming: 'label'
    of 19 broken question(s), 0 name a value that appears in no other sentence
    (if the blob's advantage were breadth, this would be most of them, not a few)
 
+   WITHDRAWN 2026-12-02 (item 3 only): the `0 of 19` refutation above came
+   from inverted logic in `scripts/salience_counts.py` (it extracted quoted
+   literals from the question's own evidence sentence and checked
+   `elsewhere == 0`, instead of checking whether literals required by
+   `gold_sql` were absent from `mine` and present in another sentence).
+   `scripts/salience_counts.py` has been fixed in v0.2.0; item 3 is withdrawn
+   until re-run on the raw toxicology work directory. Items 1 and 2 above are
+   unaffected.
+
 The hand count this replaces. While the session was running, the same
 effect was counted by eye as 37 select-list mentions against 9, and a
 break rate of 29% (n=38) against 5% (n=78). Neither survived being

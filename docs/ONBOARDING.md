@@ -76,9 +76,14 @@ Read one line of the output — how many metrics carry a written description.
 ```
 
 On a project like that, a full round measured **+2.0 points, NOT PROVEN
-(p = 0.6875), and safety MIXED** — it broke two questions that were right
-without it. Against **+12.2 points** for the hand-written rules in row 4
-below. The extraction is worth the join paths and little else.
+(p = 0.6875), and safety MIXED**: it broke two questions that were right
+without it. Against **+20.0 points** held out (`p = 0.0312`) for the committed
+hand-written conventions round on the same dataset (`docs/WALKTHROUGH.md`).
+Note also that Looker's 2022-02-09 public LookML project has a legacy schema
+mismatch against BigQuery's `thelook_ecommerce` (`orders.id` in
+`examples/thelook/lookml-arm/rules/00-from-lookml.md` vs `orders.order_id` on
+BigQuery), which confounds the LookML run alongside the 0% description share.
+The extraction is worth the join paths and little else.
 
 The reason is structural, not a Looker complaint. A LookML measure carries a
 `type` and an expression, so it can tell an agent `SUM(sale_price)`. It has
@@ -104,55 +109,45 @@ are treated as one sentence in the industry. They are two.
 | **1. Name the tables, fully qualified, and say what one row is** | 10 | 181 of these in the context that gained +6.5; **zero** in the context that lost 6.9 |
 | **2. Write down exact spellings of status and code values** | 5 | on a public set, `'shipped'` in lower case returns zero rows and looks like an answer. One line, and it was the most load-bearing in the file |
 | **3. Rows people do not want** | 10 | never written down anywhere, and an agent will confidently return a wrong total without them |
-| **4. Business word to column mapping, and the rules** | 15 | **+12.2 points** measured directly: removing the rules class took a public set from 42% to 30%, 11 questions broken against 2 fixed |
-| **5. What the dataset is for, 2-4 sentences** | 5 | present in 17 of 17 documents that gained; it is how an agent chooses between two plausible tables |
-| **6. Worked questions with their SQL — only if you can route them** | 15 | **see the correction below.** Shipped to every question, a 22-example bank measured **-24.3 points** |
+| **4. Business word to column mapping, and the rules** | 15 | on `examples/thelook`, adding seven convention lines moved the committed held-out set **+20.0 points** (`p = 0.0312`, 6 fixed, 0 broke; `docs/WALKTHROUGH.md`) |
+| **5. What the dataset is for, 2 to 4 sentences** | 5 | present in 17 of 17 documents that gained; it is how an agent chooses between two plausible tables |
+| **6. Worked questions with their SQL (route per question where possible)** | 15 | **+6.9 points** on the 596-question BEAVER holdout (`docs/CASE_STUDY.md`) and **+10.1 points per question** on seed-77 (`examples/beaver/result.json`). See the 2026-12-02 withdrawal note below for the previously quoted -24.3 figure |
 
 **About 60 minutes per dataset, and the order is the point.**
 
-### Corrected 2026-09-12, and the correction is the finding
+### Retraction note (2026-12-02, v0.2.0): -24.3% / -27.0% worked-examples penalty withdrawn
 
-An earlier version of this table put worked examples third and the glossary
-last, citing +6.9 and +1.9 from a different benchmark. **A direct
-leave-one-class-out ablation on `examples/thelook` says the opposite.** Same
-74 questions, one class removed per arm, 370 model calls:
+**WITHDRAWN 2026-12-02.** An earlier revision of this section cited a
+leave-one-class-out ablation on `examples/thelook` (`contextlift classes
+--spec examples/thelook/spec --golds examples/thelook/golds.csv --run`) that
+reported `-24.3 points [-34.8, -13.9]` for worked examples (66% without vs 42%
+with, 19 fixed and 1 broke), and `docs/CASE_STUDY.md` reported `-27.0 points
+[-37.8, -16.2]` and a `$0.0004` to `$0.0002` cost-per-correct halving from a
+follow-up run. **Both worked-examples penalties and the cost-per-correct
+doubling are invalid and withdrawn.**
 
-```
-  examples              -24.3 points [-34.8, -13.9]   66% without it vs 42% with
-                                                       19 fixed, 1 broke
-                                                       BETTER WITHOUT IT
-  rules                 +12.2 points [+3.0, +21.3]     30% without vs 42% with
-                                                       2 fixed, 11 broke
-                                                       CARRIES ITS WEIGHT
-  terms                  +1.4 points [-5.6, +8.4]      not shown either way
-  authored descriptions  -0.0 points [-6.5, +6.5]      not shown either way
-```
+In `src/context_lift/cli.py`, `_cmd_classes` scored raw `CaApiRunner`
+responses without applying `_lookups()` (which `round.py` uses to handle
+Conversational Analytics API `matchedQuery` hits where `pred_sql=None` and
+`matched_example` is set). Without `_lookups()`, `_cmd_classes` graded 22 CA
+API `matchedQuery` hits in the full arm as `0/22` `PRED_ERROR`. Removing the
+22 worked examples stopped those `matchedQuery` hits, creating the artificial
+24 to 27 point penalty and halving the full arm's cost per correct answer. All
+class-level numbers from those pre-fix `classes` runs are withdrawn until
+re-measured live with the fixed `_cmd_classes`.
 
-Command: `contextlift classes --spec examples/thelook/spec --golds
-examples/thelook/golds.csv --run`. The full arm scored 42% against 39.2% on
-the committed run two days earlier, so this reproduces rather than drifts.
-
-**Why examples hurt here, and it is not that examples are bad.** The bank is
-22 items and 9,063 bytes, and it travels with every question:
-
-```
-  matched an example        about 1 question in 3
-  carried it anyway         the other 2 in 3
-```
-
-So two thirds of questions were handed 9 KB of SQL answering a different
-question. Irrelevant context is measurably worse than none
-(https://arxiv.org/pdf/2408.07702), and this is that effect at full size.
-
-**So the rule is about routing, not about examples.** An example handed to
-the question it matches is the strongest lever this project has measured
-(+6.9 on a 596-question benchmark). The same example handed to every question
-is a distractor. If you cannot route examples per question, do not ship them
-— write rows 1 to 5 instead and stop.
-
-Two independent experiments now point the same way: this ablation, and a
-customer round where every break landed on a question the rules did not apply
-to.
+**What still motivates per-question routing.** Irrelevant or distracting
+context is documented in the LLM literature to degrade reasoning accuracy:
+Shi et al. (ICML 2023, https://arxiv.org/abs/2302.00093, *"Large Language
+Models Can Be Easily Distracted by Irrelevant Context"*) and Chroma Research
+(2025, *"Context Rot"*, https://research.trychroma.com/context-rot). (An
+earlier revision of this page mistakenly cited *"The Death of Schema
+Linking?"*, which argues the opposite and has been removed.) On
+BEAVER, a leak-checked worked-example bank retrieved per question remains the
+strongest measured lever (+6.9 points on the 596-question holdout; +10.1 points
+per question on the 69-question seed-77 holdout). Route worked examples per
+question with `--context-per-question` where available, and do not cite the
+withdrawn `-24.3` or `-27.0` figures.
 
 ### What to tell somebody who has 15 minutes
 
@@ -171,9 +166,10 @@ three reasons we can now name:
   in the failing context had no subject at all: *"Compute it as
   `sum(a) - sum(b)`"*. Compute **what**?
 - **It does not say which part.** "Business rules" means a glossary to most
-  people, and a glossary is two different things: the word-to-column mapping
-  (+1.4, not shown either way) and the conventions that decide how to answer
-  (+12.2, the largest measured effect). Asking for "rules" gets the first.
+  people, and a glossary mixes two different things: word-to-column definitions
+  and the output conventions that decide which rows count and what shape the
+  answer takes (+20.0 points held out in `docs/WALKTHROUGH.md`). Asking for
+  "rules" gets the first and often misses the second.
 - **It gives no stopping condition.** A dataset can absorb unlimited writing.
   The table above stops at 60 minutes and says what you get for each block of
   it.
@@ -309,7 +305,7 @@ products had **no analytical query in 180 days**, while the five most-queried
 had no documentation at all. Check before you write:
 
 ```
-uv run python scripts/doc_coverage.py CANDIDATES.csv GOLDS.csv
+uv run python scripts/doc_coverage.py --manifest MANIFEST.yaml CANDIDATES.csv GOLDS.csv
 ```
 
 **Anything you are guessing.** A wrong rule is worse than a missing one. It

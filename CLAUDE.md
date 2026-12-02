@@ -86,7 +86,6 @@ inside the function that needs it. Keep new dependencies behind extras too.
 | `index` | workspace.py | rebuild index.json from the run folders on disk |
 | `pin` | workspace.py | override which arm counts as the baseline and which as the candidate |
 | `bundle` | bundle.py | the pinned comparison as one static verdict.html, no script |
-| `chat` | chat.py | the same loop as a REPL over the workspace, a model behind it when one is configured |
 
 `contextlift next` gives the run order and why it matters (baseline before
 curation; holdout scored once at the end).

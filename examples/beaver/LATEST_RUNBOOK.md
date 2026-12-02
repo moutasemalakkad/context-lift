@@ -125,6 +125,7 @@ $T ablate --timeout 60 --db "$DB" --show \
 Do not rerun or curate from that comparison. Report the interval, fixed and
 broken ids, p-value, and every caveat it prints. The recorded run excluded one
 question symmetrically after an unpaired execution and one in both arms; it
-then measured +9.7 points `[+2.0, +18.3]`, fixed 8, broke 1, and ruled
+then measured +10.1 points per question `[+2.0, +18.3]` (8 fixed, 1 broke of
+69; per-answer rates 5.3% to 15.0%, +9.7 points over 207 answers), and ruled
 **REAL GAIN** (`p = 0.0391`).
 

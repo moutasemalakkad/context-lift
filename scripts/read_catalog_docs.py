@@ -24,8 +24,9 @@ without editing the meaning. What it keeps:
 
 What it drops: HTML table scaffolding, contact emails, publisher names,
 console URLs, and the fetched_at bookkeeping. None of that helps an agent
-write SQL, and an irrelevant sentence is not free -- distractor context is
-measurably harmful (Death of Schema Linking, arXiv 2408.07702).
+write SQL, and an irrelevant sentence is not free: distractor context degrades
+LLM reasoning (Shi et al., ICML 2023, arXiv:2302.00093; Chroma Context Rot,
+2025).
 
 Only data products whose dataset appears in TABLES.txt are written. A document
 about a dataset no question touches cannot help, and shipping it anyway is the

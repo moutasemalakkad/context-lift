@@ -1,3 +1,24 @@
+WITHDRAWN 2026-12-02 (v0.2.0): DO NOT CITE THE EXAMPLES PENALTY OR COST
+DOUBLING BELOW.
+
+Why this run is invalid: `_cmd_classes` in `src/context_lift/cli.py` scored
+raw `CaApiRunner` responses without applying `_lookups()` (compare
+`src/context_lift/round.py`). When the Conversational Analytics API matched
+one of the 22 stored worked examples (`matchedQuery` hit, returning
+`pred_sql=None` with `matched_example` set), `_cmd_classes` graded all 22
+lookup hits in the full arm as 0/22 `PRED_ERROR`. Removing the examples
+eliminated those `matchedQuery` hits, creating the artificial `-27.0 points
+[-37.8, -16.2]` accuracy jump (66% without vs 39% with, 21 fixed / 1 broke)
+and halving cost per correct answer from `$0.0004` to `$0.0002` by inflating
+the full arm's failure count. The same bug invalidated the earlier `-24.3
+points [-34.8, -13.9]` worked-examples figure quoted in `docs/PRACTICES.md`
+and `docs/ONBOARDING.md`. Both accuracy penalties and the `$0.0004` to
+`$0.0002` cost-per-correct claim are withdrawn until re-measured live with
+the fixed `_cmd_classes`.
+
+The archived 2026-09-14 run output is retained below for auditability only.
+
+============================================================================
 What each class of authored context is worth on thelook, and what each costs
 2026-09-14, gemini-2.5-flash, 74 working questions, 5 arms, 370 answers.
 

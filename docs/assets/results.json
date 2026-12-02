@@ -7,21 +7,44 @@
     "SVGs in this directory, and tests/test_results_chart.py fails if a row",
     "and its source ever disagree, or if the committed SVGs go stale.",
     "",
-    "`lift_points` is the per-QUESTION lift wherever the source records one.",
-    "Answering a question three times gives three answers, not three",
-    "independent facts, so the per-answer figure has a larger denominator and",
-    "a narrower interval. A line that mixes the two levels states a figure",
-    "that is comparable to neither, so every row here carries one `level`.",
+    "`lift_points` is the per-QUESTION lift 100*(c - b)/n wherever `level`",
+    "is `question`. Answering a question three times gives three answers, not",
+    "three independent facts, so the per-answer figure has a larger denominator",
+    "and a narrower interval. A line that mixes the two levels states a figure",
+    "that is comparable to neither, so every row here carries one `level` and",
+    "tests/test_results_chart.py enforces abs(lift_points - 100*(c - b)/n) < 0.15.",
     "",
     "`show_in_readme` decides what the chart draws. A row set false is still",
-    "verified by tests/test_results_chart.py and still lives here -- the",
+    "verified by tests/test_results_chart.py and still lives here: the",
     "finding is kept and checked, it just is not on the front page. The",
     "machine-read BI row is argued in full in docs/CASE_STUDY.md, which is",
     "where a reader who asks 'can't you just read my BI tool?' should land.",
     "",
     "Two rows added 2026-09-13 are ARM-AGAINST-ARM, not context-against-none,",
     "so read their direction from the label and not from the sign. Both are",
-    "hidden: a NOT PROVEN result belongs in the record, not on the front page."
+    "hidden: a NOT PROVEN result belongs in the record, not on the front page.",
+    "",
+    "RETRACTION (2026-12-02, v0.2.0): the previously published thelook",
+    "worked-examples class ablation figures (-27.0% [-37.8, -16.2] in",
+    "docs/evidence/classes-thelook-cost.txt and docs/CASE_STUDY.md, -24.3%",
+    "[-34.8, -13.9] in docs/PRACTICES.md and docs/ONBOARDING.md, and the",
+    "$0.0004 to $0.0002 cost-per-correct doubling) are WITHDRAWN. _cmd_classes",
+    "omitted _lookups() and graded 22 CA API matchedQuery hits as 0/22",
+    "PRED_ERROR, invalidating those figures until re-measured live with the",
+    "fixed _cmd_classes."
+  ],
+  "retracted": [
+    {
+      "label": "thelook 22 worked examples class ablation",
+      "withdrawn_on": "2026-12-02",
+      "published_claims": [
+        "-27.0 points [-37.8, -16.2] (66% without vs 39% with, 21 fixed / 1 broke)",
+        "-24.3 points [-34.8, -13.9] (66% without vs 42% with, 19 fixed / 1 broke)",
+        "cost per correct answer halving from $0.0004 to $0.0002"
+      ],
+      "reason": "_cmd_classes scored raw CaApiRunner responses without calling _lookups(), grading 22 CA API matchedQuery hits (pred_sql=None, matched_example set) as 0/22 PRED_ERROR. Invalid until re-measured live with fixed _cmd_classes.",
+      "source": "docs/evidence/classes-thelook-cost.txt"
+    }
   ],
   "results": [
     {
@@ -38,6 +61,7 @@
       "mcnemar_p": 0.0075,
       "level": "question",
       "verdict": "REAL GAIN",
+      "boundary_note": "K=1 (single repetition), no holdout split.",
       "source": "examples/bird/run.py (recomputed live, nothing cached)",
       "pinned_by": "tests/test_readme_numbers.py",
       "show_in_readme": true
@@ -56,17 +80,18 @@
       "mcnemar_p": 0.004425,
       "level": "question",
       "verdict": "REAL GAIN",
+      "boundary_note": "25.4% selective coverage (65 of 256 reserved questions); oracle table routing.",
       "source": "examples/bird/enterprise_result.json: question_lift_points",
       "pinned_by": "tests/test_bird_enterprise.py",
       "show_in_readme": true
     },
     {
-      "label": "rules written by hand, 97-table warehouse",
+      "label": "verified-query examples, 97-table warehouse",
       "written_by": "people",
       "questions": 69,
-      "without_percent": 5.3,
-      "with_percent": 15.0,
-      "lift_points": 9.7,
+      "without_percent": null,
+      "with_percent": null,
+      "lift_points": 10.1,
       "lift_ci_points": [
         2.0,
         18.3
@@ -74,7 +99,8 @@
       "mcnemar_p": 0.0391,
       "level": "question",
       "verdict": "REAL GAIN",
-      "source": "examples/beaver/result.json",
+      "boundary_note": "Verified-query worked examples selected after hand-written rules scored -0.7 on the working set; 3 template twins banned; 1 regression (dw_247).",
+      "source": "examples/beaver/result.json: question_lift_points",
       "pinned_by": "tests/test_beaver_quickstart.py",
       "show_in_readme": true
     },
@@ -89,6 +115,7 @@
       "mcnemar_p": 0.6875,
       "level": "question",
       "verdict": "NOT PROVEN",
+      "caveat": "Looker's 2022-02-09 public LookML project also carries a legacy schema mismatch (orders.id in examples/thelook/lookml-arm/rules/00-from-lookml.md vs orders.order_id in BigQuery thelook_ecommerce).",
       "source": "examples/thelook/lookml-arm/round-2026-09-12.txt",
       "pinned_by": "tests/test_case_study_numbers.py",
       "show_in_readme": false
@@ -97,9 +124,9 @@
       "label": "oracle selection against sending every sentence",
       "written_by": "people",
       "questions": 450,
-      "without_percent": 42.9,
-      "with_percent": 41.3,
-      "lift_points": -1.6,
+      "without_percent": null,
+      "with_percent": null,
+      "lift_points": -2.2,
       "lift_ci_points": [
         -5.6,
         1.1
@@ -116,9 +143,9 @@
       "label": "repairing quoted values against the real column values",
       "written_by": "a machine",
       "questions": 450,
-      "without_percent": 41.3,
-      "with_percent": 41.9,
-      "lift_points": 0.6,
+      "without_percent": null,
+      "with_percent": null,
+      "lift_points": 1.3,
       "lift_ci_points": [
         -0.8,
         3.5

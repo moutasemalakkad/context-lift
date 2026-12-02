@@ -20,3 +20,13 @@ they exist because `round` refuses an arm that names no tables.
 Constructs this reader does not resolve:
 
 - include statement(s) 1
+
+Schema mismatch caveat (noted 2026-12-02): Looker's 2022-02-09 public LookML
+project (`88d68c32`) was authored against an older schema where the `orders`
+table keyed on `orders.id` (and included derived columns `is_first_purchase`
+and `order_profit`). On the live BigQuery `bigquery-public-data.thelook_ecommerce`
+dataset scored by `round-2026-09-12.txt`, the primary key on `orders` is
+`orders.order_id`. `rules/00-from-lookml.md` therefore emits
+`order_items.order_id = orders.id` and `COUNT(id)` on `orders`, which
+confounds the `+2.0 points, NOT PROVEN (p = 0.6875)` result with a legacy
+2022 schema mismatch in addition to the 0 of 9 description share.

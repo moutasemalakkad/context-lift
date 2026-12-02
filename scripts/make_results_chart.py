@@ -73,7 +73,7 @@ def draw(results: list[dict], theme: str) -> str:
         f'height="{height}" viewBox="0 0 {width} {height}" '
         f'font-family="{font}" role="img" '
         f'aria-label="Accuracy gain from written business context, '
-        f'four measured runs.">',
+        f'{len(results)} measured runs.">',
     ]
 
     # the axis: faint gridlines behind everything, labelled in points

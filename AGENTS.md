@@ -4,8 +4,6 @@ contextlift measures whether curated context makes a text-to-SQL agent more
 accurate, and finds what to fix next. This file tells an AI assistant how to
 run the loop for a user. Every step is one CLI command; there is no other
 interface. The next command to run: `contextlift next`.
-`contextlift --workspace DIR chat` is these same rules as a REPL: a model proposes
-tool calls, one dispatcher checks each, the person types the confirmations.
 
 ## Operating rules
 
@@ -36,8 +34,8 @@ tool calls, one dispatcher checks each, the person types the confirmations.
   (`index.json` -> `pins`, with `explicit` saying whether a person set
   them). There is no pin step. `contextlift pin baseline|candidate ID` is an
   override for comparing two rules versions with each other. Never compare
-  "vs the previous run" by position; the `rounds` chat tool (and
-  `bundle`) give every rules version against the same baseline.
+  "vs the previous run" by position; `climb` and `bundle` give every rules
+  version against the same baseline.
 - On SQLite, run at most 2 scoring processes at a time. SQLite sorts spill
   temp files to disk; 10 parallel scorers once filled a disk and crashed
   the machine. On BigQuery, run one scoring command at a time and let it

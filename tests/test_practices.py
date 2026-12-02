@@ -171,10 +171,31 @@ def test_practice_15_does_not_claim_over_salience_is_proven():
 
 
 def test_the_refuted_alternatives_stay_in_the_document():
-    """Two explanations were tested and lost: the spread-value one (0 of 19)
-    and the typo one (+0.6, p = 0.3075). Both are more deletable than the
-    surviving hypothesis and both are why it survives."""
-    body = DOC.read_text()
-    assert "Of the 19 broken questions, **0** do." in body
+    """The typo arm (+1.3 per question, p = 0.3075) stayed refuted, while the
+    0-of-19 spread-value refutation is marked WITHDRAWN due to the inverted
+    logic fixed in scripts/salience_counts.py."""
+    body = DOC.read_text(encoding="utf-8")
+    flat = " ".join(body.split())
     assert "p = 0.3075" in body
-    assert "The typo is not" in body and "the explanation" in body
+    assert "The typo is not the explanation" in flat
+    assert "WITHDRAWN" in body
+    assert "inverted logic" in flat
+
+
+def test_practice_13_retraction_and_citations_are_accurate():
+    """CR-1, CR-4, CR-5, SA-06: Practice 13 must carry the _cmd_classes
+    retraction, cite Shi et al. (2302.00093) and Chroma Context Rot instead of
+    the inverted arXiv:2408.07702 paper, drop phantom --force on round, and
+    Practice 14 must note the LookML orders.id vs orders.order_id mismatch."""
+    body = DOC.read_text(encoding="utf-8")
+    onboarding = (ROOT / "docs" / "ONBOARDING.md").read_text(encoding="utf-8")
+
+    for name, text in (("PRACTICES.md", body), ("ONBOARDING.md", onboarding)):
+        assert "2408.07702" not in text, f"{name} still cites inverted arXiv:2408.07702"
+        assert "2302.00093" in text, f"{name} missing Shi et al. (2302.00093)"
+        assert "Context Rot" in text, f"{name} missing Chroma Context Rot 2025"
+        for token in ("WITHDRAWN", "_cmd_classes", "_lookups()", "matchedQuery", "PRED_ERROR"):
+            assert token in text, f"{name} missing CR-1 retraction token {token!r}"
+
+    assert "`--force` runs anyway" not in body
+    assert "orders.id" in body and "orders.order_id" in body

@@ -234,3 +234,27 @@ def test_a_real_saved_record_still_loads(tmp_path):
     assert len(records) == 1
     assert records[0]["table"] == "shop.orders"
     assert records[0]["before"] == {"description": "old"}
+
+
+def test_pyproject_urls_point_to_existing_files():
+    """U-12: every GitHub blob/main/<path> URL in pyproject.toml must point to
+    a real file in the repository."""
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    urls = re.findall(r"https://github\.com/[^\"'\s]+/blob/main/([^\"'\s]+)", pyproject)
+    assert urls, "no blob/main URLs found in pyproject.toml"
+    for rel in urls:
+        assert (ROOT / rel).is_file(), f"pyproject.toml points to missing file: {rel}"
+
+
+def test_no_phantom_chat_or_false_semantic_layer_claims():
+    """SA-06: CLAUDE.md and AGENTS.md must not reference a nonexistent chat
+    CLI verb, and docs/WALKTHROUGH.md must not claim semantic supports dbt/Cube."""
+    claude = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    walkthrough = (ROOT / "docs" / "WALKTHROUGH.md").read_text(encoding="utf-8")
+
+    assert "| `chat` |" not in claude
+    assert "chat.py" not in claude
+    assert "contextlift --workspace DIR chat" not in agents
+    assert "`rounds` chat tool" not in agents
+    assert "LookML, dbt, Cube, Apache Ossie" not in walkthrough

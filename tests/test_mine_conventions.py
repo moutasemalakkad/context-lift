@@ -13,7 +13,8 @@ ALONE. The model was doing the 5.4% thing.
 
 What these tests mostly pin is the REFUSALS. A shape analysts follow half the
 time is not a convention, and writing it as a rule puts a coin flip into the
-context -- wrong context measures worse than none (arXiv 2408.07702). Two
+context: irrelevant or wrong context degrades model accuracy (Shi et al., ICML
+2023, arXiv:2302.00093; Chroma Context Rot, 2025). Two
 gates, kept separate because they mean different things: too few queries is
 "not enough evidence", a 52/48 split is "evidence of disagreement".
 """

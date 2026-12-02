@@ -34,9 +34,16 @@ against 74, and a break rate of 20% (n=61) against 9% (n=78) at Fisher
 p = 0.0839. An earlier count done by hand in chat reported 37 against 9 and
 29% against 5%; those numbers do not survive being computed by a program, and
 this script's output replaces them. The direction is real and the effect size
-is not established. The competing explanation -- that values spread across
-many sentences are harder to find -- scores 0 of 19, so it is refuted while
-over-salience is merely unproven.
+is not established.
+
+NOTE ON CHECK 3 (FIXED IN v0.2.0). An earlier version of this script had
+inverted logic in check 3: it extracted quoted literals from the question's own
+evidence sentence and counted `elsewhere == 0`, which checked the opposite of
+cross-sentence breadth. The fixed version extracts literals required by
+`gold_sql` and counts broken questions where at least one required literal is
+absent from the question's own sentence and present in another sentence of the
+blob. The previously published "0 of 19" refutation of breadth is withdrawn
+until this fixed script is re-run on the raw toxicology run directory.
 
 WHAT THIS CANNOT DO. All three counts are observational, on questions nobody
 sampled for this purpose, and #2 conditions on a property of the question
@@ -93,10 +100,11 @@ def _fisher(a: int, a_n: int, b: int, b_n: int) -> float:
 
 
 def _read_arm(work: pathlib.Path, database: str, arm: str,
-              reps: int = 3) -> tuple[dict, dict]:
-    """(correct-by-(id, rep), predicted-sql-by-(id, rep)) for one arm."""
+              reps: int = 3) -> tuple[dict, dict, dict[str, str]]:
+    """(correct-by-(id, rep), predicted-sql-by-(id, rep), gold-sql-by-id)."""
     correct: dict[tuple[str, int], bool] = {}
     sql: dict[tuple[str, int], str] = {}
+    gold_sqls: dict[str, str] = {}
     for rep in range(1, reps + 1):
         report = work / f"{database}-{arm}_rep{rep}.json"
         table = work / f"{database}-{arm}_rep{rep}.csv"
@@ -104,9 +112,72 @@ def _read_arm(work: pathlib.Path, database: str, arm: str,
             raise SystemExit(f"missing {report.name} or {table.name}")
         for row in json.loads(report.read_text())["results"]:
             correct[(row["id"], rep)] = bool(row["execution_correct"])
-        for row in csv.DictReader(table.open()):
-            sql[(row["id"], rep)] = row["pred_sql"] or ""
-    return correct, sql
+        with table.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                qid = row["id"]
+                sql[(qid, rep)] = row["pred_sql"] or ""
+                if row.get("gold_sql") and qid not in gold_sqls:
+                    gold_sqls[qid] = row["gold_sql"]
+    return correct, sql, gold_sqls
+
+
+def extract_sql_literals(sql: str) -> set[str]:
+    """Return non-empty single-quoted string literals required by a SQL query."""
+    found: set[str] = set()
+    for match in re.findall(r"'((?:[^']|'')*)'", sql or ""):
+        value = match.replace("''", "'")
+        if value:
+            found.add(value)
+    return found
+
+
+def literal_in_evidence(literal: str, text: str) -> bool:
+    """Return True if `literal` appears in an evidence sentence.
+
+    Pure-punctuation literals such as '=' or '+' must appear inside quotes in
+    the sentence so that a comparison operator like `label = '+'` does not
+    falsely match the literal '='. Alphanumeric literals match either inside
+    quotes or as a standalone token.
+    """
+    if not text:
+        return False
+    quoted = {m.strip() for m in re.findall(r"'([^']*)'", text)}
+    if literal in quoted or literal.strip() in quoted:
+        return True
+    if any(ch.isalnum() for ch in literal):
+        pattern = rf"(?<![A-Za-z0-9_]){re.escape(literal)}(?![A-Za-z0-9_])"
+        return bool(re.search(pattern, text))
+    return False
+
+
+def count_breadth_explained(
+    stable_ids: list[str],
+    gold_sqls: dict[str, str],
+    evidence: dict[str, str],
+) -> tuple[int, list[str]]:
+    """Count broken questions whose gold SQL needs a literal absent from its
+    own evidence sentence and present in another sentence of the blob.
+
+    Returns (count, matching_question_ids).
+    """
+    matched: list[str] = []
+    for one in stable_ids:
+        required = extract_sql_literals(gold_sqls.get(one) or "")
+        if not required:
+            continue
+        mine = evidence.get(one) or ""
+        missing_from_mine = [v for v in required if not literal_in_evidence(v, mine)]
+        if not missing_from_mine:
+            continue
+        in_other = any(
+            literal_in_evidence(v, text)
+            for v in missing_from_mine
+            for other, text in evidence.items()
+            if other != one
+        )
+        if in_other:
+            matched.append(one)
+    return len(matched), matched
 
 
 def _majority(correct: dict, ids, reps: int) -> dict[str, bool]:
@@ -135,14 +206,22 @@ def main() -> int:
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--blob-arm", default="blob")
     parser.add_argument("--selection-arm", default="selection")
+    parser.add_argument("--golds", default=None, metavar="CSV",
+                        help="optional gold CSV (id, gold_sql) if arm CSVs omit gold_sql")
     args = parser.parse_args()
 
     work = pathlib.Path(args.work)
     evidence = json.loads(
         (pathlib.Path(args.evidence) / args.database / "evidence.json").read_text())
 
-    blob_ok, blob_sql = _read_arm(work, args.database, args.blob_arm, args.reps)
-    sel_ok, sel_sql = _read_arm(work, args.database, args.selection_arm, args.reps)
+    blob_ok, blob_sql, blob_golds = _read_arm(work, args.database, args.blob_arm, args.reps)
+    sel_ok, sel_sql, sel_golds = _read_arm(work, args.database, args.selection_arm, args.reps)
+    gold_sqls = {**sel_golds, **blob_golds}
+    if args.golds:
+        with pathlib.Path(args.golds).open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                if row.get("id") and row.get("gold_sql"):
+                    gold_sqls.setdefault(row["id"], row["gold_sql"])
 
     ids = sorted({one for one, _ in blob_ok} & {one for one, _ in sel_ok})
     word = re.compile(rf"\b{re.escape(args.column)}\b", re.I)
@@ -198,22 +277,19 @@ def main() -> int:
     print()
 
     # the alternative this was written to test, reported either way
-    print("3. the competing explanation: the value is spread across sentences")
-    spread = 0
+    print("3. the competing explanation: a required gold literal is absent from the question's own sentence and present elsewhere in the blob")
     stable = [one for one in ids if blob_q[one] and not sel_q[one]]
-    for one in stable:
-        mine = evidence.get(one) or ""
-        values = set(re.findall(r"'([^']*)'", mine))
-        if not values:
-            continue
-        elsewhere = sum(1 for other, text in evidence.items()
-                        if other != one and any(v in text for v in values))
-        if elsewhere == 0:
-            spread += 1
-    print(f"   of {len(stable)} broken question(s), {spread} name a value that "
-          f"appears in no other sentence")
-    print("   (if the blob's advantage were breadth, this would be most of "
-          "them, not a few)")
+    missing_gold = [one for one in stable if not (gold_sqls.get(one) or "").strip()]
+    if stable and len(missing_gold) == len(stable):
+        print(f"   of {len(stable)} broken question(s), gold_sql was not present in arm CSVs (pass --golds CSV)")
+    else:
+        spread, matched_ids = count_breadth_explained(stable, gold_sqls, evidence)
+        print(f"   of {len(stable)} broken question(s), {spread} require a gold literal "
+              f"absent from their own sentence and present in another sentence")
+        if matched_ids:
+            print(f"   matching ids: {', '.join(matched_ids)}")
+        print("   (if the blob's advantage were cross-sentence breadth, this count "
+              "would cover most broken questions)")
     return 0
 
 

@@ -431,31 +431,47 @@ def test_the_negative_sign_is_explained_in_words(case_study):
 
 
 def test_the_three_unresolved_classes_are_not_reported_as_zero(case_study):
-    """74 questions resolve about 12 points. Three of the four rows came back
-    inside that floor and must not read as "this class does nothing"."""
+    """74 questions resolve about 12 points. Even in the archived output, the
+    other three rows must not read as 'this class does nothing'."""
     flat = _flat(case_study)
     assert "not shown either way" in flat
     assert "not the same as costing nothing" in flat
-    assert "only one of the four rows that clears its own floor" in flat
+    assert "power.smallest_resolvable(74)" in flat
 
 
 def test_the_two_cost_axes_are_reported_as_disagreeing(case_study):
     """The reason the tool prints both. More bytes scanned AND half the cost
-    per useful answer, in the same arm."""
+    per useful answer appeared in the archived run, while the doubling itself
+    is now withdrawn."""
     flat = _flat(case_study)
     assert "**raised** the query bill" in flat
     assert "**halved** the cost per correct answer" in flat
     assert "Cost per answer alone calls that arm more expensive" in flat
 
 
-def test_the_section_refuses_to_generalise_about_worked_examples(case_study):
-    """22 examples on one schema is not a claim about worked examples, and
-    the established distractor result runs the other way."""
+def test_the_classes_section_carries_the_cr1_retraction(case_study):
+    """CR-1: _cmd_classes omitted _lookups() and graded 22 CA API matchedQuery
+    hits as 0/22 PRED_ERROR, invalidating -27.0%, -24.3%, and the $0.0004 to
+    $0.0002 cost-per-correct doubling until re-measured live."""
     flat = _flat(case_study)
-    assert "It is not a claim about worked examples" in flat
-    assert "24.3 points" in flat, (
-        "the distractor result is the reason a BANK of 22 can hurt while a "
-        "matched example helps; without it the section reads as a reversal")
+    assert "WITHDRAWN" in flat
+    assert "_cmd_classes" in flat
+    assert "_lookups()" in flat
+    assert "matchedQuery" in flat
+    assert "0/22" in flat
+    assert "PRED_ERROR" in flat
+    assert "-24.3 points" in flat
+    assert "not a claim about worked examples" in flat
+
+
+def test_the_case_study_carries_cr4_and_cr5_caveats(case_study):
+    """CR-4 and CR-5: LookML schema mismatch (orders.id vs orders.order_id),
+    Self-Route missing positive control, and withdrawal of the inverted
+    salience_counts.py 0-of-19 breadth refutation."""
+    flat = _flat(case_study)
+    assert "orders.id" in flat and "orders.order_id" in flat
+    assert "Missing positive control" in flat
+    assert "salience_counts.py" in flat and "inverted logic" in flat
 
 
 def test_the_classes_section_names_a_target_that_exists(case_study):
