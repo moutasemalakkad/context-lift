@@ -99,9 +99,12 @@ def test_bool_normalizes_distinct_from_int():
     assert normalize_value(1) == "1"
 
 
-def test_has_order_by_detects_nested_clause():
-    assert has_order_by("SELECT n FROM (SELECT n FROM t ORDER BY n) x") is True
+def test_has_order_by_ignores_nested_clause_and_detects_outer():
+    # DE-05: ORDER BY inside a derived table, CTE, or window does not define
+    # the row order of the outermost SELECT.
+    assert has_order_by("SELECT n FROM (SELECT n FROM t ORDER BY n) x") is False
     assert has_order_by("SELECT n FROM t") is False
+    assert has_order_by("SELECT n FROM t ORDER BY n") is True
 
 
 def test_is_subset_true_when_all_rows_present():
