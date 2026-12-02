@@ -181,3 +181,182 @@ def test_the_report_shows_both_rates_not_only_the_difference():
 
     assert "55% without it against 55% with" in line
     assert "3 fixed 3 broke" in line
+
+
+def _setup_classes_fixture(tmp_path):
+    """Build a minimal SQLite DB, spec repo, and golds CSV for _cmd_classes."""
+    import csv
+    import json
+    import sqlite3
+
+    from context_lift.leakage import SPLIT_SEED, split_golds
+
+    db_path = tmp_path / "shop.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE items (id INTEGER)")
+    conn.commit()
+    conn.close()
+
+    spec_dir = tmp_path / "spec"
+    (spec_dir / "schema").mkdir(parents=True)
+    (spec_dir / "schema" / "p.d.t.json").write_text(
+        json.dumps({"description": "items table", "columns": {"id": "item id"}}) + "\n",
+        encoding="utf-8")
+    (spec_dir / "rules").mkdir()
+    (spec_dir / "rules" / "00.md").write_text(
+        "- Filter out test rows before counting.\n", encoding="utf-8")
+    (spec_dir / "examples").mkdir()
+    (spec_dir / "examples" / "bank.jsonl").write_text(
+        json.dumps({"question": "How many items?", "sql": "SELECT 1 AS n"}) + "\n",
+        encoding="utf-8")
+
+    golds_csv = tmp_path / "golds.csv"
+    gold_ids = [f"q{i}" for i in range(10)]
+    with open(golds_csv, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["id", "question", "gold_sql"])
+        writer.writeheader()
+        for i, qid in enumerate(gold_ids):
+            writer.writerow({
+                "id": qid,
+                "question": f"What is value {i}?",
+                "gold_sql": f"SELECT {i} AS n",
+            })
+
+    working_ids, _ = split_golds(gold_ids, 0.3, SPLIT_SEED)
+    return db_path, spec_dir, golds_csv, working_ids
+
+
+def test_cmd_classes_excludes_stored_example_lookups_and_reports_count(
+        tmp_path, monkeypatch, capsys):
+    """CR-1: CA API matchedQuery hits carry pred_sql=None and matched_example.
+    _cmd_classes must exclude them via _lookups() instead of grading them as
+    PRED_ERROR and must surface the lookup count transparently."""
+    from context_lift.cli import main
+    from context_lift.runners import CostSheet, Prediction
+
+    db_path, spec_dir, golds_csv, working_ids = _setup_classes_fixture(tmp_path)
+    lookup_ids = set(working_ids[:2])
+    expected_scored = len(working_ids) - len(lookup_ids)
+
+    class FakeCaApiRunner:
+        def __init__(self, project=None, location="global"):
+            self.project = project
+            self.location = location
+
+        def cost_sheet(self, n_questions, n_arms, k=1):
+            return CostSheet(
+                calls=n_questions * n_arms * k,
+                minutes_at_quota=0.0,
+                usd_estimate=0.0,
+                basis="test",
+            )
+
+        def answer(self, scored_id, question, arm):
+            base_id = scored_id.split("#")[0]
+            index = int(base_id[1:])
+            if arm.examples and base_id in lookup_ids:
+                return Prediction(
+                    question_id=scored_id,
+                    arm_id=arm.arm_id,
+                    pred_sql=None,
+                    matched_example=question,
+                    job_id=f"job-{arm.arm_id}-{base_id}",
+                )
+            return Prediction(
+                question_id=scored_id,
+                arm_id=arm.arm_id,
+                pred_sql=f"SELECT {index} AS n",
+                job_id=f"job-{arm.arm_id}-{base_id}",
+            )
+
+    monkeypatch.setattr("context_lift.runners.ca_api.CaApiRunner", FakeCaApiRunner)
+    monkeypatch.setattr(
+        "context_lift.cost.ledger_bytes",
+        lambda project, job_ids: {jid: 1024 * 1024 * 1024 for jid in job_ids},
+    )
+
+    code = main([
+        "classes",
+        "--spec", str(spec_dir),
+        "--golds", str(golds_csv),
+        "--db", str(db_path),
+        "--tables", "p.d.t",
+        "--project", "p",
+        "--run", "--yes", "--budget", "5", "--cost",
+    ])
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert f"{len(lookup_ids)} working answer(s) ran a stored example" in out
+    assert f"{expected_scored} of {len(working_ids)} scored" in out
+    assert f"on {expected_scored} working question(s):" in out
+    examples_lines = [line for line in out.splitlines() if "examples" in line and "without it" in line]
+    assert len(examples_lines) == 1
+    assert "100% without it against 100% with" in examples_lines[0]
+    assert "0 fixed 0 broke" in examples_lines[0]
+    assert "better WITHOUT it" not in out
+    # Cost per answer and cost per correct answer must match across arms because
+    # lookup hits are excluded rather than counted as incorrect answers.
+    cost_lines = [line for line in out.splitlines() if "/correct answer" in line]
+    assert len(cost_lines) == 4
+    for line in cost_lines:
+        parts = line.split()
+        per_answer = next(p for p in parts if p.endswith("/answer")).split("/")[0]
+        per_correct = next(p for p in parts if p.endswith("/correct")).split("/")[0]
+        assert per_answer == per_correct
+
+
+def test_cmd_classes_handles_all_working_answers_being_lookups(
+        tmp_path, monkeypatch, capsys):
+    """When every working answer is a stored-example lookup, _cmd_classes
+    reports the count cleanly instead of grading empty SQL as wrong."""
+    from context_lift.cli import main
+    from context_lift.runners import CostSheet, Prediction
+
+    db_path, spec_dir, golds_csv, working_ids = _setup_classes_fixture(tmp_path)
+
+    class AllLookupRunner:
+        def __init__(self, project=None, location="global"):
+            pass
+
+        def cost_sheet(self, n_questions, n_arms, k=1):
+            return CostSheet(
+                calls=n_questions * n_arms * k,
+                minutes_at_quota=0.0,
+                usd_estimate=0.0,
+                basis="test",
+            )
+
+        def answer(self, scored_id, question, arm):
+            base_id = scored_id.split("#")[0]
+            index = int(base_id[1:])
+            if arm.examples:
+                return Prediction(
+                    question_id=scored_id,
+                    arm_id=arm.arm_id,
+                    pred_sql=None,
+                    matched_example=question,
+                )
+            return Prediction(
+                question_id=scored_id,
+                arm_id=arm.arm_id,
+                pred_sql=f"SELECT {index} AS n",
+            )
+
+    monkeypatch.setattr("context_lift.runners.ca_api.CaApiRunner", AllLookupRunner)
+
+    code = main([
+        "classes",
+        "--spec", str(spec_dir),
+        "--golds", str(golds_csv),
+        "--db", str(db_path),
+        "--tables", "p.d.t",
+        "--project", "p",
+        "--run", "--yes", "--budget", "5",
+    ])
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert f"{len(working_ids)} working answer(s) ran a stored example" in out
+    assert "no text-to-SQL answers left to price" in out
+    assert "better WITHOUT it" not in out

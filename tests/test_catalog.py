@@ -893,11 +893,8 @@ class _RecordingClient:
 
 def _offline_transport(raise_on=None):
     pytest.importorskip("google.cloud.dataplex_v1")
-    from google.auth.credentials import AnonymousCredentials
     from context_lift.catalog import DataplexTransport
-    transport = DataplexTransport("my-project", "us", credentials=AnonymousCredentials())
-    transport._client = _RecordingClient(raise_on)
-    return transport
+    return DataplexTransport("my-project", "us", client=_RecordingClient(raise_on))
 
 
 TABLE = ("projects/123456789012/locations/us/entryGroups/@bigquery/entries/"
@@ -1053,3 +1050,53 @@ def test_removing_an_aspect_sets_the_flag_that_makes_the_delete_real():
     assert update.delete_missing_aspects is True
     assert list(update.aspect_keys) == ["655216118709.global.overview"]
     assert list(update.update_mask.paths) == ["aspects"]
+
+
+def test_dataplex_transport_defers_client_init_under_broken_mtls_config(tmp_path, monkeypatch):
+    """Offline unit tests must not trigger google-auth mTLS discovery when
+    constructing DataplexTransport with an injected or deferred client."""
+    pytest.importorskip("google.cloud.dataplex_v1")
+    from google.auth.credentials import AnonymousCredentials
+    from context_lift.catalog import DataplexTransport
+
+    bad_mtls = tmp_path / "mtls.json"
+    bad_mtls.write_text(
+        '{"cert_configs": {"workload": {"cert_path": "/nonexistent/cert", '
+        '"key_path": "/nonexistent/key"}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOOGLE_API_CERTIFICATE_CONFIG", str(bad_mtls))
+    monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+
+    recorder = _RecordingClient()
+    injected = DataplexTransport("my-project", "us", client=recorder)
+    injected.write_overview(TABLE, "<p>orders</p>")
+    assert injected._client is recorder
+    assert len(recorder.calls) == 1
+
+    deferred = DataplexTransport("my-project", "us", credentials=AnonymousCredentials())
+    deferred._client = _RecordingClient()
+    deferred.write_overview(TABLE, "<p>orders</p>")
+    assert len(deferred._client.calls) == 1
+
+
+def test_dataplex_transport_builds_catalog_client_lazily_once(monkeypatch):
+    dataplex_v1 = pytest.importorskip("google.cloud.dataplex_v1")
+    from google.auth.credentials import AnonymousCredentials
+    from context_lift.catalog import DataplexTransport
+
+    anonymous = AnonymousCredentials()
+    built = []
+
+    def fake_catalog_client(credentials=None, client_info=None):
+        built.append((credentials, client_info))
+        return _RecordingClient()
+
+    monkeypatch.setattr(dataplex_v1, "CatalogServiceClient", fake_catalog_client)
+    transport = DataplexTransport("my-project", "us", credentials=anonymous)
+    assert built == []
+    transport.write_overview(TABLE, "<p>a</p>")
+    transport.write_overview(TABLE, "<p>b</p>")
+    assert len(built) == 1
+    assert built[0][0] is anonymous
+    assert built[0][1].to_user_agent().startswith("context-lift/")

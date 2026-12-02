@@ -26,7 +26,8 @@ import pytest
 from context_lift.export import read_spec
 from context_lift.lint import REFUSE, WARN, identifiers_in, lint, no_subject
 
-THELOOK = pathlib.Path("examples/thelook/spec")
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+THELOOK = REPO_ROOT / "examples" / "thelook" / "spec"
 
 
 def test_no_subject_fires_on_the_lines_that_motivated_it():
@@ -46,7 +47,9 @@ def test_no_subject_does_not_fire_on_well_formed_rules():
     hit here is a false positive and the check is wrong.
     """
     fired = []
-    for path in sorted((THELOOK / "rules").glob("*.md")):
+    rule_files = sorted((THELOOK / "rules").glob("*.md"))
+    assert rule_files, f"no rule files found under {THELOOK / 'rules'}"
+    for path in rule_files:
         for line in path.read_text().splitlines():
             body = line.strip()
             if body.startswith("- ") and no_subject(body[2:]):

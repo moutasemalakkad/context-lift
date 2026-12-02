@@ -31,7 +31,7 @@ Also out of scope: Ossie's other sub-format, an ontology document keyed on
 tables and metrics, and nothing downstream corresponds to it. A file carrying
 one is reported, not half-read.
 
-Needs the [ossie] extra for `pyyaml`; JSON files need nothing. The import is
+Needs the [yaml] extra for `pyyaml`; JSON files need nothing. The import is
 lazy so the core stays stdlib-only.
 """
 from __future__ import annotations

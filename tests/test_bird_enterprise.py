@@ -7,8 +7,9 @@ import pathlib
 import sys
 
 
-SCRIPT = pathlib.Path(__file__).parents[1] / "examples" / "bird" / "prepare_enterprise.py"
-QUICKSTART = pathlib.Path(__file__).parents[1] / "examples" / "bird" / "enterprise_quickstart.py"
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "examples" / "bird" / "prepare_enterprise.py"
+QUICKSTART = REPO_ROOT / "examples" / "bird" / "enterprise_quickstart.py"
 
 
 def load_module():
@@ -172,7 +173,7 @@ def test_the_bird_result_quotes_the_paired_per_question_interval():
     import pathlib
 
     result = json.loads(
-        pathlib.Path("examples/bird/enterprise_result.json").read_text())
+        (REPO_ROOT / "examples" / "bird" / "enterprise_result.json").read_text())
     n = result["targeted_questions"]
     fixed, broke = result["question_fixed"], result["question_broke"]
 

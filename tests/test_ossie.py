@@ -233,3 +233,18 @@ def test_a_json_ossie_file_reads_without_pyyaml(tmp_path):
     path.write_text(json.dumps(yaml.safe_load(MODEL)), encoding="utf-8")
 
     assert read_ossie(path).spec_version == "0.2.0.dev0"
+
+
+def test_missing_pyyaml_error_and_module_doc_reference_yaml_extra(tmp_path, monkeypatch):
+    import sys
+    import context_lift.ossie as ossie_mod
+
+    assert "[ossie]" not in (ossie_mod.__doc__ or "")
+    assert "[yaml]" in (ossie_mod.__doc__ or "")
+
+    path = write(tmp_path, MODEL)
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    with pytest.raises(SystemExit) as missing:
+        read_ossie(path)
+    assert "[yaml]" in str(missing.value)
+    assert "[ossie]" not in str(missing.value)

@@ -110,3 +110,9 @@ def test_every_core_verb_exists(verb):
     """Guards a typo in CORE_VERBS: a misspelled name would silently hide the
     real verb and list nothing in its place."""
     assert verb in _build_parser()._subparsers._group_actions[0].choices
+
+
+def test_help_description_has_no_repeated_shown_word():
+    collapsed = " ".join(help_text().split())
+    assert "shown shown" not in collapsed
+    assert "in the order shown by `contextlift next`" in collapsed

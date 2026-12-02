@@ -822,7 +822,7 @@ class DataplexTransport:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def __init__(self, project: str, location: str, *, credentials=None,
-                 page_size: int = 10, sleep=None):
+                 page_size: int = 10, sleep=None, client=None):
         # Injectable so a test can exercise the retry path without waiting
         # seven real seconds for it.
         import time as _time
@@ -843,12 +843,13 @@ class DataplexTransport:
         # already open, forks a process grpc knows about: every push printed
         # "I0905 ... ev_poll_posix.cc:593] FD from fork parent still in poll
         # list", twice, in the gap between the last page and the first term.
-        if credentials is None:
+        if credentials is None and client is None:
             import google.auth
             credentials, _ = google.auth.default()
         self._credentials = credentials
-        self._client = dataplex_v1.CatalogServiceClient(
-            credentials=credentials, client_info=identity.client_info())
+        # Built lazily on first RPC unless injected, so offline tests never
+        # trigger gRPC channel creation or google-auth mTLS discovery.
+        self._catalog_client = client
         self._glossary_client = None        # built on the first upsert_term
         self._glossaries_seen: set[str] = set()
         self._categories_seen: set[str] = set()
@@ -858,6 +859,20 @@ class DataplexTransport:
         # entry names carry the number; when the caller gave the id, the
         # number is learned from the first name the catalog hands back
         self._project_number = project if project.isdigit() else ""
+
+    @property
+    def _client(self):
+        if self._catalog_client is None:
+            if self._credentials is None:
+                import google.auth
+                self._credentials, _ = google.auth.default()
+            self._catalog_client = self._types.CatalogServiceClient(
+                credentials=self._credentials, client_info=identity.client_info())
+        return self._catalog_client
+
+    @_client.setter
+    def _client(self, value) -> None:
+        self._catalog_client = value
 
     def search(self, query: str) -> list[str]:
         request = self._types.SearchEntriesRequest(
@@ -1091,6 +1106,9 @@ class DataplexTransport:
 
     def _glossary(self):
         if self._glossary_client is None:
+            if self._credentials is None:
+                import google.auth
+                self._credentials, _ = google.auth.default()
             self._glossary_client = self._types.BusinessGlossaryServiceClient(
                 credentials=self._credentials, client_info=identity.client_info())
         return self._glossary_client
@@ -1384,9 +1402,11 @@ class DataplexTransport:
                 "type and the group the first time)", denied) from denied
 
 
-def transport_for(project: str, location: str, *, credentials=None) -> CatalogTransport:
+def transport_for(project: str, location: str, *, credentials=None,
+                  client=None) -> CatalogTransport:
     """The live transport. `project` is the id or the number; `location` is
     where the entry group lives (`us` for a US BigQuery dataset), which is
     also where `lookupContext` is attributed. The import is inside the class,
     so the fast path never needs the extra."""
-    return DataplexTransport(project, location, credentials=credentials)
+    return DataplexTransport(project, location, credentials=credentials,
+                             client=client)

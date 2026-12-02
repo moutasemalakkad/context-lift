@@ -2224,7 +2224,7 @@ def _cmd_classes(args: argparse.Namespace) -> int:
     from .confirm import confirm_paid
     from .harness import evaluate
     from .leakage import split_golds
-    from .round import Gold, _ask_arm, _read_checkpoint
+    from .round import Gold, _ask_arm, _lookups, _read_checkpoint
     from .runners.ca_api import CaApiRunner
 
     _require_file(args.golds, "the gold set CSV (--golds)")
@@ -2256,19 +2256,41 @@ def _cmd_classes(args: argparse.Namespace) -> int:
         print(f"  [{label}] {'cached' if reused else 'asked '} "
               f"{index}/{total} {scored_id}", flush=True)
 
-    rows = _ask_arm(subset, treatment, runner.answer, 1, progress,
-                    args.checkpoint, done, answers)
-    full = evaluate(executor, rows, gold_cache=cache)
+    full_rows = _ask_arm(subset, treatment, runner.answer, 1, progress,
+                         args.checkpoint, done, answers)
 
-    reports = {}
+    arm_rows_by_name = {}
+    looked_up: set[str] = set()
     for item in removed:
         arm_rows = _ask_arm(subset, item.arm, runner.answer, 1, progress,
                             args.checkpoint, done, answers)
-        reports[item.name] = (evaluate(executor, arm_rows, gold_cache=cache),
+        arm_rows_by_name[item.name] = arm_rows
+        looked_up |= _lookups(full_rows, arm_rows, answers,
+                              treatment.arm_id, item.arm.arm_id)
+
+    # A CA API matchedQuery hit runs a stored example verbatim with pred_sql=None.
+    # Dropping those ids from every arm via _lookups() keeps them from being
+    # graded as PRED_ERROR and keeps every class on the same paired baseline.
+    scored_full = [r for r in full_rows if r[0] not in looked_up]
+    full = evaluate(executor, scored_full, gold_cache=cache)
+
+    reports = {}
+    for item in removed:
+        scored_arm = [r for r in arm_rows_by_name[item.name]
+                      if r[0] not in looked_up]
+        reports[item.name] = (evaluate(executor, scored_arm, gold_cache=cache),
                               item.held)
 
     print("")
-    print(priced_text(price(full, reports), len(subset)))
+    if looked_up:
+        print(f"  {len(looked_up)} working answer(s) ran a stored example "
+              f"instead of writing SQL, and are left out of the numbers below "
+              f"({len(scored_full)} of {len(subset)} scored)")
+    if not scored_full:
+        print("  every working question was answered by a stored example, so "
+              "there are no text-to-SQL answers left to price")
+    else:
+        print(priced_text(price(full, reports), len(scored_full)))
 
     # THE SECOND AXIS, and it answers a different question from the accuracy
     # above. An agent without good context explores more: more schema reads,
@@ -2296,6 +2318,8 @@ def _cmd_classes(args: argparse.Namespace) -> int:
 
         rows_for_cost = []
         for (arm_id, scored_id), record in answers.items():
+            if scored_id in looked_up:
+                continue
             job = str(record.get("job_id") or "").strip()
             if not job:
                 continue
@@ -5585,7 +5609,7 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         prog="contextlift",
         description="Measure whether curated context makes a data agent more "
         "accurate, and find what to fix next. Stages run in the order shown "
-        "shown by `contextlift next`.",
+        "by `contextlift next`.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
