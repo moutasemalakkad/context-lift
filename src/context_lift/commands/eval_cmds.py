@@ -1391,12 +1391,51 @@ def _cmd_round(args: argparse.Namespace) -> int:
             )
         print(f"  wrote {out} ({len(result.rows)} scored rows)")
     if args.out:
+        holdout_ci = (
+            result.holdout.lift_interval()
+            if result.holdout is not None and result.holdout.n_defended > 0
+            else None
+        )
+        if result.holdout is None:
+            holdout_fixed_ids: list[str] = []
+            holdout_broke_ids: list[str] = []
+        elif result.holdout.per_question:
+            holdout_fixed_ids = [
+                str(e["id"]) for e in result.holdout.per_question if e.get("status") == "fixed"
+            ]
+            holdout_broke_ids = [
+                str(e["id"]) for e in result.holdout.per_question if e.get("status") == "broke"
+            ]
+        else:
+            holdout_fixed_ids = list(result.holdout.fixed_ids)
+            holdout_broke_ids = list(result.holdout.broke_ids)
+
+        def _split_rates(ablation) -> dict | None:
+            if ablation is None:
+                return None
+            return {
+                "control_rate": ablation.without_context.point,
+                "treatment_rate": ablation.with_context.point,
+                "lift_pp": ablation.lift * 100,
+                "n_scored": ablation.n_questions or ablation.n_paired,
+                "without_correct": ablation.without_context.k,
+                "with_correct": ablation.with_context.k,
+            }
+
         pathlib.Path(args.out).write_text(json.dumps({
             "round": {
                 "verdict": result.verdict.word,
                 "reason": result.verdict.reason,
+                "without_rate": (None if result.holdout is None
+                                 else result.holdout.without_context.point),
+                "with_rate": (None if result.holdout is None
+                              else result.holdout.with_context.point),
                 "lift_pp": None if result.holdout is None else result.holdout.lift * 100,
+                "ci_low_pp": None if holdout_ci is None else holdout_ci[0] * 100,
+                "ci_high_pp": None if holdout_ci is None else holdout_ci[1] * 100,
                 "p_value": result.verdict.p_value,
+                "fixed_ids": holdout_fixed_ids,
+                "broke_ids": holdout_broke_ids,
                 "n_curate": len(result.curate_ids),
                 "n_holdout": len(result.holdout_ids),
                 # How many answers each set could actually be compared on,
@@ -1407,6 +1446,8 @@ def _cmd_round(args: argparse.Namespace) -> int:
                                     result.curate.n_questions or result.curate.n_paired),
                 "n_scored_holdout": (None if result.holdout is None else
                                      result.holdout.n_questions or result.holdout.n_paired),
+                "holdout": _split_rates(result.holdout),
+                "curate": _split_rates(result.curate),
                 "lookups_curate": len(result.lookups.get("curate") or []),
                 "lookups_holdout": len(result.lookups.get("holdout") or []),
                 "k_repeats": result.k_repeats,
@@ -1991,7 +2032,10 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
         from ..ledger import record_reads
         record_reads(ledger_path, touched_reserved, holdout_ledger, scored=True)
     if only is not None:
-        print(f"restricted to {len(only)} ids from {args.ids}: {without.n_scored} scored per arm\n")
+        print(
+            f"restricted to {len(only)} ids from {args.ids}: {without.n_scored} scored per arm\n",
+            file=sys.stderr if args.json else sys.stdout,
+        )
     if executor is not None:
         _record_sql_spend(args, executor)
     if _emit_json(args, report):

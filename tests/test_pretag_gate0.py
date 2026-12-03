@@ -18,7 +18,9 @@ Covers:
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
+import os
 import pathlib
 import shlex
 import subprocess
@@ -31,7 +33,7 @@ from context_lift import cli, demo
 from context_lift.ablate import ablate, verdict_word
 from context_lift.attribute import attribute, parse_rules
 from context_lift.executor import DuckDBExecutor, read_only_violation
-from context_lift.harness import EvalReport, QuestionResult
+from context_lift.harness import EvalReport, QuestionResult, save_report
 from context_lift.leakage import check_leakage, normalize_sql
 from context_lift.metrics import proportion
 from context_lift.pr_summary import PR_COMMENT_MARKER, format_pr_summary
@@ -172,6 +174,15 @@ def test_pr_summary_ingests_real_round_out_end_to_end(tmp_path, capsys):
     rc_round = cli.main(commands[1] + ["--out", str(round_json)])
     assert rc_round == 0
     assert round_json.is_file()
+    round_payload = json.loads(round_json.read_text(encoding="utf-8"))
+    rd = round_payload["round"]
+    assert rd["without_rate"] == pytest.approx(2 / 9, abs=1e-4)
+    assert rd["with_rate"] == pytest.approx(1.0, abs=1e-4)
+    assert rd["holdout"]["control_rate"] == pytest.approx(2 / 9, abs=1e-4)
+    assert rd["holdout"]["treatment_rate"] == pytest.approx(1.0, abs=1e-4)
+    assert rd["curate"]["control_rate"] == pytest.approx(8 / 21, abs=1e-4)
+    assert rd["curate"]["treatment_rate"] == pytest.approx(1.0, abs=1e-4)
+    assert rd["control_rate"]["point"] == pytest.approx(10 / 30, abs=1e-4)
 
     capsys.readouterr()
     rc_md = cli.main(["pr-summary", "--report", str(round_json), "--format", "markdown"])
@@ -181,7 +192,10 @@ def test_pr_summary_ingests_real_round_out_end_to_end(tmp_path, capsys):
     assert "NOT RUN" not in md
     assert "**REAL GAIN**" in md
     assert "+77.8 pts" in md
+    assert "95% CI:" in md
     assert "over 9 question(s)" in md
+    assert "| Strict | 22.2% | 100.0% | +77.8 pts |" in md
+    assert "| Strict | n/a |" not in md
     assert "Leakage check: PASS" in md
     assert "Context lint: PASS" in md
 
@@ -190,11 +204,171 @@ def test_pr_summary_ingests_real_round_out_end_to_end(tmp_path, capsys):
     parsed = json.loads(capsys.readouterr().out)
     assert rc_json == 0
     assert parsed["verdict"]["ruling"] == "REAL GAIN"
+    assert parsed["verdict"]["without_rate"] == pytest.approx(2 / 9, abs=1e-4)
+    assert parsed["verdict"]["with_rate"] == pytest.approx(1.0, abs=1e-4)
     assert parsed["verdict"]["lift"] == pytest.approx(7 / 9, abs=1e-4)
     assert parsed["verdict"]["n_questions"] == 9
     assert parsed["safety"]["leakage_clean"] is True
     assert parsed["safety"]["lint_passed"] is True
+    assert parsed["accuracy"]["strict"]["without"] == pytest.approx(2 / 9, abs=1e-4)
+    assert parsed["accuracy"]["strict"]["with"] == pytest.approx(1.0, abs=1e-4)
     assert parsed["accuracy"]["strict"]["lift"] == pytest.approx(7 / 9, abs=1e-4)
+
+
+def test_pr_summary_round_out_zero_baseline_renders_numeric_percentages(tmp_path, capsys):
+    round_json = tmp_path / "round_zero_base.json"
+    round_json.write_text(
+        json.dumps({
+            "round": {
+                "verdict": "REAL GAIN",
+                "reason": "the held-out questions moved +100.0 points (p = 0.0039), and they were read once",
+                "lift_pp": 100.0,
+                "n_curate": 20,
+                "n_holdout": 9,
+                "n_scored_holdout": 9,
+                "holdout": {
+                    "control_rate": 0.0,
+                    "treatment_rate": 1.0,
+                    "lift_pp": 100.0,
+                    "n_scored": 9,
+                },
+                "curate": {
+                    "control_rate": 0.1,
+                    "treatment_rate": 0.9,
+                    "lift_pp": 80.0,
+                    "n_scored": 20,
+                },
+            },
+            "gates": [["leak", True, "0 leaked"], ["lint", True, "clean"]],
+        }),
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    rc = cli.main(["pr-summary", "--report", str(round_json), "--format", "markdown"])
+    md = capsys.readouterr().out
+    assert rc == 0
+    assert "| Strict | 0.0% | 100.0% | +100.0 pts |" in md
+    assert "| Strict | n/a |" not in md
+
+
+def test_pr_summary_stdin_piping_from_ablate_json(tmp_path, monkeypatch, capsys):
+    ids = [f"q{i}" for i in range(1, 11)]
+    base_report = tmp_path / "base_report.json"
+    ctx_report = tmp_path / "ctx_report.json"
+    save_report(_make_eval_report([(qid, qid in ("q1", "q2")) for qid in ids]), base_report)
+    save_report(_make_eval_report([(qid, qid != "q10") for qid in ids]), ctx_report)
+
+    lint_json = tmp_path / "lint.json"
+    lint_json.write_text(json.dumps({"passed": True, "findings": []}), encoding="utf-8")
+
+    # 1. Real CLI `ablate --json` output piped into `pr-summary --format markdown`
+    capsys.readouterr()
+    rc_ab = cli.main([
+        "ablate",
+        "--without-report", str(base_report),
+        "--with-report", str(ctx_report),
+        "--json",
+    ])
+    ablate_stdout = capsys.readouterr().out
+    assert rc_ab == 0
+    assert json.loads(ablate_stdout)["n_questions"] == 10
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(ablate_stdout))
+    capsys.readouterr()
+    rc_pipe = cli.main(["pr-summary", "--lint", str(lint_json), "--format", "markdown"])
+    md_pipe = capsys.readouterr().out
+    assert rc_pipe == 0
+    assert PR_COMMENT_MARKER in md_pipe
+    assert "NOT RUN" not in md_pipe
+    assert "**REAL GAIN**" in md_pipe
+    assert "| Strict | 20.0% | 90.0% | +70.0 pts |" in md_pipe
+    assert "95% CI:" in md_pipe
+    assert "Question flips: fixed 7, broke 0" in md_pipe
+    assert "Context lint: PASS" in md_pipe
+
+    # 2. Explicit `--report -` with piped JSON
+    monkeypatch.setattr(sys, "stdin", io.StringIO(ablate_stdout))
+    capsys.readouterr()
+    rc_dash = cli.main(["pr-summary", "--report", "-", "--format", "markdown"])
+    md_dash = capsys.readouterr().out
+    assert rc_dash == 0
+    assert "**REAL GAIN**" in md_dash
+    assert "| Strict | 20.0% | 90.0% | +70.0 pts |" in md_dash
+
+    # 3. End-to-end subprocess pipe: `ablate --json ... | pr-summary --format markdown`
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src") + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    ab_proc = subprocess.run(
+        [
+            sys.executable, "-m", "context_lift.cli",
+            "ablate",
+            "--without-report", str(base_report),
+            "--with-report", str(ctx_report),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    pr_proc = subprocess.run(
+        [sys.executable, "-m", "context_lift.cli", "pr-summary", "--format", "markdown"],
+        input=ab_proc.stdout,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert PR_COMMENT_MARKER in pr_proc.stdout
+    assert "**REAL GAIN**" in pr_proc.stdout
+    assert "| Strict | 20.0% | 90.0% | +70.0 pts |" in pr_proc.stdout
+
+    # 4. `ablate --ids ... --json` keeps stdout pure JSON so piping works with `--ids`
+    ids_file = tmp_path / "ids.txt"
+    ids_file.write_text("\n".join(ids) + "\n", encoding="utf-8")
+    capsys.readouterr()
+    rc_ids = cli.main([
+        "ablate",
+        "--without-report", str(base_report),
+        "--with-report", str(ctx_report),
+        "--ids", str(ids_file),
+        "--json",
+    ])
+    ids_cap = capsys.readouterr()
+    assert rc_ids == 0
+    assert json.loads(ids_cap.out)["n_questions"] == 10
+
+    # 5. Backward-compatible empty non-TTY stdin and TTY stdin without `--report`
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    capsys.readouterr()
+    assert cli.main(["pr-summary", "--format", "markdown"]) == 0
+    assert "**NOT RUN**" in capsys.readouterr().out
+
+    class _FakeTty:
+        def isatty(self) -> bool:
+            return True
+
+        def read(self) -> str:
+            raise AssertionError("pr-summary must not block reading from an interactive TTY")
+
+    monkeypatch.setattr(sys, "stdin", _FakeTty())
+    capsys.readouterr()
+    assert cli.main(["pr-summary", "--format", "markdown"]) == 0
+    assert "**NOT RUN**" in capsys.readouterr().out
+
+    # 6. Explicit `--report -` fails cleanly on empty stdin, and piped bad JSON fails cleanly
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    capsys.readouterr()
+    assert cli.main(["pr-summary", "--report", "-", "--format", "markdown"]) == 2
+    assert "empty input" in capsys.readouterr().err.lower()
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("not valid json"))
+    capsys.readouterr()
+    assert cli.main(["pr-summary", "--format", "markdown"]) == 2
+    assert "parse json" in capsys.readouterr().err.lower()
 
 
 def _make_eval_report(outcomes: list[tuple[str, bool]]) -> EvalReport:

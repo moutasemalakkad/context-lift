@@ -206,16 +206,30 @@ def _cmd_pr_summary(args: argparse.Namespace) -> int:
     safety, strict against tolerant accuracy, the Conflict Radar, cost per
     correct answer and the rules behind the change. Free: it reads files the
     other commands already wrote and runs nothing."""
-    from ..pr_summary import format_pr_summary, load_pr_summary_inputs
+    from ..pr_summary import format_pr_summary, load_pr_summary_inputs, read_stdin_report
 
     for flag, value in (("--report", args.report), ("--tolerate-report", args.tolerate_report),
                         ("--lint", args.lint), ("--attribution", args.attribution),
                         ("--cost", args.cost), ("--safety", args.safety)):
+        if flag == "--report" and value == "-":
+            continue
         if value and not pathlib.Path(value).is_file():
             print(f"pr-summary: {flag} {value} does not exist", file=sys.stderr)
             return 2
+
+    report_path = args.report
+    report_data = None
+    if report_path is None or report_path == "-":
+        try:
+            report_data = read_stdin_report(explicit=(report_path == "-"))
+        except ValueError as exc:
+            print(f"pr-summary: {exc}", file=sys.stderr)
+            return 2
+        report_path = None
+
     summary = load_pr_summary_inputs(
-        report_path=args.report,
+        report_path=report_path,
+        report_data=report_data,
         tolerate_report_path=args.tolerate_report,
         lint_path=args.lint,
         attribution_path=args.attribution,

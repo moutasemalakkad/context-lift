@@ -2075,7 +2075,7 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                               default="markdown",
                               help="markdown for a PR comment (default), or json")
     pr_summary_p.add_argument("--report", default=None, metavar="FILE",
-                              help="a saved ablate or round JSON report, scored strictly")
+                              help="a saved ablate or round JSON report, scored strictly (use '-' or pipe JSON on stdin)")
     pr_summary_p.add_argument("--tolerate-report", default=None, metavar="FILE",
                               help="the same comparison scored with --extra-columns tolerate")
     pr_summary_p.add_argument("--lint", default=None, metavar="FILE",

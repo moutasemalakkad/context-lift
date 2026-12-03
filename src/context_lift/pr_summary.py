@@ -83,6 +83,60 @@ def _extract_rate(value: Any) -> float | None:
     return None
 
 
+def _first_rate(mapping: Mapping[str, Any], keys: Sequence[str]) -> float | None:
+    for key in keys:
+        if key in mapping:
+            rate = _extract_rate(mapping[key])
+            if rate is not None:
+                return rate
+    return None
+
+
+def _stdin_is_tty(stream: Any) -> bool:
+    isatty = getattr(stream, "isatty", None)
+    if not callable(isatty):
+        return True
+    try:
+        return bool(isatty())
+    except (OSError, ValueError):
+        return True
+
+
+def read_stdin_report(*, explicit: bool = False) -> dict[str, Any] | None:
+    """Read a JSON report object from sys.stdin when piped or requested via '-'.
+
+    When `explicit` is False (no `--report` flag given), returns None if stdin
+    is a TTY, unavailable/captured, or empty so no-arg and CI invocations stay
+    backward-compatible. Raises ValueError on malformed JSON or empty explicit
+    `--report -` input.
+    """
+    stream = sys.stdin
+    if stream is None:
+        if explicit:
+            raise ValueError("--report - requested stdin, but stdin is unavailable")
+        return None
+    if not explicit and _stdin_is_tty(stream):
+        return None
+    try:
+        raw = stream.read()
+    except (OSError, ValueError) as exc:
+        if explicit:
+            raise ValueError(f"could not read --report from stdin: {exc}") from exc
+        return None
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        if explicit:
+            raise ValueError("--report - received empty input on stdin")
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"failed to parse JSON report from stdin: {exc}") from exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError("JSON report from stdin must be a JSON object")
+    return dict(parsed)
+
+
 def _format_flip_ref(item: Any) -> str:
     if isinstance(item, (list, tuple)) and item:
         qid = str(item[0])
@@ -104,13 +158,34 @@ def _normalize_accuracy_pair(data: Mapping[str, Any] | None) -> dict[str, float 
     # Native `round --out` schema: {"round": {...}, "gates": [...]}
     if isinstance(data.get("round"), Mapping):
         rd = data["round"]
-        without = _extract_rate(rd.get("without_rate", rd.get("without")))
-        with_ = _extract_rate(rd.get("with_rate", rd.get("with")))
+        holdout_section = rd.get("holdout") if isinstance(rd.get("holdout"), Mapping) else {}
+        without = _first_rate(
+            rd,
+            ("without_rate", "without", "holdout_without_rate", "holdout_control_rate", "baseline_rate"),
+        )
+        if without is None and holdout_section:
+            without = _first_rate(
+                holdout_section,
+                ("without_rate", "control_rate", "without_context", "without", "baseline"),
+            )
+        with_ = _first_rate(
+            rd,
+            ("with_rate", "with", "holdout_with_rate", "holdout_treatment_rate", "candidate_rate"),
+        )
+        if with_ is None and holdout_section:
+            with_ = _first_rate(
+                holdout_section,
+                ("with_rate", "treatment_rate", "with_context", "with", "candidate"),
+            )
         lift: float | None = None
         if rd.get("lift_pp") is not None:
             lift = float(rd["lift_pp"]) / 100.0
         elif rd.get("lift") is not None:
             lift = float(rd["lift"])
+        elif holdout_section.get("lift_pp") is not None:
+            lift = float(holdout_section["lift_pp"]) / 100.0
+        elif holdout_section.get("lift") is not None:
+            lift = float(holdout_section["lift"])
         if (
             without is None
             and rd.get("n_curate") == 0
@@ -137,10 +212,15 @@ def _normalize_accuracy_pair(data: Mapping[str, Any] | None) -> dict[str, float 
             return None
         return {"without": without, "with": with_, "lift": lift}
 
-    without = _extract_rate(data.get("without", data.get("without_rate", data.get("baseline"))))
-    with_ = _extract_rate(data.get("with", data.get("with_rate", data.get("candidate"))))
+    without = _first_rate(data, ("without", "without_rate", "control_rate", "baseline"))
+    with_ = _first_rate(data, ("with", "with_rate", "treatment_rate", "candidate"))
     lift_raw = data.get("lift")
-    lift = float(lift_raw) if lift_raw is not None else None
+    if lift_raw is not None:
+        lift = float(lift_raw)
+    elif data.get("lift_pp") is not None:
+        lift = float(data["lift_pp"]) / 100.0
+    else:
+        lift = None
     if lift is None and without is not None and with_ is not None:
         lift = with_ - without
     if without is None and with_ is None and lift is None:
@@ -301,10 +381,15 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
     # 1. Native `round --out` payload: {"round": {...}, "gates": [...]}
     if isinstance(verdict_dict.get("round"), Mapping):
         rd = verdict_dict["round"]
+        holdout_section = rd.get("holdout") if isinstance(rd.get("holdout"), Mapping) else {}
         acc = _normalize_accuracy_pair(verdict_dict) or {}
         n_q = rd.get("n_scored_holdout")
+        if n_q is None and holdout_section.get("n_scored") is not None:
+            n_q = holdout_section.get("n_scored")
         if n_q is None:
-            n_q = rd.get("n_holdout", rd.get("n_questions"))
+            n_q = rd.get("n_holdout")
+        if n_q is None:
+            n_q = rd.get("n_questions")
         ci_low = rd.get("ci_low")
         if ci_low is None and rd.get("ci_low_pp") is not None:
             ci_low = float(rd["ci_low_pp"]) / 100.0
@@ -325,6 +410,13 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
         if lookups_h:
             caveats.append(f"{lookups_h} held-out answer(s) used a stored example lookup")
 
+        fixed_ids = rd.get("fixed_ids")
+        if fixed_ids is None:
+            fixed_ids = holdout_section.get("fixed_ids")
+        broke_ids = rd.get("broke_ids")
+        if broke_ids is None:
+            broke_ids = holdout_section.get("broke_ids")
+
         return {
             "ruling": str(rd.get("verdict") or rd.get("ruling") or "NOT RUN"),
             "without_rate": acc.get("without"),
@@ -333,8 +425,8 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
             "ci_low": float(ci_low) if ci_low is not None else None,
             "ci_high": float(ci_high) if ci_high is not None else None,
             "n_questions": int(n_q) if n_q is not None else None,
-            "fixed_ids": [str(x) for x in (rd.get("fixed_ids") or [])],
-            "broke_ids": [str(x) for x in (rd.get("broke_ids") or [])],
+            "fixed_ids": [str(x) for x in (fixed_ids or [])],
+            "broke_ids": [str(x) for x in (broke_ids or [])],
             "caveats": caveats,
         }
 
@@ -459,32 +551,43 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     # 3. Direct flat summary verdict dict
+    flat_without = _first_rate(verdict_dict, ("without_rate", "without", "control_rate", "baseline"))
+    flat_with = _first_rate(verdict_dict, ("with_rate", "with", "treatment_rate", "candidate"))
+    flat_lift: float | None = None
+    if verdict_dict.get("lift") is not None:
+        flat_lift = float(verdict_dict["lift"])
+    elif verdict_dict.get("lift_pp") is not None:
+        flat_lift = float(verdict_dict["lift_pp"]) / 100.0
+    elif flat_without is not None and flat_with is not None:
+        flat_lift = flat_with - flat_without
+
     return {
-        "ruling": str(verdict_dict.get("ruling") or verdict_dict.get("verdict") or "NOT RUN"),
-        "without_rate": (
-            float(verdict_dict["without_rate"])
-            if verdict_dict.get("without_rate") is not None
-            else None
+        "ruling": str(
+            verdict_dict.get("ruling")
+            or verdict_dict.get("verdict")
+            or verdict_dict.get("word")
+            or "NOT RUN"
         ),
-        "with_rate": (
-            float(verdict_dict["with_rate"])
-            if verdict_dict.get("with_rate") is not None
-            else None
-        ),
-        "lift": (
-            float(verdict_dict["lift"])
-            if verdict_dict.get("lift") is not None
-            else None
-        ),
+        "without_rate": flat_without,
+        "with_rate": flat_with,
+        "lift": flat_lift,
         "ci_low": (
             float(verdict_dict["ci_low"])
             if verdict_dict.get("ci_low") is not None
-            else None
+            else (
+                float(verdict_dict["ci_low_pp"]) / 100.0
+                if verdict_dict.get("ci_low_pp") is not None
+                else None
+            )
         ),
         "ci_high": (
             float(verdict_dict["ci_high"])
             if verdict_dict.get("ci_high") is not None
-            else None
+            else (
+                float(verdict_dict["ci_high_pp"]) / 100.0
+                if verdict_dict.get("ci_high_pp") is not None
+                else None
+            )
         ),
         "n_questions": (
             int(verdict_dict["n_questions"])
@@ -645,9 +748,12 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
         lines.append("- Leakage check: PASS (0 leaked golds)")
     else:
         leaked = [_escape_markdown(x) for x in (safety.get("leaked_ids") or [])[:8]]
-        lines.append(
-            f"- Leakage check: FAIL ({len(safety.get('leaked_ids') or [])} leaked: {', '.join(leaked)})"
-        )
+        if leaked:
+            lines.append(
+                f"- Leakage check: FAIL ({len(safety.get('leaked_ids') or [])} leaked: {', '.join(leaked)})"
+            )
+        else:
+            lines.append("- Leakage check: FAIL")
     if safety.get("holdout_looks") is not None:
         lines.append(f"- Holdout looks recorded: {safety['holdout_looks']}")
     if safety.get("gate_flagged") is not None:
@@ -842,6 +948,7 @@ def format_pr_summary(
 def load_pr_summary_inputs(
     *,
     report_path: str | pathlib.Path | None = None,
+    report_data: Mapping[str, Any] | None = None,
     tolerate_report_path: str | pathlib.Path | None = None,
     lint_path: str | pathlib.Path | None = None,
     attribution_path: str | pathlib.Path | None = None,
@@ -849,7 +956,7 @@ def load_pr_summary_inputs(
     safety_path: str | pathlib.Path | None = None,
     domain: str | None = None,
 ) -> dict[str, Any]:
-    """Load saved JSON outputs from `ablate`, `lint`, and `attribute` into a summary dict."""
+    """Load saved JSON outputs from `ablate`, `round`, `lint`, and `attribute` into a summary dict."""
     def _read_json(path: str | pathlib.Path | None) -> Any:
         if not path:
             return {}
@@ -858,7 +965,12 @@ def load_pr_summary_inputs(
             return {}
         return json.loads(p.read_text(encoding="utf-8"))
 
-    report = _read_json(report_path)
+    if report_data is not None:
+        report: Any = report_data
+    elif report_path == "-":
+        report = read_stdin_report(explicit=True)
+    else:
+        report = _read_json(report_path)
     tolerate = _read_json(tolerate_report_path)
     lint_data = _read_json(lint_path)
     attr_data = _read_json(attribution_path)
@@ -917,6 +1029,13 @@ def load_pr_summary_inputs(
             cost_data.setdefault("without_correct", int(wo["k"]))
         if isinstance(wi, Mapping) and wi.get("k") is not None:
             cost_data.setdefault("with_correct", int(wi["k"]))
+        rd = report.get("round")
+        if isinstance(rd, Mapping) and isinstance(rd.get("holdout"), Mapping):
+            ho = rd["holdout"]
+            if ho.get("without_correct") is not None:
+                cost_data.setdefault("without_correct", int(ho["without_correct"]))
+            if ho.get("with_correct") is not None:
+                cost_data.setdefault("with_correct", int(ho["with_correct"]))
 
     rule_diffs = (
         attr_data.get("rule_diffs")
@@ -943,7 +1062,10 @@ def _main(argv: list[str] | None = None) -> int:
         description="Format evaluation and lint outputs as a GitHub PR comment or JSON.",
     )
     parser.add_argument("--format", dest="fmt", choices=("markdown", "json"), default="markdown")
-    parser.add_argument("--report", help="Saved ablate/round JSON report (strict mode)")
+    parser.add_argument(
+        "--report",
+        help="Saved ablate/round JSON report (strict mode); use '-' or pipe JSON on stdin",
+    )
     parser.add_argument("--tolerate-report", help="Saved ablate/round JSON report (--extra-columns tolerate)")
     parser.add_argument("--lint", help="Saved `contextlift lint --json` output")
     parser.add_argument("--attribution", help="Saved `contextlift attribute --json` output")
@@ -953,8 +1075,19 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", help="Write formatted summary to this file instead of stdout")
     args = parser.parse_args(argv)
 
+    report_path = args.report
+    report_data = None
+    if report_path is None or report_path == "-":
+        try:
+            report_data = read_stdin_report(explicit=(report_path == "-"))
+        except ValueError as exc:
+            print(f"pr-summary: {exc}", file=sys.stderr)
+            return 2
+        report_path = None
+
     summary = load_pr_summary_inputs(
-        report_path=args.report,
+        report_path=report_path,
+        report_data=report_data,
         tolerate_report_path=args.tolerate_report,
         lint_path=args.lint,
         attribution_path=args.attribution,
