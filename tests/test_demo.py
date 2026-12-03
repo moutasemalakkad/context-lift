@@ -45,7 +45,12 @@ def test_half_the_questions_do_not_need_the_rule():
 
 def test_the_demo_ends_with_the_next_command_for_your_own_data():
     """The moment after a demo works is the only moment a person will act."""
-    assert "contextlift round --db sqlite:///YOUR.db" in lines()
+    text = lines()
+    assert "YOUR.db" not in text
+    assert "contextlift gate --db sqlite://" in text
+    assert "contextlift round --db sqlite://" in text
+    assert "contextlift --workspace " in text
+    assert " next" in text
 
 
 def test_the_demo_shows_both_numbers_because_they_answer_different_questions():

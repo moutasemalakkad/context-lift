@@ -18,16 +18,18 @@ stays behind the [gemini] extra.
 from __future__ import annotations
 
 import csv
+import io
 import json
 import pathlib
 import re
 import time
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Callable
 
 from .backends import CredentialsMissing
 from .executor import Executor, first_statement_end
+from .io_atomic import JsonlCheckpoint, atomic_write_text
 
 PROMPT_TEMPLATE = """You write SQL for the {dialect} dialect against this database.
 
@@ -107,42 +109,75 @@ def estimate_run(
     Prompt tokens are exact (the same prompts generate_predictions builds,
     counted by the backend); output tokens are a per-call figure the caller
     supplies, measured from an earlier run when one exists.
+
+    Prompts are built lazily and streamed through a bounded in-flight window
+    so large runs (e.g. 1,000 questions with hundreds of KB of context) never
+    materialize every prompt in memory at once.
     """
     per_question_context = per_question_context or {}
-    prompts = []
-    for question_id, question, _gold in rows:
-        extra = per_question_context.get(question_id, "")
-        merged = context + ("\n" + extra if extra else "")
-        prompts.append(build_prompt(question, schema, merged, dialect))
     # A token count is a free measurement taken BEFORE the paid work, so a
     # network hiccup in it must not end the run it is pricing. One did, twice,
     # with 200 lines of traceback, on the step the loop labels "there is no
     # undo". A credentials problem is different and still fails fast: the first
     # prompt is counted alone so it raises once rather than once per thread.
     estimated = 0
+    estimated_lock = threading.Lock()
 
-    def counted(prompt: str) -> int:
+    def count_row(row: tuple[str, str, str]) -> int:
         nonlocal estimated
+        question_id, question, _gold = row
+        extra = per_question_context.get(question_id, "")
+        merged = (context + "\n" + extra) if extra else context
+        prompt = build_prompt(question, schema, merged, dialect)
         try:
             return count_tokens(prompt)
         except CredentialsMissing:
             raise
         except Exception:                       # noqa: BLE001 - any transport error
-            estimated += 1
+            with estimated_lock:
+                estimated += 1
             # four characters to a token is the usual rule of thumb, and this
             # only has to be close enough to price a step
             return len(prompt) // 4
 
-    counts = [counted(prompts[0])] if prompts else []
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        counts += list(pool.map(counted, prompts[1:]))
+    total_tokens = 0
+    if rows:
+        total_tokens += count_row(rows[0])
+    if len(rows) > 1:
+        worker_count = max(1, workers)
+        if worker_count == 1:
+            for row in rows[1:]:
+                total_tokens += count_row(row)
+        else:
+            max_in_flight = worker_count * 2
+            row_iter = iter(rows[1:])
+            pending = set()
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                try:
+                    for _ in range(max_in_flight):
+                        nxt = next(row_iter, None)
+                        if nxt is None:
+                            break
+                        pending.add(pool.submit(count_row, nxt))
+                    while pending:
+                        done_set, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for fut in done_set:
+                            total_tokens += fut.result()
+                            nxt = next(row_iter, None)
+                            if nxt is not None:
+                                pending.add(pool.submit(count_row, nxt))
+                except BaseException:
+                    for fut in pending:
+                        fut.cancel()
+                    raise
+
     calls = len(rows) * reps
     return {
         "questions": len(rows),
         "reps": reps,
         "calls": calls,
-        "prompt_tokens": sum(counts) * reps,
-        "prompt_tokens_per_call": round(sum(counts) / len(counts)) if counts else 0,
+        "prompt_tokens": total_tokens * reps,
+        "prompt_tokens_per_call": round(total_tokens / len(rows)) if rows else 0,
         # how many prompts the counter could not reach, so a caller can say the
         # price is an approximation rather than printing it as measured
         "prompts_estimated": estimated,
@@ -220,6 +255,7 @@ def generate_predictions(
     routed: dict[str, str] | None = None,
     notes: dict[str, str] | None = None,
     stats: dict | None = None,
+    checkpoint: str | pathlib.Path | None = None,
 ) -> list[tuple[str, str, str, str]]:
     """Generate one prediction per (id, question, gold_sql) row.
 
@@ -229,6 +265,11 @@ def generate_predictions(
     Returns rows shaped for the scoring CSV: (id, question, gold_sql,
     pred_sql). The gold rides along untouched so the output feeds `score`
     directly; it is never shown to the backend.
+
+    When `checkpoint` is provided, completed rows are stored in an append-only
+    O(1) JSONL file (`JsonlCheckpoint`). Resuming skips already-checkpointed
+    question ids for the same `rep` without calling `backend`, and recovers
+    cleanly from a truncated trailing line or legacy JSON checkpoint.
 
     retry_executor turns on the check-and-feed-back-once loop: the draft is
     checked without running it (a warehouse dry run, SQLite's EXPLAIN), a
@@ -244,11 +285,34 @@ def generate_predictions(
     returns lands in `routed` keyed by question id.
     """
     per_question_context = per_question_context or {}
+    ckpt = JsonlCheckpoint(checkpoint) if checkpoint is not None else None
+    completed: dict[str, dict] = {}
+    if ckpt is not None:
+        for rec in ckpt.read_records():
+            if "rep" in rec and rec["rep"] != rep:
+                continue
+            qid = rec.get("id") if "id" in rec else rec.get("question_id")
+            if qid is not None and ("pred_sql" in rec or "sql" in rec):
+                completed[str(qid)] = rec
+
+    state_lock = threading.Lock()
 
     def one(row: tuple[str, str, str]) -> tuple[str, str, str, str]:
         question_id, question, gold_sql = row
+        if question_id in completed:
+            rec = completed[question_id]
+            sql = str(rec["pred_sql"] if "pred_sql" in rec else rec.get("sql", ""))
+            table = str(rec.get("table") or "")
+            note = str(rec.get("note") or "")
+            with state_lock:
+                if table and routed is not None:
+                    routed[question_id] = table
+                if note and notes is not None:
+                    notes[question_id] = note
+            return question_id, question, gold_sql, sql
+
         extra = per_question_context.get(question_id, "")
-        merged = context + ("\n" + extra if extra else "")
+        merged = (context + "\n" + extra) if extra else context
         structured = getattr(backend, "structured", False)
         table = note = ""
         prompt = payload = None
@@ -259,10 +323,12 @@ def generate_predictions(
                        "schema": schema, "context": merged}
             raw = backend(json.dumps(payload))
             sql, table, note = parse_runner_output(raw)
-            if stats is not None and "runner_config" not in stats:
-                config = runner_config_in(raw)
-                if config:
-                    stats["runner_config"] = config
+            if stats is not None:
+                with state_lock:
+                    if "runner_config" not in stats:
+                        config = runner_config_in(raw)
+                        if config:
+                            stats["runner_config"] = config
         else:
             prompt = build_prompt(question, schema, merged, dialect)
             sql = ""
@@ -276,7 +342,8 @@ def generate_predictions(
             problem = problem_with(retry_executor, sql)
             if problem is not None:
                 if stats is not None:
-                    stats["retried"] = stats.get("retried", 0) + 1
+                    with state_lock:
+                        stats["retried"] = stats.get("retried", 0) + 1
                 if structured:
                     # the routed table rides back so a runner can stay stateless
                     # and correct the same routing decision, not make a new one
@@ -295,10 +362,19 @@ def generate_predictions(
                             sql = corrected
                     except Exception:  # noqa: BLE001
                         pass
-        if table and routed is not None:
-            routed[question_id] = table
-        if note and notes is not None:
-            notes[question_id] = note
+        with state_lock:
+            if table and routed is not None:
+                routed[question_id] = table
+            if note and notes is not None:
+                notes[question_id] = note
+        if ckpt is not None:
+            ckpt.append({
+                "id": question_id,
+                "rep": rep,
+                "pred_sql": sql,
+                "table": table,
+                "note": note,
+            })
         return question_id, question, gold_sql, sql
 
     done = 0
@@ -343,13 +419,12 @@ def write_predictions(
     column is added only when a runner said something about an answer (an
     abstention, mostly); every reader ignores columns it does not know."""
     path = pathlib.Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)   # arms/base.csv on a fresh workspace
-    with open(path, "w", newline="") as handle:
-        writer = csv.writer(handle)
-        if notes:
-            writer.writerow(["id", "question", "gold_sql", "pred_sql", "note"])
-            writer.writerows([*row, notes.get(row[0], "")] for row in rows)
-        else:
-            writer.writerow(["id", "question", "gold_sql", "pred_sql"])
-            writer.writerows(rows)
-    return path
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    if notes:
+        writer.writerow(["id", "question", "gold_sql", "pred_sql", "note"])
+        writer.writerows([*row, notes.get(row[0], "")] for row in rows)
+    else:
+        writer.writerow(["id", "question", "gold_sql", "pred_sql"])
+        writer.writerows(rows)
+    return atomic_write_text(path, buf.getvalue())

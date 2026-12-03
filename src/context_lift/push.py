@@ -13,16 +13,18 @@ that comes back shorter than what went in is reported with its cause.
 Exports: PushStore, PushTransport, PushResult, push, pages_in, page_record,
 stamp, stamp_of, unstamped, content_sha256, verify_readback, verify_written,
 tally, term_lines, slug, examples_in_bank, query_entry_id, project_number_of,
-entry_group_of, holdout_guard, take_push_lock, PushAlreadyRunning,
-previous_records, write_manifest, format_summary.
+entry_group_of, holdout_guard, take_push_lock, release_push_lock, PushLock,
+PushAlreadyRunning, previous_records, write_manifest, format_summary.
 
 Nothing here talks to a network. The store and its transport are passed in
 (the two Protocols below); the live ones live in catalog.py.
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
+import threading
 import time
 import json
 import pathlib
@@ -40,6 +42,7 @@ from .draft import DRAFT_MARK, READ_BUDGET_CHARS
 # and matches spec terms to stored ones by the id. Re-exported here because
 # callers and tests import them from this module.
 from .export import LABELS, slug  # noqa: F401 - re-exported on purpose
+from .io_atomic import FileLock, atomic_write_json
 from .leakage import LeakageReport, check_leakage
 from .mine import tables_named
 
@@ -843,29 +846,169 @@ def _sha(text: str) -> str:
 # ---- the lock --------------------------------------------------------------
 
 class PushAlreadyRunning(RuntimeError):
-    """The lock file names a process that is still alive."""
+    """The lock file is held by another active catalog-push process."""
+
+
+_ACTIVE_LOCKS_GUARD = threading.Lock()
+_ACTIVE_LOCKS: dict[pathlib.Path, FileLock] = {}
+
+
+def _release_all_active_locks() -> None:
+    with _ACTIVE_LOCKS_GUARD:
+        locks = list(_ACTIVE_LOCKS.values())
+        _ACTIVE_LOCKS.clear()
+    for lock in locks:
+        try:
+            lock.release()
+        except OSError:
+            pass
+
+
+atexit.register(_release_all_active_locks)
+
+
+def _prune_unlinked_locks() -> None:
+    """Release tracked file descriptors whose path has been unlinked by a caller."""
+    with _ACTIVE_LOCKS_GUARD:
+        dead: list[pathlib.Path] = []
+        for key, lock in _ACTIVE_LOCKS.items():
+            fd = lock._fd
+            if fd is None:
+                dead.append(key)
+                continue
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                dead.append(key)
+                continue
+            if st.st_nlink == 0:
+                dead.append(key)
+        for key in dead:
+            lock = _ACTIVE_LOCKS.pop(key, None)
+            if lock is not None:
+                try:
+                    lock.release()
+                except OSError:
+                    pass
+
+
+def _parse_lock_text(text: str) -> dict:
+    try:
+        record = json.loads(text)
+    except ValueError:
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _busy_message(path: pathlib.Path, existing: dict) -> str:
+    pid = existing.get("pid")
+    since = existing.get("started_at")
+    return (
+        f"a catalog-push started at {since} (pid {pid}) is still running on this "
+        f"workspace; two pushes on one group race each other (lock: {path})"
+    )
+
+
+def _acquire_push_lock(path: pathlib.Path, holder: dict) -> tuple[FileLock, str | None]:
+    """Acquire an exclusive kernel flock on `path` and write `holder` JSON in place."""
+    lock = FileLock(path, non_blocking=True)
+    try:
+        lock.acquire()
+    except BlockingIOError:
+        existing = _read_lock(path) or {}
+        raise PushAlreadyRunning(_busy_message(path, existing)) from None
+
+    note = None
+    try:
+        raw = lock.read_metadata()
+        if raw.strip():
+            existing = _parse_lock_text(raw)
+            pid, since = existing.get("pid"), existing.get("started_at")
+            if _is_legacy_live_pid(pid):
+                raise PushAlreadyRunning(_busy_message(path, existing))
+            note = f"replacing a stale lock: the catalog-push started at {since} (pid {pid}) is gone"
+        lock.write_metadata(json.dumps(holder, indent=1) + "\n")
+    except BaseException:
+        lock.release()
+        raise
+    return lock, note
+
+
+class PushLock:
+    """Context manager holding an `fcntl.flock`-backed catalog-push lock.
+
+    Uses a single lock inode without unlinking it while held, eliminating
+    PID-file TOCTOU dual-lock races and container PID-1 wedges.
+    """
+
+    def __init__(self, path: str | pathlib.Path, holder: dict):
+        self.path = pathlib.Path(path)
+        self.holder = dict(holder)
+        self.note: str | None = None
+        self._lock: FileLock | None = None
+
+    def __enter__(self) -> PushLock:
+        self._lock, self.note = _acquire_push_lock(self.path, self.holder)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+    def release(self) -> None:
+        lock = self._lock
+        if lock is None:
+            return
+        self._lock = None
+        try:
+            if lock.acquired:
+                lock.write_metadata("")
+        except OSError:
+            pass
+        finally:
+            lock.release()
 
 
 def take_push_lock(path: pathlib.Path, holder: dict) -> str | None:
-    """Create the lock file for this push, holding `holder` ({pid,
-    started_at, project, location, entry_group}) as JSON. Raises
-    PushAlreadyRunning when the file names a process that is still alive;
-    a lock whose process is gone is replaced, and the returned line says
-    so. Two pushes on one group were started at the same time once by
-    accident, each reading back the other's writes. The caller removes the
-    file when the push ends."""
-    existing = _read_lock(path)
-    note = None
-    if existing is not None:
-        pid, since = existing.get("pid"), existing.get("started_at")
-        if isinstance(pid, int) and _pid_alive(pid):
-            raise PushAlreadyRunning(
-                f"a catalog-push started at {since} (pid {pid}) is still running on this "
-                f"workspace; two pushes on one group race each other (lock: {path})")
-        note = f"replacing a stale lock: the catalog-push started at {since} (pid {pid}) is gone"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(holder, indent=1) + "\n")
+    """Acquire the kernel `fcntl.flock` lock at `path` and record `holder`
+    ({pid, started_at, project, location, entry_group}) as JSON.
+
+    Raises PushAlreadyRunning immediately when another process or thread holds
+    the flock (no TOCTOU race) or when a legacy unlocked file names a live
+    same-user process with pid > 1. Stale locks (dead processes, container
+    PID 1, or cross-user PermissionError PIDs with no held flock) are replaced
+    in place, and the returned line says so. Call `release_push_lock(path)` (or
+    use `PushLock`) when the push finishes."""
+    target = pathlib.Path(path)
+    _prune_unlinked_locks()
+    lock, note = _acquire_push_lock(target, holder)
+    key = target.resolve()
+    with _ACTIVE_LOCKS_GUARD:
+        old = _ACTIVE_LOCKS.pop(key, None)
+        _ACTIVE_LOCKS[key] = lock
+    if old is not None and old is not lock:
+        try:
+            old.release()
+        except OSError:
+            pass
     return note
+
+
+def release_push_lock(path: str | pathlib.Path) -> None:
+    """Release a lock acquired via `take_push_lock` without unlinking its inode."""
+    key = pathlib.Path(path).resolve()
+    with _ACTIVE_LOCKS_GUARD:
+        lock = _ACTIVE_LOCKS.pop(key, None)
+    if lock is None:
+        return
+    try:
+        if lock.acquired:
+            try:
+                if os.fstat(lock._fd).st_nlink > 0:  # type: ignore[arg-type]
+                    lock.write_metadata("")
+            except OSError:
+                pass
+    finally:
+        lock.release()
 
 
 def _read_lock(path: pathlib.Path) -> dict | None:
@@ -874,21 +1017,28 @@ def _read_lock(path: pathlib.Path) -> dict | None:
         text = path.read_text()
     except FileNotFoundError:
         return None
+    return _parse_lock_text(text)
+
+
+def _is_legacy_live_pid(pid: object) -> bool:
+    """Return True only for a live same-user process with pid > 1.
+
+    Container PID 1 and cross-user PermissionError PIDs are never treated as
+    active push locks once `flock` acquisition has already succeeded, so a
+    crashed container or recycled root PID cannot wedge the workspace.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
     try:
-        record = json.loads(text)
-    except ValueError:
-        return {}
-    return record if isinstance(record, dict) else {}
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
 
 
 def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True                 # another user's process: alive
-    return True
+    """Compatibility helper matching legacy callers without PID-1/PermissionError wedges."""
+    return _is_legacy_live_pid(pid)
 
 
 # ---- output ----------------------------------------------------------------
@@ -926,7 +1076,7 @@ def write_manifest(result: PushResult, path: str | pathlib.Path, meta: dict,
     counts.update(_entry_counts(entries))
     body = {"schema_version": 1, "status": status, "meta": meta,
             "entries": entries, "counts": counts}
-    pathlib.Path(path).write_text(json.dumps(body, indent=1) + "\n")
+    atomic_write_json(path, body, indent=1)
 
 
 def _merged_records(previous: list[dict], current: list[dict]) -> list[dict]:
