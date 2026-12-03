@@ -1200,7 +1200,12 @@ def _collect_spec_definitions(spec) -> tuple[list[_TermDef], list[_FilterAsserti
         term_def = _extract_term_def_from_bullet(text, scope, where)
         if term_def is not None:
             defs.append(term_def)
-        filters.extend(_extract_filter_assertions(text, scope, where))
+        filters.extend(_extract_filter_assertions(
+            text,
+            scope,
+            where,
+            default_subject=term_def.term_display if term_def is not None else "",
+        ))
     for term in getattr(spec, "terms", []) or []:
         name = getattr(term, "name", "").strip()
         defn = getattr(term, "definition", "").strip()

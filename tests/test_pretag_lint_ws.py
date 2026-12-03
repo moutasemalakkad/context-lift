@@ -416,6 +416,82 @@ def test_lint_term_eq_sql_predicate_subject_extraction_and_conflict_scoping(tmp_
     assert any(f.check == "conflicting rule" and f.severity == REFUSE for f in rep_bare.refusals)
 
 
+def test_lint_rule_term_def_forwards_default_subject_to_parenthetical_filters(tmp_path):
+    # Backticked table name (`opportunities`) causes _split_clauses to move the
+    # parenthetical predicate into clause_idx=1 where _extract_clause_subject
+    # returns "", requiring default_subject propagation from term_def.
+    win_rate_backtick = (
+        '- "Closed-Won win rate" -> On `opportunities` '
+        "(stage_cd IN ('CW_WON', 'CL_LOST')): "
+        "SUM(CASE WHEN stage_cd = 'CW_WON' THEN 1 ELSE 0 END) / COUNT(*)\n"
+    )
+    win_rate_plain = (
+        '- "Closed-Won win rate" -> On opportunities '
+        "(stage_cd IN ('CW_WON', 'CL_LOST')): "
+        "SUM(CASE WHEN stage_cd = 'CW_WON' THEN 1 ELSE 0 END) / COUNT(*)\n"
+    )
+    schema_json = json.dumps({"columns": {"stage_cd": "opportunity stage"}})
+
+    # 1. Quoted win-rate rule (both backticked and plain table forms) alongside
+    # `"Open pipeline" -> ...` and `Open pipeline = ...` must pass with 0 conflicts.
+    cases = [
+        ("bt_arrow", win_rate_backtick, '- "Open pipeline" -> stage_cd NOT IN (\'CW_WON\', \'CL_LOST\')\n'),
+        ("bt_eq", win_rate_backtick, "- Open pipeline = stage_cd NOT IN ('CW_WON', 'CL_LOST')\n"),
+        ("plain_arrow", win_rate_plain, '- "Open pipeline" -> stage_cd NOT IN (\'CW_WON\', \'CL_LOST\')\n'),
+        ("plain_eq", win_rate_plain, "- Open pipeline = stage_cd NOT IN ('CW_WON', 'CL_LOST')\n"),
+    ]
+    for name, win_rule, open_rule in cases:
+        spec_ok = tmp_path / f"spec_{name}"
+        (spec_ok / "rules").mkdir(parents=True)
+        (spec_ok / "schema").mkdir(parents=True)
+        (spec_ok / "rules" / "00-sales.md").write_text(
+            win_rule + open_rule,
+            encoding="utf-8",
+        )
+        (spec_ok / "schema" / "opportunities.json").write_text(schema_json, encoding="utf-8")
+        rep_ok = lint(read_spec(spec_ok))
+        assert rep_ok.passed, f"{name}: {[f'{f.where}: {f.detail}' for f in rep_ok.refusals]}"
+        assert not [f for f in rep_ok.findings if f.check == "conflicting rule"], name
+
+    # 2. Two bullets defining the SAME `"Closed-Won win rate"` with contradictory
+    # parenthetical filters must still trigger a `conflicting rule` REFUSE.
+    spec_same_bad = tmp_path / "spec_same_bad"
+    (spec_same_bad / "rules").mkdir(parents=True)
+    (spec_same_bad / "schema").mkdir(parents=True)
+    (spec_same_bad / "rules" / "00-sales.md").write_text(
+        win_rate_backtick
+        + '- "Closed-Won win rate" -> On `opportunities` '
+        + "(stage_cd NOT IN ('CW_WON', 'CL_LOST')): "
+        + "SUM(CASE WHEN stage_cd = 'CW_WON' THEN 1 ELSE 0 END) / COUNT(*)\n",
+        encoding="utf-8",
+    )
+    (spec_same_bad / "schema" / "opportunities.json").write_text(schema_json, encoding="utf-8")
+    rep_same_bad = lint(read_spec(spec_same_bad))
+    assert not rep_same_bad.passed
+    assert any(
+        f.check == "conflicting rule" and f.severity == REFUSE and "00-sales" in f.where
+        for f in rep_same_bad.refusals
+    )
+
+    # 3. Contradictory filter via `Closed-Won win rate = ...` (without duplicate
+    # TermDef) exercises filter-level subject matching on clause_idx=1 and MUST REFUSE.
+    spec_same_eq_bad = tmp_path / "spec_same_eq_bad"
+    (spec_same_eq_bad / "rules").mkdir(parents=True)
+    (spec_same_eq_bad / "schema").mkdir(parents=True)
+    (spec_same_eq_bad / "rules" / "00-sales.md").write_text(
+        win_rate_backtick
+        + "- Closed-Won win rate = stage_cd NOT IN ('CW_WON', 'CL_LOST')\n",
+        encoding="utf-8",
+    )
+    (spec_same_eq_bad / "schema" / "opportunities.json").write_text(schema_json, encoding="utf-8")
+    rep_same_eq_bad = lint(read_spec(spec_same_eq_bad))
+    assert not rep_same_eq_bad.passed
+    assert any(
+        f.check == "conflicting rule" and f.severity == REFUSE and "00-sales" in f.where
+        for f in rep_same_eq_bad.refusals
+    )
+
+
 def test_lint_replaces_withdrawn_24_3_and_12_2_citations(tmp_path):
     spec_dir = tmp_path / "spec"
     (spec_dir / "rules").mkdir(parents=True)
