@@ -49,14 +49,17 @@ def arms(instruction: str = "Revenue excludes returns.",
 
 
 def answer_all_right(question_id, question, arm):
-    return Answer(f"SELECT {question.split()[-1]} AS n")
+    # The gold's rows, written without the AS keyword rather than copied. A
+    # fake that returns the gold statement itself on every question is a copy
+    # of the answer key, and the round refuses one (predictions vs answer key).
+    return Answer(f"SELECT {question.split()[-1]} n")
 
 
 def answer_right_only_with_context(question_id, question, arm):
     """The shape a working context has: the control gets it wrong, the
     treatment gets it right."""
     if arm.system_instruction:
-        return Answer(f"SELECT {question.split()[-1]} AS n")
+        return Answer(f"SELECT {question.split()[-1]} n")
     return Answer("SELECT 999 AS n")
 
 
@@ -291,10 +294,10 @@ def test_round_threads_the_extra_column_policy_into_both_scores():
 def test_round_uses_the_callers_gold_cache():
     class CountingRows(Rows):
         def __init__(self):
-            self.calls = 0
+            self.executed = []
 
         def execute(self, sql):
-            self.calls += 1
+            self.executed.append(sql)
             return super().execute(sql)
 
     executor = CountingRows()
@@ -305,7 +308,10 @@ def test_round_uses_the_callers_gold_cache():
     run(golds(10), control, treatment, answer_all_right, executor,
         gold_cache=cached, force_underpowered=True)
 
-    assert executor.calls == 0
+    # No gold statement ran again. The predictions still run: an agent's SQL
+    # is written by the agent, not copied from the answer key.
+    assert executor.executed, "the predictions should have been executed"
+    assert not set(executor.executed) & set(cached)
 
 
 def test_a_curate_question_in_the_context_is_allowed_and_a_held_out_one_is_not():
@@ -662,7 +668,7 @@ def answer_fixes_a_few_breaks_none(question_id, question, arm):
     number = int(question.split()[-1])
     if not arm.system_instruction and number % 7 == 0:
         return Answer("SELECT 999 AS n")
-    return Answer(f"SELECT {number} AS n")
+    return Answer(f"SELECT {number} n")
 
 
 def answer_that_breaks_one(question_id, question, arm):

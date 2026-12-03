@@ -396,7 +396,7 @@ likewise await live re-measurement with the fixed `_cmd_classes`.
   `classes` or CA API), a leak-checked, retrieved worked-example bank measured
   **+6.9 points** (`p < 0.0001`, `docs/CASE_STUDY.md`), and on the committed
   69-question seed-77 holdout (`examples/beaver/result.json`) verified-query
-  examples measured **+10.1 points per question** `[+2.0, +18.3]` (`p = 0.0391`).
+  examples measured **+10.1 points per question** `[+0.2, +21.8]` (`p = 0.0391`).
 - In the published LLM literature, irrelevant or distracting context degrades
   model accuracy: Shi et al. (ICML 2023, https://arxiv.org/abs/2302.00093,
   *"Large Language Models Can Be Easily Distracted by Irrelevant Context"*) and

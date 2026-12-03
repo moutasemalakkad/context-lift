@@ -991,11 +991,20 @@ def _cmd_routing_gate(args: argparse.Namespace) -> int:
 
 def _cmd_score_routing(args: argparse.Namespace) -> int:
     rows = _load_routing_predictions(args.predictions)
+    catalog = _load_catalog(args.catalog) if args.catalog else None
     if args.multi:
-        report = evaluate_routing_sets(rows, confidence=args.confidence)
+        # The same two options the single-table path honours. They used to be
+        # parsed and dropped here, so a multi-table run printed no snap count
+        # and wrote no report while saying nothing about either.
+        report = evaluate_routing_sets(rows, confidence=args.confidence,
+                                       catalog=catalog)
+        if getattr(args, "save_report", None):
+            from .routing import as_eval_report_sets
+            save_report(as_eval_report_sets(report), args.save_report)
+            print(f"report -> {args.save_report}",
+                  file=sys.stderr if args.json else sys.stdout)
         print(_to_json(report) if args.json else report.summary())
         return 0
-    catalog = _load_catalog(args.catalog) if args.catalog else None
     report = evaluate_routing(rows, catalog=catalog, confidence=args.confidence)
     if getattr(args, "save_report", None):
         # the shape ablate/pool/climb read, so two routing arms compare with the
@@ -1674,6 +1683,40 @@ def _check_sheet_budget(
     return None
 
 
+def _load_canary_baseline(path: str | None):
+    """An earlier control-arm rate for the model canary, or None.
+
+    Reads an earlier `round --out` file (its `control_rate`) or a saved score
+    report of the earlier control arm. Both become a question-level rate with
+    a fingerprint of the questions it was measured on, so a canary never
+    compares two different question sets and calls the difference a model.
+    """
+    if not path:
+        return None
+    from .ablate import ControlRate, eval_report_rate
+    _require_file(path, "the earlier control run (--canary-baseline)")
+    try:
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"--canary-baseline {path}: not readable JSON ({exc})") from exc
+    if isinstance(data, dict) and isinstance(data.get("round"), dict):
+        stored = data["round"].get("control_rate")
+        if not stored:
+            raise SystemExit(
+                f"--canary-baseline {path} carries no control_rate: it was written "
+                "before the canary existed. Pass the --out file of a round run with "
+                "this version, or the earlier control arm's saved score report")
+        return ControlRate.from_dict(stored)
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
+        rate = eval_report_rate(load_report(path))
+        if rate is None:
+            raise SystemExit(f"--canary-baseline {path} scored no answers, so it "
+                             "has no control rate to compare against")
+        return rate
+    raise SystemExit(f"--canary-baseline {path} is neither a round --out file nor "
+                     "a saved score report")
+
+
 def _make_ca_runner(runner_cls, args: argparse.Namespace, what: str):
     """Construct CaApiRunner with forbidden-project check and uniform limits."""
     import inspect
@@ -1814,6 +1857,8 @@ def _cmd_round(args: argparse.Namespace) -> int:
     if not golds:
         print(f"{args.golds} has no rows")
         return 2
+    # Read before anything is priced or asked, so a wrong file costs nothing.
+    control_before = _load_canary_baseline(getattr(args, "canary_baseline", None))
 
     spec = _spec_for(args)
     print(spec.summary())
@@ -2101,7 +2146,9 @@ def _cmd_round(args: argparse.Namespace) -> int:
                      force_holdout=force_holdout,
                      budget_usd=(None if offline_csv else args.budget),
                      usd_per_call=(None if offline_csv else per_call_usd),
-                     on_holdout_scored=_on_holdout_scored)
+                     on_holdout_scored=_on_holdout_scored,
+                     control_before=control_before,
+                     allow_answer_key=bool(getattr(args, "positive_control", False)))
     except BudgetExceeded as exc:
         print(f"round stopped: {exc}")
         return 2
@@ -2167,6 +2214,13 @@ def _cmd_round(args: argparse.Namespace) -> int:
     print("")
     for line in result.lines():
         print(line)
+    if result.checks:
+        # Passed or failed, because "0 of 36 predictions match the gold
+        # statement" is evidence and silence is not.
+        print("")
+        print("checks on what the arms returned:")
+        for check in result.checks:
+            print(f"  {check.line()}")
     if args.run_out:
         out = pathlib.Path(args.run_out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -2234,6 +2288,11 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 "model_alias": args.model,
                 "arm_control_hash": result.control_arm_id,
                 "arm_treatment_hash": result.treatment_arm_id,
+                # The control arm's question-level rate, with a fingerprint
+                # of the questions behind it. The next round's
+                # --canary-baseline reads this to see whether the model moved.
+                "control_rate": (None if result.control_rate is None
+                                 else result.control_rate.as_dict()),
             },
             "gates": [list(g.as_tuple()) for g in result.gates],
         }, indent=1))
@@ -2645,7 +2704,15 @@ def _cmd_classes(args: argparse.Namespace) -> int:
         print("  every working question was answered by a stored example, so "
               "there are no text-to-SQL answers left to price")
     else:
-        print(priced_text(price(full, reports), len(scored_full)))
+        priced = price(full, reports)
+        print(priced_text(priced, len(scored_full)))
+        if getattr(args, "save_report", None):
+            # The same numbers as the prose, raw and Holm-adjusted p-values
+            # both, so a pipeline reads the correction rather than redoing it.
+            from .classes import priced_report
+            pathlib.Path(args.save_report).write_text(
+                json.dumps(priced_report(priced, len(scored_full)), indent=2))
+            print(f"report -> {args.save_report}")
 
     # THE SECOND AXIS, and it answers a different question from the accuracy
     # above. An agent without good context explores more: more schema reads,
@@ -2707,6 +2774,55 @@ def _class_label(arm_id: str, full_arm, removed) -> str:
     return arm_id[:12]
 
 
+def _bisect_runner(args: argparse.Namespace):
+    """The Runner a bisect asks, by `--runner`.
+
+    `ca-api` (the default) is the Conversational Analytics API, built through
+    `_make_ca_runner` with its forbidden-project check and byte and price
+    limits. `MODULE:ATTR` names any other Runner: a class with a no-argument
+    constructor, an instance, or a callable that takes the parsed arguments
+    and returns one. The replayed-CSV runner is refused, because it answers
+    every narrowed arm with the same recorded SQL and the search would blame
+    whichever half it tried first.
+    """
+    choice = (getattr(args, "runner", None) or "ca-api").strip()
+    if getattr(args, "project", None):
+        from .backends import refuse_forbidden_project
+        refuse_forbidden_project(args.project, "the bisect chat calls")
+    if choice in ("ca-api", "ca_api"):
+        if not getattr(args, "project", None):
+            raise SystemExit("bisect needs --project with the CA API runner: "
+                             "the chat calls are billed to it")
+        from .runners.ca_api import CaApiRunner
+        return _make_ca_runner(CaApiRunner, args, "the bisect chat calls")
+    if choice == "csv":
+        raise SystemExit(
+            "bisect cannot use the replayed-CSV runner: it answers every "
+            "narrowed arm with the same recorded SQL, so no half could ever "
+            "differ from another. Name a runner that answers live")
+    if ":" not in choice:
+        raise SystemExit(f"--runner takes ca-api or MODULE:ATTR, got {choice!r}")
+    import importlib
+    module_name, _, attr = choice.partition(":")
+    try:
+        target = getattr(importlib.import_module(module_name), attr)
+    except (ImportError, AttributeError) as exc:
+        raise SystemExit(f"--runner {choice}: cannot load it ({exc})") from exc
+    if isinstance(target, type):
+        runner = target()
+    elif hasattr(target, "answer"):
+        runner = target
+    elif callable(target):
+        runner = target(args)
+    else:
+        raise SystemExit(f"--runner {choice} is neither a Runner nor a factory for one")
+    missing = [name for name in ("answer", "cost_sheet") if not hasattr(runner, name)]
+    if missing:
+        raise SystemExit(f"--runner {choice} does not implement the Runner protocol: "
+                         f"no {', '.join(missing)}")
+    return runner
+
+
 def _cmd_bisect(args: argparse.Namespace) -> int:
     """Which rule broke that question. Halve the rule set; do not serialise.
 
@@ -2714,25 +2830,39 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
     because the set halves: `ceil(log2(R))` arms for R rules rather than R.
     What it costs instead is the questions themselves, which is why the trade
     is printed and consented to before anything is asked.
+
+    Each arm asks every bisected question `--k` times (3 by default) and a
+    strict majority decides, because one answer is a sample and a single
+    flaky draw would convict whichever half it landed in. A culprit is only
+    named after removing it from the full set fixes the break.
     """
-    from .bisect import (Rule, arms_needed, broke_in_run, find, record_spent,
-                         refusal, rules_in, spec_with, spend_note)
+    from .bisect import (DEFAULT_REPS, arms_needed, bisect_question,
+                         broke_in_run, record_spent, refusal,
+                         report_pass_counts, rules_in, spend_note)
     from .confirm import confirm_paid
-    from .export import build_arms
-    from .harness import evaluate
-    from .round import Gold, _ask_arm
-    from .runners.ca_api import CaApiRunner
+    from .round import Gold
 
     _require_file(args.run, "the round's scored rows (--run)")
     rows = list(csv.DictReader(open(args.run, newline="")))
     if not rows:
         print(f"{args.run} has no scored rows")
         return 2
+    k = getattr(args, "k", None)
+    k = DEFAULT_REPS if k is None else k
+    if k < 1:
+        print(f"--k must be at least 1, got {k}")
+        return 2
 
     # The safety word decides whether there is anything to do at all, and it
     # is derived from the rows rather than trusted from a flag: a SAFE round
     # that somebody typed REGRESSION for would pay for arms that find nothing.
-    found = broke_in_run(rows)
+    try:
+        found = broke_in_run(rows,
+                             control_arm=getattr(args, "control_arm", None),
+                             treatment_arm=getattr(args, "treatment_arm", None))
+    except ValueError as exc:
+        print(f"  {exc}. Pass --control-arm and --treatment-arm")
+        return 2
     stop = refusal("SAFE" if not found else "REGRESSION")
     if stop:
         print(f"  nothing to bisect: {stop}")
@@ -2757,8 +2887,13 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
               "two there is nothing to narrow and the round already names it")
         return 0
     per_question = arms_needed(len(rules))
-    print(f"  {len(rules)} rule line(s) -> at most {per_question} arm(s) per "
-          f"question, sometimes one more to confirm")
+    # Halving, then one arm to confirm a half found by elimination, then one
+    # arm with the suspect removed to check that removing it fixes the break.
+    most_arms = per_question + 2
+    print(f"  {len(rules)} rule line(s) -> at most {most_arms} arm(s) per "
+          f"question ({per_question} halving, one to confirm, one to check "
+          f"that removing the suspect fixes it), each asked {k} time(s) and "
+          "decided by a strict majority")
 
     # The same marker the module strips, not a bare "#": two copies of the
     # repetition convention would disagree the day it changes, and the
@@ -2778,9 +2913,8 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
         print(f"  not in {args.golds}: {', '.join(missing)}")
         return 2
 
-    runner = _make_ca_runner(CaApiRunner, args, "the bisect chat calls")
-    sheet = runner.cost_sheet(n_questions=len(wanted),
-                              n_arms=per_question + 1, k=1)
+    runner = _bisect_runner(args)
+    sheet = runner.cost_sheet(n_questions=len(wanted), n_arms=most_arms, k=k)
     print("")
     print(sheet.line())
     if args.estimate_only:
@@ -2802,7 +2936,6 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
         return 2
 
     executor = _executor_for(args, args.row_cap)
-    _control, _full = build_arms(spec, args.tables, args.model)
     asked = {"arms": 0}
     per_call_usd = (
         getattr(args, "usd_per_call", None)
@@ -2815,38 +2948,26 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
         else None
     )
 
-    def reproduces_for(question: str):
-        """True when `question` is still wrong with only `subset` in context.
-
-        Each subset is a real arm built through `build_arms`, so an arm here
-        is the same object a round would have measured and its hash is
-        comparable with one.
-        """
-        gold = golds[question]
-
-        def reproduces(subset: list[Rule]) -> bool:
-            narrowed = spec_with(spec, {rule.key for rule in subset})
-            _c, arm = build_arms(narrowed, args.tables, args.model)
+    def on_step_for(question: str):
+        """One line per arm. The score report is read through `.results`
+        by `report_pass_counts`; `EvalReport` has no `per_question`, and
+        reading that attribute is what crashed every paid bisect."""
+        def on_step(subset, arm, scored, reproduced) -> None:
             asked["arms"] += 1
-            print(f"  [{question}] arm {arm.arm_id} with "
-                  f"{len(subset)} rule(s)", flush=True)
-            scored = evaluate(executor,
-                              _ask_arm([gold], arm, runner.answer, 1,
-                                       budget_state=budget_state))
-            # `broke` means the question is WRONG with the context, so a
-            # subset reproduces the break when the answer is still wrong.
-            right = any(entry.get("execution_correct")
-                        for entry in scored.per_question)
-            print(f"      {'right' if right else 'wrong'}"
-                  f" -> {'not here' if right else 'in this half'}")
-            return not right
-
-        return reproduces
+            passed, total = report_pass_counts(scored, question)
+            print(f"  [{question}] arm {arm.arm_id} with {len(subset)} rule(s): "
+                  f"right in {passed} of {total} -> "
+                  f"{'in this half' if reproduced else 'not here'}", flush=True)
+        return on_step
 
     print("")
     from .round import BudgetExceeded
     try:
-        results = [find(question, rules, reproduces_for(question))
+        results = [bisect_question(golds[question], spec, runner, executor,
+                                   tables=args.tables, model=args.model, k=k,
+                                   verify_removal=True,
+                                   on_step=on_step_for(question),
+                                   budget_state=budget_state)
                    for question in wanted]
     except BudgetExceeded as exc:
         print(f"bisect stopped: {exc}")
@@ -2854,7 +2975,7 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
     print("")
     for result in results:
         print(result.line())
-    print(f"\n  {asked['arms']} arm(s) asked in total")
+    print(f"\n  {asked['arms']} arm(s) asked in total, {k} answer(s) each")
 
     # The spent file is written even when nothing was found. The questions
     # were read either way, and a holdout read that goes unrecorded is the
@@ -4925,6 +5046,8 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
               "(pass saved reports via --without-report/--with-report to "
               "skip execution)")
         return 2
+    # Read before any SQL is priced or run, so a wrong file costs nothing.
+    control_before = _load_canary_baseline(getattr(args, "canary_baseline", None))
     # before the dry run: an ablation over ids no arm answered measures nothing
     arm_paths = ((args.without_report or []) + (args.with_report or [])
                  + (args.without_context or []) + (args.with_context or []))
@@ -4978,10 +5101,28 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
             scored = [subset(r, only, args.confidence) for r in scored]
         return pool(scored)
 
+    def _pairs(paths: list[str] | None) -> list[tuple[str, str]]:
+        """(predicted SQL, gold SQL) per row of an arm's predictions CSVs.
+        A saved score report keeps the verdict and not the gold SQL, so an
+        arm given only as reports has nothing for the answer-key check."""
+        out = []
+        for path in paths or []:
+            for qid, _question, gold_sql, pred_sql in _load_predictions(path):
+                if only is None or qid in only:
+                    out.append((pred_sql, gold_sql))
+        return out
+
+    answer_pairs = {arm: pairs for arm, pairs in (
+        ("without context", _pairs(args.without_context)),
+        ("with context", _pairs(args.with_context))) if pairs}
+
     without = _arm(args.without_context, args.without_report)
     with_ = _arm(args.with_context, args.with_report)
     save_cache()
-    report = ablate(without, with_, adjusted=args.adjusted)
+    report = ablate(without, with_, adjusted=args.adjusted,
+                    answer_pairs=answer_pairs or None,
+                    control_before=control_before,
+                    allow_answer_key=bool(getattr(args, "positive_control", False)))
     if ledger_path is not None and touched_reserved and report.n_paired > 0:
         from .ledger import record_reads
         record_reads(ledger_path, touched_reserved, holdout_ledger, scored=True)
@@ -6870,7 +7011,9 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     routing.add_argument(
         "--multi", action="store_true",
         help="gold_table and pred_table are |-separated table SETS "
-             "(enterprise questions route to 2-7 tables, not one)")
+             "(enterprise questions route to 2-7 tables, not one); prints "
+             "precision and F1 beside recall, so naming every table cannot "
+             "score 100%%")
     routing.add_argument(
         "--json", action="store_true",
         help="print the report as JSON instead of prose")
@@ -6878,7 +7021,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         "--save-report", metavar="FILE",
         help="write the per-question results in the shape score writes, so two routing "
              "runs compare with `ablate --without-report/--with-report` - the same paired "
-             "test, clustered line and fixed/broke count as two SQL arms")
+             "test, clustered line and fixed/broke count as two SQL arms. With --multi a "
+             "question counts as right only when the predicted set equals the gold set")
     routing.set_defaults(func=_cmd_score_routing)
 
     rewrite_p = sub.add_parser(
@@ -7298,9 +7442,22 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
              "This one is not optional in spirit: a round executes SQL the "
              "model wrote, and untrusted SQL with no cap is how one run "
              "reached 6.5 GB of memory fetching a prediction's result. A "
-             "capped result is EXCLUDED from the score as ROW_CAP_HIT, never "
-             "compared, because comparing a full result to a cut one reports "
-             "a mismatch that looks like a real failure. 0 for no cap")
+             "capped ANSWER KEY is excluded from the score as ROW_CAP_HIT, "
+             "because the full truth is unknown. A capped prediction beside "
+             "a complete answer key is WRONG (PRED_ROW_CAP_EXCEEDED): an "
+             "unguarded join that blows past the cap is a regression, and "
+             "excluding it would hide it from the broke count. 0 for no cap")
+    round_p.add_argument(
+        "--canary-baseline", default=None, metavar="ROUND.json",
+        help="an earlier round's --out file. Its control-arm rate is compared "
+             "with this round's (the model canary): the control arm should not "
+             "move between rounds, and when it moves outside its earlier "
+             "interval the model alias may have moved and the round is INVALID")
+    round_p.add_argument(
+        "--positive-control", action="store_true",
+        help="allow an arm whose predictions are the gold statement on every "
+             "question. Without it such an arm is a copy of the answer key and "
+             "the round is INVALID; with it the check passes and says so")
     round_p.set_defaults(func=_cmd_round)
 
     examples_p = sub.add_parser(
@@ -7450,6 +7607,11 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                            help="measured per-call rate so --budget can bound chat calls")
     classes_p.add_argument("--budget", type=float, default=None)
     classes_p.add_argument("--yes", action="store_true")
+    classes_p.add_argument(
+        "--save-report", default=None, metavar="FILE",
+        help="with --run, write the priced classes as JSON to FILE: each "
+             "class's lift, interval, raw p-value and Holm-Bonferroni adjusted "
+             "p-value across every class priced in the run")
     classes_p.add_argument("--checkpoint", default=None, metavar="FILE.jsonl",
                            help="answers already paid for; the full arm's are "
                                 "reused from a round's checkpoint")
@@ -7555,12 +7717,34 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     # so untrusted by definition. A guard in tests/test_cli.py refused the
     # None I first wrote here.
     bisect_p.add_argument("--row-cap", type=int, default=DEFAULT_ROW_CAP,
-                          help="rows per statement before the result is "
-                               "called truncated and excluded; 0 for no cap")
-    bisect_p.add_argument("--project", required=True)
+                          help="rows per statement before a result is called "
+                               "truncated: a truncated answer key is excluded, "
+                               "a truncated prediction is wrong; 0 for no cap")
+    bisect_p.add_argument("--project", default=None,
+                          help="the project the CA API chat calls are billed "
+                               "to; required with the default --runner ca-api")
     bisect_p.add_argument("--location", default="us")
     bisect_p.add_argument("--tables", nargs="+", default=None)
     bisect_p.add_argument("--model", default="LATEST_GA_MODEL")
+    bisect_p.add_argument(
+        "--runner", default="ca-api", metavar="ca-api|MODULE:ATTR",
+        help="who answers the narrowed arms: ca-api (default), or MODULE:ATTR "
+             "naming any Runner (a class with a no-argument constructor, an "
+             "instance, or a callable taking the parsed arguments). The same "
+             "row cap, timeout, byte ceiling and budget apply to every runner")
+    bisect_p.add_argument(
+        "--k", type=int, default=None, metavar="N",
+        help="answers per arm, decided by a strict majority (default 3). One "
+             "answer is a sample, and a single flaky draw would blame the "
+             "wrong half")
+    bisect_p.add_argument(
+        "--control-arm", default=None, metavar="LABEL",
+        help="the run's control arm label, when the labels in --run do not "
+             "say which is which")
+    bisect_p.add_argument(
+        "--treatment-arm", default=None, metavar="LABEL",
+        help="the run's treatment arm label, when the labels in --run do not "
+             "say which is which")
     bisect_p.add_argument("--questions", default=None, metavar="IDS",
                           help="comma separated, to bisect fewer than all of "
                                "them. Every id must be one the context "
@@ -7643,6 +7827,17 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                           help="JSON file counting how many times reserved questions were read")
     ablate_p.add_argument("--force", action="store_true",
                           help="override a second holdout read guard; recorded in the manifest")
+    ablate_p.add_argument(
+        "--canary-baseline", default=None, metavar="FILE",
+        help="the earlier control arm, as its saved score report or a round --out "
+             "file. The model canary compares this run's control arm against it, "
+             "question by question, and the word is INVALID when it moved outside "
+             "its earlier interval")
+    ablate_p.add_argument(
+        "--positive-control", action="store_true",
+        help="allow an arm whose predictions are the gold statement on every "
+             "question (read from predictions CSVs). Without it such an arm is a "
+             "copy of the answer key and the word is INVALID")
     _add_run_flags(ablate_p)
     ablate_p.set_defaults(func=_cmd_ablate)
 

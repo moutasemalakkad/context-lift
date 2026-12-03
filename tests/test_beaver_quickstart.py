@@ -19,7 +19,7 @@ def test_committed_receipt_is_consistent_and_renders_the_decision():
 
     assert "5.3%  ->  15.0%" in output
     assert "per answer: +9.7 points over 207 answers" in output
-    assert "+10.1 points per question (95% paired CI +2.0 to +18.3) over 69 questions" in output
+    assert "+10.1 points per question (95% paired CI +0.2 to +21.8) over 69 questions" in output
     assert "REAL GAIN (McNemar p=0.0391): 8 fixed, 1 broke (dw_247)" in output
     assert "3 template twins banned" in output
     assert "not a clean win" in output

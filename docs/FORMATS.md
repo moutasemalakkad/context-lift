@@ -92,9 +92,10 @@ stored.
 | `MISMATCH` | yes (wrong unless judge upgrades) | ran, but returned different rows |
 | `EMPTY_ONE` | yes (wrong unless judge upgrades) | one side returned no rows and the other returned some |
 | `PRED_ERROR` | yes (wrong) | the predicted query failed to run |
+| `PRED_ROW_CAP_EXCEEDED` | yes (wrong) | the prediction exceeded the row cap while the answer key did not, for example an unguarded join or a missing filter |
 | `EMPTY_BOTH` | excluded | both sides returned no rows, so nothing was measured |
 | `GOLD_ERROR` | excluded | the answer key's own query failed to run |
-| `ROW_CAP_HIT` | excluded | a row cap cut one of the results, so they cannot be compared |
+| `ROW_CAP_HIT` | excluded | a row cap cut the answer key's result, so it cannot grade the prediction |
 
 ### Other JSON and text files
 

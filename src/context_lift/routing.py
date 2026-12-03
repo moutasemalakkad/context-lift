@@ -279,6 +279,11 @@ class RoutingSetReport:
     macro_precision: float = 0.0
     macro_recall: float = 0.0
     macro_f1: float = 0.0
+    # How many predicted table names the catalog snap corrected, and whether
+    # a catalog was given at all. Two runs are comparable only when both
+    # snapped or neither did, so the count travels with the rates.
+    n_snapped: int = 0
+    catalog_used: bool = False
 
     def summary(self) -> str:
         lines = [
@@ -296,6 +301,13 @@ class RoutingSetReport:
             "   clustered by question",
             f"  table F1       : {self.table_f1:6.1%}   "
             f"(macro P={self.macro_precision:.1%}, R={self.macro_recall:.1%}, F1={self.macro_f1:.1%})",
+            "  recall alone rewards naming every table; precision and F1 are "
+            "the numbers that charge for it",
+        ]
+        if self.catalog_used:
+            lines.append(f"  catalog snap   : {self.n_snapped} predicted name(s) "
+                         "moved to the nearest catalog entry")
+        lines += [
             "",
             "questions missing gold tables:",
         ]
@@ -314,18 +326,26 @@ def evaluate_routing_sets(
     rows: list[tuple[str, str, str, str]],
     separator: str = "|",
     confidence: float = 0.95,
+    catalog: set[str] | None = None,
 ) -> RoutingSetReport:
     """Grade table-SET predictions against gold table sets.
 
     Each row is (id, question, gold_tables, pred_tables), both table fields
     separator-joined. Names are normalized case-insensitively to canonical
     lowercase via `normalize_table_name`, matching single-table routing and
-    SQL table extraction.
+    SQL table extraction. With a `catalog`, each predicted name snaps to the
+    nearest catalog entry first, exactly as single-table routing does, and
+    the report counts how many moved.
     """
+    norm_catalog = (
+        {normalize_table_name(entry) for entry in catalog if entry}
+        if catalog is not None else None
+    )
     results: list[RoutingSetResult] = []
     hits_per_q: list[int] = []
     gold_sizes: list[int] = []
     pred_sizes: list[int] = []
+    n_snapped = 0
     for id_, question, raw_gold, raw_pred in rows:
         gold = tuple(sorted({
             normalize_table_name(t)
@@ -333,10 +353,16 @@ def evaluate_routing_sets(
         }))
         if not gold:
             raise ValueError(f"row {id_!r}: empty gold_tables — fix the answer key")
-        pred = tuple(sorted({
-            normalize_table_name(t)
-            for t in raw_pred.split(separator) if t.strip()
-        }))
+        predicted = []
+        for t in raw_pred.split(separator):
+            if not t.strip():
+                continue
+            name = normalize_table_name(t)
+            if norm_catalog is not None:
+                name, moved = snap_to_catalog(name, norm_catalog)
+                n_snapped += int(moved)
+            predicted.append(name)
+        pred = tuple(sorted(set(predicted)))
         hit = sum(1 for t in gold if t in pred)
         rec = hit / len(gold)
         prec = (hit / len(pred)) if pred else 0.0
@@ -368,7 +394,37 @@ def evaluate_routing_sets(
         macro_precision=macro_p,
         macro_recall=macro_r,
         macro_f1=macro_f1,
+        n_snapped=n_snapped,
+        catalog_used=norm_catalog is not None,
     )
+
+
+def as_eval_report_sets(report: RoutingSetReport):
+    """A multi-table routing report in the shape `ablate`, `pool` and `climb`
+    consume, so two multi-table routers compare with the same paired test.
+
+    A question counts as correct only when the predicted set EQUALS the gold
+    set. Full coverage would be the friendlier rule and the wrong one here:
+    a router that names every table in the warehouse covers every gold set,
+    and a paired test on coverage would score that dump as a perfect arm.
+    Precision, recall and F1 ride along in each row's detail.
+    """
+    from .harness import EvalReport, QuestionResult
+    results = [
+        QuestionResult(
+            id=r.id, question=r.question,
+            verdict="MATCH" if r.exact else "MISMATCH",
+            execution_correct=r.exact, adjusted_correct=r.exact,
+            judged=False, judge_verdict="",
+            detail=(f"gold {'|'.join(r.gold_tables)}; predicted "
+                    f"{'|'.join(r.pred_tables) or '(none)'}; precision "
+                    f"{r.precision:.3f}, recall {r.recall:.3f}, F1 {r.f1:.3f}"),
+            answer="|".join(r.pred_tables),
+        )
+        for r in report.results
+    ]
+    return EvalReport(results=results, n_total=report.n_total, n_scored=report.n_total,
+                      n_excluded=0, execution=report.exact, adjusted=report.exact)
 
 
 # The shapes a routing failure takes, in the order a person has to decide about

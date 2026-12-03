@@ -191,6 +191,7 @@ def make_reproduces(
     adjusted: bool = False,
     build_arm_fn=None,
     on_step=None,
+    budget_state: dict | None = None,
 ):
     """Build a runner-agnostic `reproduces(subset) -> bool` callback for `find`.
 
@@ -198,6 +199,8 @@ def make_reproduces(
     (or any callable with that signature), defaults to `k >= 3` repetitions per
     step, excludes stored-example lookups from SQL scoring, and grades the
     returned `EvalReport` by strict majority via `report_reproduces_break`.
+    `budget_state` is the same dict `round._ask_arm` reads, so a CLI budget
+    stops the search before the call that would cross it.
     """
     if k < 1:
         raise ValueError(f"k must be at least 1, got {k}")
@@ -215,7 +218,8 @@ def make_reproduces(
         else:
             _control, arm = build_arms(narrowed, tables, model)
         answers: dict = {}
-        rows = _ask_arm([gold], arm, ask, k, answers=answers)
+        rows = _ask_arm([gold], arm, ask, k, answers=answers,
+                        budget_state=budget_state)
         # Stored-example lookups execute a cached query rather than generated
         # SQL; exclude them from text-to-SQL grading just as round.py does.
         scored_rows = [
@@ -377,6 +381,7 @@ def bisect_question(
     adjusted: bool = False,
     build_arm_fn=None,
     on_step=None,
+    budget_state: dict | None = None,
 ) -> Result:
     """End-to-end bisect of one broken question using any `Runner`.
 
@@ -397,6 +402,7 @@ def bisect_question(
         adjusted=adjusted,
         build_arm_fn=build_arm_fn,
         on_step=on_step,
+        budget_state=budget_state,
     )
     return find(
         gold.id,

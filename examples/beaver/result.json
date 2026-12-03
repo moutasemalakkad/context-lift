@@ -13,7 +13,7 @@
   "treatment_percent": 15.0,
   "answer_lift_points": 9.7,
   "question_lift_points": 10.1,
-  "lift_ci_points": [2.0, 18.3],
+  "lift_ci_points": [0.2, 21.8],
   "question_fixed": 8,
   "question_broke": 1,
   "broken_ids": ["dw_247"],

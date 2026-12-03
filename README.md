@@ -46,7 +46,7 @@ make example-bird
 paired ablation on 39 questions (execution accuracy)
   without context :  30.8%  [18.6%, 46.4%]
   with context    :  53.8%  [38.6%, 68.4%]
-  lift            : +23.1%  [+5.0%, +41.1%]
+  lift            : +23.1%  [+1.2%, +43.6%]
   context fixed   : 12 questions
   context broke   : 3 questions
   McNemar p       : 0.0352   significant at 0.05
@@ -87,13 +87,18 @@ tool working, not failing.
 
 | where the context came from | questions | lift | ruling |
 |---|---|---|---|
-| BIRD evidence sentences, 3 databases (`make example-bird`; K=1, no holdout split) | 39 | 30.8% to 53.8%, **+23.1** [+5.0, +41.1] | REAL GAIN, p=0.0352 |
-| BIRD evidence sentences, 11 databases (`make example-bird-enterprise`; 25.4% selective coverage, oracle table routing) | 65 | **+18.5** [+6.5, +30.4] | REAL GAIN, p=0.0044 |
-| verified-query worked examples, 97-table warehouse ([`examples/beaver`](examples/beaver); hand-written rules scored -0.7 on working set) | 69 | **+10.1** [+2.0, +18.3] | REAL GAIN, p=0.0391 |
+| BIRD evidence sentences, 3 databases (`make example-bird`; K=1, no holdout split) | 39 | 30.8% to 53.8%, **+23.1** [+1.2, +43.6] | REAL GAIN, p=0.0352 |
+| BIRD evidence sentences, 11 databases (`make example-bird-enterprise`; 25.4% selective coverage, oracle table routing) | 65 | **+18.5** [+4.6, +32.7] | REAL GAIN, p=0.0044 |
+| verified-query worked examples, 97-table warehouse ([`examples/beaver`](examples/beaver); hand-written rules scored -0.7 on working set) | 69 | **+10.1** [+0.2, +21.8] | REAL GAIN, p=0.0391 |
 
 Every lift above is **per question** (`100*(fixed - broke)/n`), with its 95%
-paired interval. Answering one question three times gives three answers, not
-three independent facts, so a per-answer figure has a larger denominator and a
+paired interval. The interval is the paired score interval (Tango's, with a
+continuity correction) that `ablate` prints from v0.2.0 on. Earlier releases
+printed the unadjusted Wald interval, which covers well under 95% at these
+sizes, so every interval on this page was recomputed from the same fixed and
+broke counts; no count, p-value or ruling changed. Answering one question
+three times gives three answers, not three independent facts, so a per-answer
+figure has a larger denominator and a
 narrower interval (on BEAVER, per-answer accuracy moved from 5.3% to 15.0%,
 +9.7 points over 207 answers; per question, 8 fixed and 1 broke of 69 is +10.1
 points). The two levels are not interchangeable, so this table uses per-question
@@ -128,7 +133,7 @@ read from.
 | measured | result |
 |---|---|
 | 22 worked examples, one class removed at a time ([run output](docs/evidence/classes-thelook-cost.txt)) | **WITHDRAWN 2026-12-02.** Previously published as -27.0 points [-37.8, -16.2] (66% without them against 39% with, 21 fixed and 1 broke), -24.3 points in an earlier run, and a cost-per-correct drop from $0.0004 to $0.0002. `_cmd_classes` omitted `_lookups()` and graded 22 CA API `matchedQuery` hits as 0/22 `PRED_ERROR`, invalidating those figures until re-measured live with the fixed `_cmd_classes`. |
-| oracle retrieval against sending the whole 22 KB blob, 450 BIRD questions x 3 reps ([run output](docs/evidence/blob-vs-selection.txt)) | the blob won. **-2.2 points** per question overall (25 fixed / 35 broke of 450, [-5.6, +1.1], NOT PROVEN; v0.1.0 printed per-answer -1.6%). On Toxicology alone **-8.6 points** per question (7 fixed / 19 broke of 139, [-15.7, -1.6], p = 0.0290, **REAL LOSS**; per-answer -7.7%). 19 questions broken by receiving only their own evidence sentence. |
+| oracle retrieval against sending the whole 22 KB blob, 450 BIRD questions x 3 reps ([run output](docs/evidence/blob-vs-selection.txt)) | the blob won. **-2.2 points** per question overall (25 fixed / 35 broke of 450, [-5.9, +1.4], NOT PROVEN; v0.1.0 printed per-answer -1.6%). On Toxicology alone **-8.6 points** per question (7 fixed / 19 broke of 139, [-17.0, -0.8], p = 0.0290, **REAL LOSS**; per-answer -7.7%). 19 questions broken by receiving only their own evidence sentence. |
 | a BI model's metric definitions, read out by machine ([run output](examples/thelook/lookml-arm/round-2026-09-12.txt)) | 0 of 9 metrics carried a written description. **+2.0 points**, p=0.6875, NOT PROVEN, and 2 questions that were right without it came back wrong. Caveat: the 2022 LookML source also has a legacy schema mismatch (`orders.id` in `examples/thelook/lookml-arm/rules/00-from-lookml.md` vs `orders.order_id` on BigQuery). |
 | Self-Route: send less and let the model ask for more ([run output](docs/evidence/self-route.txt)) | **2 of 139 questions escalated, 1.4%**. A firmer instruction did not raise the rate, so there is no escalation to price. Caveat: no positive control (questions with required context deliberately stripped) was included to verify the model triggers `INSUFFICIENT`. |
 

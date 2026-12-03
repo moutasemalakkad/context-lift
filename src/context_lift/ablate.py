@@ -103,8 +103,10 @@ def verdict(holdout: AblationReport,
        quoted without the caveat.
     2. REAL GAIN or REAL LOSS. The one holdout read is significant. The sign
        picks the word.
-    3. OVERFIT. The curate set moved, and the DIFFERENCE between it and the
-       holdout excludes zero. This is the case that used to print REAL GAIN.
+    3. OVERFIT. The curate set GAINED (a significant positive lift), and the
+       DIFFERENCE between it and the holdout excludes zero. This is the case
+       that used to print REAL GAIN. A context that made both halves worse
+       is a regression, never a fit, however the gap reads.
        More questions do not fix it. The difference is the test, not the two
        significance results beside each other: "one is significant and the
        other is not" is a fallacy, and it made this rule print OVERFIT on a
@@ -172,10 +174,16 @@ def verdict(holdout: AblationReport,
         # `gap()` already reads `defended`. Reading anything else here is how
         # one page came to hold two opposite verdicts, so the fix is to make
         # the verdict quote the number the reader is shown.
-        from .metrics import independent_difference_interval
-        gap_low, _gap_high = independent_difference_interval(
-            (curate.defended.b, curate.defended.c, curate.n_defended),
-            (holdout.defended.b, holdout.defended.c, holdout.n_defended))
+        #
+        # Both now read `generalization_gap`, which takes the point AND the
+        # interval from the same per-question differences d_i. At K > 1 the
+        # point is the question-level mean lift while the old interval was
+        # built from sign counts, so the printed point could sit outside its
+        # own interval. One computation, one number, one interval.
+        gap_low = generalization_gap(curate, holdout)[1]
+        # Overfitting needs a working-set GAIN. Working -5 and held out -20 is
+        # a gap that excludes zero on a context that made both sets worse, and
+        # that is a regression, not a fit; `curate.lift > 0` keeps it out.
         if (curate.mcnemar.b + curate.mcnemar.c > 0
                 and curate_test.p_value < 0.05 and curate.lift > 0
                 and gap_low > 0):
@@ -220,6 +228,54 @@ def verdict(holdout: AblationReport,
         reason=(f"{n} held-out questions could have shown a {target_pp:.0f}-point "
                 f"lift and did not (p = {holdout_test.p_value:.4f})"),
         questions_needed=needed, resolution=resolution)
+
+
+def _gap_moments(report: "AblationReport") -> tuple[float, float, int]:
+    """(mean lift, variance of that mean, questions) for one side of a gap.
+
+    From the per-question differences d_i when the report carries them, so
+    the mean is exactly `report.lift`. The variance is the population
+    variance of d_i over n, which at K = 1 (d_i in {-1, 0, 1}) is exactly
+    the discordant-count formula (b + c - (c - b)^2 / n) / n^2 the gap used
+    before, and at K > 1 keeps the spread across repetitions.
+    """
+    diffs = report._question_diffs() if report.per_question else []
+    if diffs:
+        n = len(diffs)
+        mean = sum(diffs) / n
+        var = max(0.0, sum(d * d for d in diffs) / n - mean * mean)
+        return mean, var / n, n
+    test = report.defended
+    n = report.n_defended
+    if n == 0:
+        return report.lift, math.inf, 0
+    mean = (test.c - test.b) / n
+    var = max(0.0, (test.b + test.c) / n - mean * mean)
+    return mean, var / n, n
+
+
+def generalization_gap(curate: "AblationReport", holdout: "AblationReport",
+                       confidence: float = 0.95) -> tuple[float, float, float]:
+    """The working-set lift minus the held-out lift, with the interval of
+    the difference, as fractions: (point, low, high).
+
+    The two sets are disjoint by construction, so the variance of the
+    difference is the sum of the two variances. Point and interval come
+    from the same per-question differences, so the point is the centre of
+    its own interval (short of the bounds) and the two cannot disagree in
+    sign. Bounded to [-2, 2], the domain of a difference of two lifts; a
+    side with no scored question returns the whole domain.
+    """
+    from .metrics import z_for_confidence
+    c_mean, c_var, c_n = _gap_moments(curate)
+    h_mean, h_var, h_n = _gap_moments(holdout)
+    point = c_mean - h_mean
+    if not c_n or not h_n or math.isinf(c_var) or math.isinf(h_var):
+        return point, -2.0, 2.0
+    margin = z_for_confidence(confidence) * math.sqrt(c_var + h_var)
+    low = max(-2.0, min(2.0, point - margin))
+    high = max(-2.0, min(2.0, point + margin))
+    return point, low, high
 
 
 @dataclass(frozen=True)
@@ -358,9 +414,15 @@ def verdict_word(ablation: AblationReport) -> tuple[str, float]:
     # OVERFIT is the one word this cannot reach: it needs a curate set, and a
     # caller with one arm pair has none. Every other word is returned as it
     # comes, UNDERPOWERED included, because a set too small to have seen
-    # anything must not be reported as having seen nothing.
-    result = verdict(ablation)
-    return result.word, result.p_value
+    # anything must not be reported as having seen nothing. The report's own
+    # integrity checks travel with it, so an arm that copied the answer key
+    # reads INVALID here exactly as it does in `round`.
+    result = verdict(ablation,
+                     gates=[tuple(g) for g in (ablation.gates or ())] or None)
+    # INVALID carries no p-value of its own; the defended one is returned so
+    # every caller keeps a float to format, and the word says it is no evidence.
+    p_value = result.p_value if result.p_value is not None else ablation.defended.p_value
+    return result.word, p_value
 
 
 @dataclass(frozen=True)
@@ -424,6 +486,14 @@ class AblationReport:
     # "with": {...}}, in triage's buckets. The only thing left to read when
     # no answer became correct.
     failure_shapes: dict | None = None
+    # Integrity checks on what the arms RETURNED, as (name, passed, detail):
+    # the answer-key check (an arm that reproduces the gold SQL on every
+    # question is a copy of the key, not an agent) and the model canary (the
+    # control arm moved outside its earlier interval). Empty when the caller
+    # had nothing to check them with, for instance score reports without SQL.
+    # A failed one makes `verdict_word` return INVALID, so the terminal, the
+    # JSON and verdict.html cannot quote a lift the checks refused.
+    gates: tuple = ()
 
     @property
     def significant(self) -> bool:
@@ -493,6 +563,11 @@ class AblationReport:
         word, _p = verdict_word(self)
         test = self.defended
         n = self.n_defended
+        if word == "INVALID":
+            failed = [g for g in (self.gates or ()) if not g[1]]
+            named = "; ".join(f"{g[0]}: {g[2]}" for g in failed) or "a check failed"
+            return [f"invalid: {named}. The numbers above are not evidence; "
+                    "fix the arm and score it again before reading a lift"]
         if word == "NO CHANGE":
             return [f"{n} questions were enough to see a {DEFAULT_TARGET_PP:.0f}-point "
                     "lift and the arms never disagreed: check the routing number "
@@ -667,6 +742,14 @@ class AblationReport:
                          "settings, the wrong dataset), not a score; read one prediction beside "
                          "its gold before believing this comparison")
         lines += self.failure_shape_lines()
+        # The checks on what the arms returned print whether they passed or
+        # failed, because "0 of 18 predictions match the gold statement" is
+        # evidence and silence is not.
+        if self.gates:
+            lines.append("")
+            lines.append("  checks on what the arms returned:")
+            for name, passed, detail in self.gates:
+                lines.append(f"    [{'ok  ' if passed else 'FAIL'}] {name}: {detail}")
         # the word a reader takes away, from the same function bundle's
         # verdict.json uses, then the one next step it asks for
         lines.append("")
@@ -906,11 +989,169 @@ def _reps_identical(ids: list[str], answers_a: list, answers_b: list) -> bool | 
     return all(len(set(vals)) == 1 for vals in multi)
 
 
+def question_level_lift(per_question) -> float | None:
+    """The question-level mean lift d_bar = (1/n) * sum(d_i), where
+    d_i = y_bar_{i,treat} - y_bar_{i,ctrl} is one question's paired
+    difference in pass rate across its repetitions.
+
+    The one definition of the lift every surface quotes: `ablate` sets
+    `AblationReport.lift` to it, and `bundle` recomputes it from a saved
+    report's `per_question` entries so an older file that stored a pooled
+    per-answer difference cannot put a second number on verdict.html. None
+    when no entry carries both arms.
+    """
+    diffs = []
+    for entry in per_question or ():
+        base = entry.get("base") or ()
+        ctx = entry.get("ctx") or ()
+        if base and ctx:
+            diffs.append(sum(1 for v in ctx if v) / len(ctx)
+                         - sum(1 for v in base if v) / len(base))
+    if not diffs:
+        return None
+    return sum(diffs) / len(diffs)
+
+
+def _questions_sha256(ids) -> str:
+    import hashlib
+    joined = "\n".join(sorted({str(i).split("#rep")[0] for i in ids}))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ControlRate:
+    """The control arm's pass rate at the question level, for the canary.
+
+    `rate.point` is the mean over questions of each question's pass rate
+    across its repetitions, and the interval is Wilson's at one trial per
+    question. Pooling repetitions as independent trials would narrow it by
+    about sqrt(K) and fire the canary on noise. `questions_sha256` names the
+    question set, because a control arm scored on different questions cannot
+    say whether the model moved.
+    """
+
+    rate: Proportion
+    n_questions: int
+    questions_sha256: str
+
+    def as_dict(self) -> dict:
+        return {"point": self.rate.point, "low": self.rate.low,
+                "high": self.rate.high, "k": self.rate.k, "n": self.rate.n,
+                "n_questions": self.n_questions,
+                "questions_sha256": self.questions_sha256}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ControlRate":
+        n = int(data.get("n_questions") or data.get("n") or 0)
+        rate = Proportion(k=int(data.get("k") or round(float(data["point"]) * n)),
+                          n=int(data.get("n") or n), point=float(data["point"]),
+                          low=float(data["low"]), high=float(data["high"]))
+        return cls(rate=rate, n_questions=n,
+                   questions_sha256=str(data.get("questions_sha256") or ""))
+
+
+def question_rate(correct_by_question, confidence: float = 0.95) -> ControlRate | None:
+    """A ControlRate from {question id: [correct per repetition]}.
+
+    Repetitions with no verdict (None) are left out; a question with none
+    left drops out entirely, as an excluded answer does everywhere else.
+    """
+    from .metrics import wilson_interval_rate
+    rates = {}
+    for qid, votes in (correct_by_question or {}).items():
+        scored = [bool(v) for v in votes if v is not None]
+        if scored:
+            rates[qid] = sum(scored) / len(scored)
+    n = len(rates)
+    if not n:
+        return None
+    point = sum(rates.values()) / n
+    low, high = wilson_interval_rate(min(1.0, max(0.0, point)), float(n), confidence)
+    return ControlRate(rate=Proportion(k=round(point * n), n=n, point=point,
+                                       low=low, high=high),
+                       n_questions=n, questions_sha256=_questions_sha256(rates))
+
+
+def control_rate(report: "AblationReport", confidence: float = 0.95) -> ControlRate | None:
+    """The without-context arm's question-level rate, read from `per_question`."""
+    return question_rate({e["id"]: list(e.get("base") or ())
+                          for e in report.per_question or ()}, confidence)
+
+
+def eval_report_rate(report: EvalReport, adjusted: bool = False,
+                     confidence: float = 0.95) -> ControlRate | None:
+    """A ControlRate straight from a score report, repetitions collapsed."""
+    votes: dict[str, list] = {}
+    for result in report.results:
+        value = result.adjusted_correct if adjusted else result.execution_correct
+        votes.setdefault(str(result.id).split("#rep")[0], []).append(value)
+    return question_rate(votes, confidence)
+
+
+def canary_gate(now: ControlRate | None, before: ControlRate | Proportion | None):
+    """`gates.model_canary` over two question-level control rates.
+
+    Passes, and says why, when there is nothing comparable: no control answer
+    was scored, or the earlier run scored a different question set. A canary
+    that compares different questions would fire on the questions, not on the
+    model.
+    """
+    from .gates import Gate, model_canary
+    if now is None:
+        return Gate("model canary", True,
+                    "no control answer was scored, so there is nothing to compare")
+    if isinstance(before, ControlRate):
+        if (before.questions_sha256 and now.questions_sha256
+                and before.questions_sha256 != now.questions_sha256):
+            return Gate("model canary", True,
+                        f"the earlier control run scored a different question set "
+                        f"({before.n_questions} questions against {now.n_questions} "
+                        "here), so it cannot say whether the model moved")
+        before = before.rate
+    return model_canary(now.rate, before)
+
+
+def answer_key_gates(answer_pairs, allow: bool = False) -> list:
+    """`gates.predictions_are_not_the_answer_key`, once per arm.
+
+    `answer_pairs` maps an arm name to its (predicted SQL, gold SQL) pairs.
+    An arm that reproduces the gold statement on every question is a copy of
+    the key whichever side it sits on, so both arms are checked.
+    """
+    from .gates import Gate, predictions_are_not_the_answer_key
+    out = []
+    for arm, pairs in (answer_pairs or {}).items():
+        gate = predictions_are_not_the_answer_key(list(pairs), allow=allow)
+        out.append(Gate(f"{gate.name} ({arm})", gate.passed, gate.detail))
+    return out
+
+
+def integrity_gates(now: ControlRate | None = None,
+                    control_before: ControlRate | Proportion | None = None,
+                    answer_pairs=None, allow_answer_key: bool = False) -> list:
+    """The checks on what the arms returned, as `gates.Gate` objects.
+
+    The canary is added only when there is an earlier control rate to compare
+    against, and the answer-key check only when there is SQL to read, so a
+    caller with neither gets no lines rather than lines that checked nothing.
+    """
+    out = []
+    if control_before is not None:
+        out.append(canary_gate(now, control_before))
+    if answer_pairs:
+        out.extend(answer_key_gates(answer_pairs, allow=allow_answer_key))
+    return out
+
+
 def ablate(
     without_context: EvalReport,
     with_context: EvalReport,
     adjusted: bool = False,
     pair_common: bool = False,
+    *,
+    answer_pairs=None,
+    control_before: ControlRate | Proportion | None = None,
+    allow_answer_key: bool = False,
 ) -> AblationReport:
     """Compare two runs of the same questions under different context.
 
@@ -920,6 +1161,14 @@ def ablate(
         with_context: the same questions, same model, same everything except
             the context under test.
         adjusted: compare judge-adjusted correctness instead of raw execution.
+        answer_pairs: optional {arm name: [(predicted SQL, gold SQL), ...]}.
+            When given, an arm whose predictions are the gold statement on
+            every question fails the answer-key check and the word is INVALID.
+        control_before: optional earlier control-arm rate (a ControlRate or a
+            Proportion). When given, the model canary compares this run's
+            control arm against it.
+        allow_answer_key: a deliberate positive-control arm; the answer-key
+            check passes and says so.
 
     Raises:
         ValueError: if the two reports did not score the same questions.
@@ -1060,7 +1309,7 @@ def ablate(
             p_value=cluster_sign_flip_p(diffs),
         )
 
-    return AblationReport(
+    report = AblationReport(
         without_context=rate_a,
         with_context=rate_b,
         lift=question_lift,
@@ -1079,6 +1328,13 @@ def ablate(
         clustered=clustered,
         per_question=per_question,
     )
+    checks = integrity_gates(
+        control_rate(report) if control_before is not None else None,
+        control_before, answer_pairs, allow_answer_key)
+    if checks:
+        report = dataclasses.replace(
+            report, gates=tuple(g.as_tuple() for g in checks))
+    return report
 
 
 def per_question_status(base: list[bool], ctx: list[bool]) -> str:

@@ -291,7 +291,7 @@ SURPRISE_ROWS = (
      ["-7.7%", "[-15.7%, -1.6%]", "0.0290", "REAL LOSS",
       "fixed 7 / broke 19 of 139 questions",
       "fixed 25 / broke 35 of 450 questions"],
-     ["-2.2 points", "-8.6 points", "[-15.7, -1.6]", "0.0290", "REAL LOSS"]),
+     ["-2.2 points", "-8.6 points", "[-17.0, -0.8]", "0.0290", "REAL LOSS"]),
     ("examples/thelook/lookml-arm/round-2026-09-12.txt",
      ["held out: 102 questions, +2.0 points", "0.6875", "NOT PROVEN"],
      ["+2.0 points", "0.6875", "NOT PROVEN", "orders.id", "orders.order_id"]),
@@ -342,5 +342,5 @@ def test_the_readme_table_notes_boundary_conditions_and_correct_beaver_label():
     assert "25.4% selective coverage, oracle table routing" in readme
     assert "verified-query worked examples, 97-table warehouse" in readme
     assert "rules written by hand, 97-table warehouse" not in readme
-    assert "**+10.1** [+2.0, +18.3]" in readme
+    assert "**+10.1** [+0.2, +21.8]" in readme
 

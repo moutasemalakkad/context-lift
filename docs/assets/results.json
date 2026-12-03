@@ -31,7 +31,15 @@
     "$0.0004 to $0.0002 cost-per-correct doubling) are WITHDRAWN. _cmd_classes",
     "omitted _lookups() and graded 22 CA API matchedQuery hits as 0/22",
     "PRED_ERROR, invalidating those figures until re-measured live with the",
-    "fixed _cmd_classes."
+    "fixed _cmd_classes.",
+    "",
+    "INTERVALS (2026-12-02, v0.2.0): every lift_ci_points pair is the paired",
+    "score interval (Tango 1998 with a continuity correction,",
+    "metrics.paired_difference_interval) recomputed from the row's question-level",
+    "fixed and broke counts. v0.1.0 printed the unadjusted Wald interval, which",
+    "covers well under 95% at these sizes; the committed run outputs under",
+    "docs/evidence/ still show the Wald interval they printed at the time. No",
+    "count, p-value or verdict changed."
   ],
   "retracted": [
     {
@@ -55,8 +63,8 @@
       "with_percent": 53.8,
       "lift_points": 23.1,
       "lift_ci_points": [
-        5.0,
-        41.1
+        1.2,
+        43.6
       ],
       "mcnemar_p": 0.0352,
       "level": "question",
@@ -74,8 +82,8 @@
       "with_percent": null,
       "lift_points": 18.5,
       "lift_ci_points": [
-        6.5,
-        30.4
+        4.6,
+        32.7
       ],
       "mcnemar_p": 0.004425,
       "level": "question",
@@ -93,8 +101,8 @@
       "with_percent": null,
       "lift_points": 10.1,
       "lift_ci_points": [
-        2.0,
-        18.3
+        0.2,
+        21.8
       ],
       "mcnemar_p": 0.0391,
       "level": "question",
@@ -128,8 +136,8 @@
       "with_percent": null,
       "lift_points": -2.2,
       "lift_ci_points": [
-        -5.6,
-        1.1
+        -5.9,
+        1.4
       ],
       "mcnemar_p": 0.2451,
       "level": "question",
@@ -147,8 +155,8 @@
       "with_percent": null,
       "lift_points": 1.3,
       "lift_ci_points": [
-        -0.8,
-        3.5
+        -1.1,
+        3.9
       ],
       "mcnemar_p": 0.3075,
       "level": "question",

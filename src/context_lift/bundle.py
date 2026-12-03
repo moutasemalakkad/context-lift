@@ -28,8 +28,8 @@ import string
 from collections import Counter
 
 from . import __version__
-from .ablate import (UNGATED_WORD, AblationReport, ablate, pool, safety_word,
-                     verdict_word)
+from .ablate import (UNGATED_WORD, AblationReport, ablate, pool,
+                     question_level_lift, safety_word, verdict_word)
 from .attribute import attribute, parse_rules
 from .backends_db import parse_db_spec
 from .harness import EvalReport, load_report
@@ -186,17 +186,28 @@ def _newest(index: dict, command: str, predicate=lambda run, manifest: True,
 def _ablation_from_dict(data: dict) -> AblationReport:
     """An ablate run's saved report (`--json` payload) back as the dataclass,
     so a reading saved by the CLI prints through the same summary, word and
-    sentences as a fresh one."""
+    sentences as a fresh one.
+
+    The lift is recomputed from `per_question` when the file carries it: the
+    question-level mean d_bar is the number `ablate` prints, and a report
+    saved by an older version could hold a pooled per-answer difference that
+    would put a second, different lift on the page. Its integrity checks come
+    back too, so a reading the answer-key check refused stays INVALID.
+    """
+    per_question = tuple(data.get("per_question") or ())
+    lift = question_level_lift(per_question)
     return AblationReport(
         without_context=Proportion(**data["without_context"]),
         with_context=Proportion(**data["with_context"]),
-        lift=data["lift"], mcnemar=McNemarResult(**data["mcnemar"]),
+        lift=data["lift"] if lift is None else lift,
+        mcnemar=McNemarResult(**data["mcnemar"]),
         n_paired=data["n_paired"], adjusted=data.get("adjusted", False),
         broke_ids=tuple(data.get("broke_ids") or ()), fixed_ids=tuple(data.get("fixed_ids") or ()),
         n_questions=data.get("n_questions"), n_reps=data.get("n_reps"),
         clustered=McNemarResult(**data["clustered"]) if data.get("clustered") else None,
-        per_question=tuple(data.get("per_question") or ()),
-        churn=data.get("churn"), reps_identical=data.get("reps_identical"))
+        per_question=per_question,
+        churn=data.get("churn"), reps_identical=data.get("reps_identical"),
+        gates=tuple(tuple(g) for g in (data.get("gates") or ())))
 
 
 def _ablate_reading(ablation: AblationReport) -> dict:
@@ -532,6 +543,13 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
         ablation = ablate(pool(base["reports"]), pool(cand["reports"]))
     except ValueError as exc:
         raise SystemExit(f"cannot compare: {exc}") from exc
+    # The page's "difference" is the question-level mean lift d_bar, the
+    # number `ablate` prints on the terminal. Recomputed from the
+    # per-question entries the page also lists, so the figure and the rows
+    # under it are one computation.
+    d_bar = question_level_lift(ablation.per_question)
+    if d_bar is not None and d_bar != ablation.lift:
+        ablation = dataclasses.replace(ablation, lift=d_bar)
     word, p_defended = verdict_word(ablation)
 
     cand_pooled = pool(cand["reports"])

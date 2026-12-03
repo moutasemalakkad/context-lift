@@ -373,9 +373,10 @@ paired ablation on 1350 observations (450 questions x 3 reps, execution accuracy
 Read the arm names carefully: *without context* is the blob and *with context*
 is the selection, so the negative sign means the blob won. Note on levels: the
 v0.1.0 `ablate` output above printed the per-answer rate difference (-1.6
-points across 1,350 answers) beside the per-question 95% interval `[-5.6, +1.1]`.
+points across 1,350 answers) beside the per-question 95% Wald interval `[-5.6, +1.1]`.
 The matched per-question lift from `fixed 25 / broke 35 of 450 questions` is
-**-2.2 points**, which at 450 questions this set still cannot resolve (it can
+**-2.2 points** `[-5.9, +1.4]` (the paired score interval v0.2.0 prints from
+the same counts), which at 450 questions this set still cannot resolve (it can
 only prove a change above about 5 points).
 
 **One database moved enough to call.** Toxicology:
@@ -388,7 +389,8 @@ only prove a change above about 5 points).
 ```
 
 At the question level (`fixed 7 / broke 19 of 139`), the matched per-question
-lift is **-8.6 points** `[-15.7, -1.6]` (v0.1.0 printed per-answer -7.7%
+lift is **-8.6 points** `[-17.0, -0.8]` (the paired score interval v0.2.0
+prints; v0.1.0 printed the Wald `[-15.7, -1.6]` beside the per-answer -7.7%
 above). Nineteen questions that the blob answered correctly were broken by
 receiving their own evidence sentence and nothing else. Not by receiving
 *less* useful text, by receiving *only* the useful text.
@@ -570,7 +572,8 @@ paired ablation on 1350 observations (450 questions x 3 reps, execution accuracy
 ```
 
 At the question level (`fixed 15 / broke 9 of 450`), the matched per-question
-lift is **+1.3 points** `[-0.8, +3.5]` (v0.1.0 printed the per-answer rate
+lift is **+1.3 points** `[-1.1, +3.9]` (the paired score interval v0.2.0
+prints; v0.1.0 printed the Wald `[-0.8, +3.5]` beside the per-answer rate
 difference +0.6% above). Per database (per-answer rates in the v0.1.0 log):
 toxicology +1.0 (question-level +2.2 from 7 fixed / 4 broke of 139, p = 0.5488),
 card_games +1.6 (question-level +2.4 from 6 fixed / 2 broke of 168, p = 0.2891),

@@ -22,7 +22,7 @@ BEAVER / verified-query context
    verified examples: +12.8 points on the working set (selected)
 3  CASH THE CLAIM ON UNSEEN QUESTIONS
    5.3%  ->  15.0%  (per answer: +9.7 points over 207 answers)
-   +10.1 points per question (95% paired CI +2.0 to +18.3) over 69 questions
+   +10.1 points per question (95% paired CI +0.2 to +21.8) over 69 questions
    REAL GAIN (McNemar p=0.0391): 8 fixed, 1 broke (dw_247)
 ```
 
@@ -63,8 +63,9 @@ holdout.
 
 On the fresh holdout, verified examples raised per-answer execution accuracy
 from **5.3% to 15.0%** (+9.7 points over 207 answers) and produced a
-per-question lift of **+10.1 points**, with a paired 95% interval of **+2.0 to
-+18.3**. The question-level test fixed eight and broke one (`dw_247`), with
+per-question lift of **+10.1 points**, with a paired 95% interval of **+0.2 to
++21.8** (the paired score interval v0.2.0 prints; v0.1.0 printed the Wald
++2.0 to +18.3 from the same counts). The question-level test fixed eight and broke one (`dw_247`), with
 McNemar `p = 0.0391`. The ruling is **REAL GAIN**, but not a clean win. The
 quickstart prints both facts rather than turning a positive average into a
 victory lap.

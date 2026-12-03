@@ -80,13 +80,13 @@
   "oracle_table_routing": true,
   "question_lift_points": 18.5,
   "question_lift_ci_points": [
-    6.5,
-    30.4
+    4.6,
+    32.7
   ],
   "answer_lift_points": 19.5,
   "answer_lift_ci_points": [
     12.1,
     26.9
   ],
-  "ci_note": "Two readings, because the denominators differ and one of them is not a measurement. answer_* is over 195 answers, which are 65 questions asked 3 times; three answers to one question are not three independent facts, so that interval is too narrow. question_* is the paired (McNemar) interval over the 65 questions and is the one to quote. docs/METHODOLOGY.md: where the two disagree, the gap is the result."
+  "ci_note": "Two readings, because the denominators differ and one of them is not a measurement. answer_* is over 195 answers, which are 65 questions asked 3 times; three answers to one question are not three independent facts, so that interval is too narrow. question_* is the paired score interval (Tango, continuity corrected) over the 65 questions and is the one to quote; it replaced the Wald interval [6.5, 30.4] in v0.2.0, recomputed from the same 15 fixed and 3 broke. docs/METHODOLOGY.md: where the two disagree, the gap is the result."
 }

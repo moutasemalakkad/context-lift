@@ -164,13 +164,15 @@ def test_the_bird_result_quotes_the_paired_per_question_interval():
 
     The recorded result first carried only an answer-level interval,
     [12.1, 26.9] over 195 answers, a half-width of 7.4 points. The paired
-    (McNemar) interval over the 65 questions is [6.5, 30.4], half-width 12.0.
-    Both are kept so the gap is visible; the per-question one is quoted.
+    interval over the 65 questions is [4.6, 32.7]: the paired score interval
+    (Tango, continuity corrected) that `ablate` prints from v0.2.0 on, which
+    replaced the unadjusted Wald [6.5, 30.4] recomputed from the same counts.
+    Both levels are kept so the gap is visible; the per-question one is quoted.
     docs/METHODOLOGY.md: where the two disagree, that gap is the result.
     """
     import json
-    import math
-    import pathlib
+
+    from context_lift.metrics import paired_difference_interval
 
     result = json.loads(
         (REPO_ROOT / "examples" / "bird" / "enterprise_result.json").read_text())
@@ -181,13 +183,12 @@ def test_the_bird_result_quotes_the_paired_per_question_interval():
     # difference of two answer-level rates.
     assert result["question_lift_points"] == round(100 * (fixed - broke) / n, 1)
 
-    # And the interval is the paired one, recomputed here from the counts so
-    # a hand-edited JSON cannot drift away from its own numbers.
-    se = math.sqrt(broke + fixed - (fixed - broke) ** 2 / n) / n
-    diff = (fixed - broke) / n
+    # And the interval is the paired one the tool prints, recomputed here from
+    # the counts so a hand-edited JSON cannot drift away from its own numbers.
+    expected_low, expected_high = paired_difference_interval(broke, fixed, n)
     low, high = result["question_lift_ci_points"]
-    assert low == round((diff - 1.96 * se) * 100, 1)
-    assert high == round((diff + 1.96 * se) * 100, 1)
+    assert low == round(expected_low * 100, 1)
+    assert high == round(expected_high * 100, 1)
 
     # The answer-level pair is kept, and is narrower. That is the whole point
     # of showing both.

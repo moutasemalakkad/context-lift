@@ -200,6 +200,28 @@ def test_a_hidden_row_is_still_verified(results):
             f"{row['label']} is hidden AND unsourced, which is how a finding disappears")
 
 
+def test_every_interval_is_the_paired_score_interval_of_its_counts(results):
+    """Every drawn or hidden interval is the one `ablate` prints for the
+    row's own question-level counts: the paired score interval (Tango, with
+    a continuity correction), not the unadjusted Wald interval v0.1.0
+    printed, which covers well under 95% at these sizes. Recomputed here from
+    each committed source, so the chart cannot drift back to the old method
+    or away from its counts."""
+    from context_lift.metrics import paired_difference_interval
+
+    checked = 0
+    for row in results:
+        if not row.get("lift_ci_points") or row["level"] != "question":
+            continue
+        c, b, n = _extract_question_counts_from_source(row)
+        low, high = paired_difference_interval(b, c, n)
+        assert row["lift_ci_points"] == [round(low * 100, 1), round(high * 100, 1)], (
+            f"{row['label']}: {row['lift_ci_points']} is not the paired score "
+            f"interval of {c} fixed / {b} broke of {n}")
+        checked += 1
+    assert checked >= 5, f"only {checked} interval(s) were checked"
+
+
 def test_the_axis_covers_every_interval_it_draws(results):
     """A whisker wider than the axis gets silently clipped, and the chart then
     reads as if that interval stopped at the edge. This happened at

@@ -114,7 +114,7 @@ from both arms because its execution was unpaired, and another was excluded in
 both arms, leaving **69 paired questions (207 answers)**. Per-answer schema-only
 accuracy was **5.3% [3.0%, 9.3%]**; verified-query examples reached **15.0%
 [10.8%, 20.5%]** (+9.7 points per answer). At question level the bank fixed 8
-and broke 1 (`dw_247`), a **+10.1-point question-level lift [+2.0, +18.3]** with
+and broke 1 (`dw_247`), a **+10.1-point question-level lift [+0.2, +21.8]** with
 `p = 0.0391`: the ruling is **REAL GAIN**, but it is not a clean win because
 context broke a question. At answer level it
 fixed 25 and broke 5; `dw_2481` and `dw_3806` were unstable rather than stable

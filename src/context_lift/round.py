@@ -32,8 +32,8 @@ import pathlib
 import re
 from dataclasses import dataclass, field
 
-from .ablate import (AblationReport, Safety, Verdict, ablate, safety,
-                     verdict)
+from .ablate import (AblationReport, ControlRate, Safety, Verdict, ablate,
+                     integrity_gates, question_rate, safety, verdict)
 from .cost import RoundCost
 from .power import DEFAULT_TARGET_POINTS
 from .gates import (Gate, answers_with_no_sql, holdout_reads, pasted_sql,
@@ -102,6 +102,15 @@ class RoundResult:
     # Reserved question ids that actually had predictions scored in this round.
     # Empty when the round stopped pre-flight (e.g. gate failure or budget refusal).
     holdout_scored_ids: list[str] = field(default_factory=list)
+    # The control arm's question-level pass rate over every question this
+    # round scored, kept so the NEXT round's model canary has something to
+    # compare against. None when the round stopped before scoring.
+    control_rate: ControlRate | None = None
+    # The checks on what the arms returned (the answer-key check per arm, and
+    # the model canary when an earlier control rate was given). They are also
+    # in `gates`, where a failure makes the word INVALID; kept apart here so a
+    # page can print them, passed or failed, after the verdict.
+    checks: list[Gate] = field(default_factory=list)
 
     def gap(self) -> tuple[float, float, float] | None:
         """The generalization gap in points, with its interval: point, low, high.
@@ -118,14 +127,12 @@ class RoundResult:
         """
         if self.curate is None or self.holdout is None:
             return None
-        from .metrics import independent_difference_interval
-        working = self.curate.defended
-        held_out = self.holdout.defended
-        low, high = independent_difference_interval(
-            (working.b, working.c, self.curate.n_defended),
-            (held_out.b, held_out.c, self.holdout.n_defended))
-        point = (self.curate.lift - self.holdout.lift) * 100
-        return point, low * 100, high * 100
+        # The same function `verdict` reads for OVERFIT, so the word and this
+        # line cannot disagree, and point and interval come from the same
+        # per-question differences.
+        from .ablate import generalization_gap
+        point, low, high = generalization_gap(self.curate, self.holdout)
+        return point * 100, low * 100, high * 100
 
     def _scored(self, split: str, ids: list[str], report) -> str:
         """How many questions the number rests on, not how many were asked.
@@ -229,9 +236,23 @@ class RoundResult:
                 why = (". The two arms never disagreed on any question, in "
                        "either set, so there is nothing to compare rather "
                        "than a gap measured at zero")
-            elif low > 0:
+            elif low > 0 and self.curate is not None and self.curate.lift > 0:
                 why = (". It excludes zero, so the context fitted the "
                        "questions it was written from and did not carry")
+            elif low > 0:
+                # The same arithmetic, the opposite story. Working -5 and
+                # held out -20 is a gap of +15 that excludes zero, and calling
+                # it a fit would diagnose overfitting on a context that made
+                # BOTH sets worse. Overfitting needs a working-set gain.
+                why = (". It excludes zero, but the working-set lift is not "
+                       "positive, so this is not overfitting: the context did "
+                       "more damage on the held-out questions than on the "
+                       "working ones")
+            elif high < 0:
+                why = (". It excludes zero on the other side: the held-out "
+                       "questions gained more than the working ones, which "
+                       "is not a fit to the questions the context was "
+                       "written from")
             else:
                 why = (". It includes zero, so there is no evidence the "
                        "context fitted the questions it was written from")
@@ -570,7 +591,9 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         force_holdout: bool = False,
         budget_usd: float | None = None,
         usd_per_call: float | None = None,
-        on_holdout_scored=None) -> RoundResult:
+        on_holdout_scored=None,
+        control_before: ControlRate | None = None,
+        allow_answer_key: bool = False) -> RoundResult:
     """Run one round and return its verdict.
 
     `ask(question_id, question, arm)` returns anything with a `pred_sql`. The
@@ -582,6 +605,13 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     comparisons over the same two arms. They are not pooled: the whole point
     of the split is that one of them was allowed to be looked at while the
     context was written and the other was not.
+
+    Two checks read what the arms RETURNED, after the calls: an arm whose
+    predictions are the gold statement on every question is a copy of the
+    answer key and makes the round INVALID (`allow_answer_key` is for a
+    deliberate positive-control arm), and when `control_before` carries an
+    earlier round's control rate, the model canary compares this round's
+    control arm against it.
     """
     if not golds:
         raise SystemExit("no golds: a round with no questions has no verdict")
@@ -729,6 +759,26 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
                 if not (record.get("pred_sql") or "").strip())
     gates.append(answers_with_no_sql(empty, len(answers)))
 
+    # What the arms returned, read against the answer key and against the
+    # last round. Every other gate reads the CONTEXT; these read the answers,
+    # which is the only place an agent that emits the gold SQL verbatim can be
+    # seen. Only scored rows count: a stored-example lookup was never scored.
+    answer_pairs: dict[str, list[tuple[str, str]]] = {"control": [], "treatment": []}
+    control_votes: dict[str, list] = {}
+    for row in rows:
+        if row.get("verdict") is None:
+            continue
+        answer_pairs.setdefault(row["arm"], []).append(
+            (row.get("pred_sql") or "", row.get("gold_sql") or ""))
+        if row["arm"] == "control":
+            control_votes.setdefault(
+                str(row["id"]).split(REPEAT_MARKER)[0], []).append(row.get("correct"))
+    control_now = question_rate(control_votes)
+    checks = integrity_gates(control_now, control_before,
+                             {arm: found for arm, found in answer_pairs.items() if found},
+                             allow_answer_key)
+    gates.extend(checks)
+
     curate_report = pairs["curate"][0]
     holdout_report = pairs["holdout"][0]
     if holdout_report is None:
@@ -746,7 +796,8 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         control_arm_id=control.arm_id, treatment_arm_id=treatment.arm_id,
         k_repeats=k, calls=calls, rows=rows, failure_shapes=failure_shapes,
         lookups=lookups, treatment_report=working_treatment_report,
-        holdout_scored_ids=holdout_scored_ids)
+        holdout_scored_ids=holdout_scored_ids,
+        control_rate=control_now, checks=checks)
 
 
 def _run_rows(split: str, arm: str, arm_id: str, asked: list[tuple],

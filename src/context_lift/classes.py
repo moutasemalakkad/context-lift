@@ -159,6 +159,20 @@ class Priced:
     # second is an agent that is failing for a reason no context will fix.
     full_pct: float = 0.0
     without_pct: float = 0.0
+    # The defended paired p-value of this one comparison, and the same p
+    # after the Holm-Bonferroni correction across every class priced in the
+    # run. Pricing seven classes is seven tests over one working set, and at
+    # 0.05 each the chance that at least one reads significant on pure noise
+    # is about 30%. A class is called only when its ADJUSTED p clears 0.05.
+    # None on a Priced built by hand, which falls back to the interval alone.
+    p_value: float | None = None
+    p_adjusted: float | None = None
+
+    @property
+    def _survives(self) -> bool:
+        """True when the multiplicity-adjusted test clears 0.05, or when no
+        adjusted p was computed (a hand-built Priced keeps the old rule)."""
+        return self.p_adjusted is None or self.p_adjusted < ALPHA
 
     @property
     def carries(self) -> bool:
@@ -167,24 +181,32 @@ class Priced:
         The sign is the point and it is easy to read backwards. `lift_pp` is
         the REMOVED arm minus the full arm, so a class that was doing work
         gives a NEGATIVE lift: taking it away lost points. A positive lift
-        means the arm got better without it.
+        means the arm got better without it. Measurably means the interval
+        excludes zero AND the Holm-adjusted p clears 0.05.
         """
-        return self.high_pp < 0
+        return self.high_pp < 0 and self._survives
 
     @property
     def costs(self) -> bool:
         """True when removing it made things measurably BETTER: delete it."""
-        return self.low_pp > 0
+        return self.low_pp > 0 and self._survives
 
     def line(self) -> str:
         verdict = ("carries its weight" if self.carries
                    else "the arm is better WITHOUT it" if self.costs
                    else "not shown either way")
+        tested = ""
+        if self.p_value is not None and self.p_adjusted is not None:
+            tested = f", p = {self.p_value:.4f}, Holm-adjusted p = {self.p_adjusted:.4f}"
         return (f"  {self.name:24s} {-self.lift_pp:+6.1f} points "
                 f"[{-self.high_pp:+.1f}, {-self.low_pp:+.1f}]  "
                 f"{self.without_pct:.0f}% without it against {self.full_pct:.0f}% with, "
                 f"{self.fixed} fixed {self.broke} broke, "
-                f"{self.held} item(s)  {verdict}")
+                f"{self.held} item(s){tested}  {verdict}")
+
+
+# The family-wise error rate the class calls are held to, after Holm.
+ALPHA = 0.05
 
 
 def price(full_report, removed_reports: dict) -> list[Priced]:
@@ -198,8 +220,15 @@ def price(full_report, removed_reports: dict) -> list[Priced]:
     because "removing examples cost 8 points" is what a person wants and
     "removing examples scored -8" is what the arithmetic produces. The raw
     sign stays on the field so nothing downstream has to guess.
+
+    Every class is one more test over the same working questions, so the
+    p-values are adjusted together with Holm-Bonferroni (`metrics.
+    holm_bonferroni`), which holds the family-wise error rate at 0.05
+    without assuming the tests are independent. They are not: every
+    comparison shares the full arm.
     """
     from .ablate import ablate
+    from .metrics import holm_bonferroni
 
     out = []
     for name, (report, held) in sorted(removed_reports.items()):
@@ -212,8 +241,31 @@ def price(full_report, removed_reports: dict) -> list[Priced]:
             fixed=test.c, broke=test.b,
             n=comparison.n_questions or comparison.n_paired,
             full_pct=comparison.without_context.point * 100,
-            without_pct=comparison.with_context.point * 100))
+            without_pct=comparison.with_context.point * 100,
+            p_value=test.p_value))
+    for item, adjusted in zip(out, holm_bonferroni([p.p_value for p in out])):
+        item.p_adjusted = adjusted
     return out
+
+
+def priced_report(priced: list[Priced], n_working: int) -> dict:
+    """The priced classes as a JSON-ready dict, raw and adjusted p-values
+    both, so a pipeline reads the correction instead of re-deriving it."""
+    return {
+        "n_working": n_working,
+        "n_classes": len(priced),
+        "multiplicity": "holm-bonferroni",
+        "alpha": ALPHA,
+        "classes": [
+            {"name": p.name, "held": p.held,
+             "lift_pp": p.lift_pp, "low_pp": p.low_pp, "high_pp": p.high_pp,
+             "worth_pp": -p.lift_pp,
+             "fixed": p.fixed, "broke": p.broke, "n": p.n,
+             "full_pct": p.full_pct, "without_pct": p.without_pct,
+             "p_value": p.p_value, "p_adjusted": p.p_adjusted,
+             "carries": p.carries, "costs": p.costs}
+            for p in sorted(priced, key=lambda p: p.lift_pp, reverse=True)],
+    }
 
 
 def priced_text(priced: list[Priced], n_working: int) -> str:
@@ -226,6 +278,10 @@ def priced_text(priced: list[Priced], n_working: int) -> str:
              "  the two rates are there because a difference of zero between "
              "55% and 55% is not",
              "  the same finding as a difference of zero between 5% and 5%"]
+    if len(priced) > 1 and any(p.p_adjusted is not None for p in priced):
+        lines.append(f"  {len(priced)} classes are {len(priced)} tests on one set, so "
+                     "each p is Holm-Bonferroni adjusted across all of them and a "
+                     "class is called only when the adjusted p clears 0.05")
     lines += [item.line() for item in ranked]
 
     delete = [p.name for p in ranked if p.costs]
