@@ -10,6 +10,14 @@ file:// in any mail client or locked-down browser. Numbers are computed
 here, by the CLI, never by a page. Exports: collect, render, write_bundle,
 bundle_inventory.
 
+The page reads in three bands, each for a different reader. The summary
+says the word in plain English, whether anything broke, what a correct
+answer cost and whether the number is the one to report, with no test
+names on it. The steward view says what to check before repeating the
+number, which questions moved, strict against tolerant scoring, and which
+rules can be traced at all. The engineer forensics fold away the test
+behind the word, every question, SQL and rule diffs, timing and spend.
+
 What leaves with the file: every question, the answer key's SQL and the
 model's, the first rows of both result sets for each wrong answer, the
 rules file, and in verdict.json the --db spec (the billing project on
@@ -21,9 +29,12 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import difflib
 import html
 import json
+import os
 import pathlib
+import re
 import string
 from collections import Counter
 
@@ -74,15 +85,31 @@ def _manifest(workspace: pathlib.Path, run_id: str) -> dict:
     return json.loads((workspace / "runs" / run_id / "manifest.json").read_text())
 
 
+def _predictions_file(workspace: pathlib.Path, runs: dict, run_id: str) -> str:
+    """Which predictions FILE a score run read: the path it was given,
+    normalised. Never the file's content hash: `generate --reps 3` at
+    temperature 0 writes three identical files, and keying by hash folded
+    the three repetitions into one, so the arm reported one run (or the
+    bundle refused a pairing of 3 against 1)."""
+    try:
+        record = _manifest(workspace, run_id).get("inputs", {}).get("predictions") or {}
+    except (OSError, ValueError):
+        record = {}
+    path = record.get("path") if isinstance(record, dict) else None
+    return os.path.normpath(path) if path else f"run:{run_id}"
+
+
 def _arm_material(workspace: pathlib.Path, index: dict, arm: dict) -> dict:
     """Every scored rep of one arm: the report, and its predictions by id."""
     runs = {r["run_id"]: r for r in index["runs"]}
-    # One score per distinct predictions file, the newest: re-scoring the
-    # same file is a duplicate observation, not a new repetition.
-    newest_by_predictions: dict[str, str] = {}
+    # One score per predictions file, the newest: re-scoring the same file
+    # is a duplicate observation, not a new repetition. Two files with the
+    # same bytes are two repetitions (a deterministic agent repeats itself),
+    # so the key is the file, not its hash.
+    newest_by_file: dict[str, str] = {}
     for run_id in sorted(arm["score_runs"], key=lambda rid: runs[rid]["started_at"] or ""):
-        newest_by_predictions[runs[run_id]["inputs"]["predictions"]] = run_id
-    score_runs = sorted(newest_by_predictions.values(),
+        newest_by_file[_predictions_file(workspace, runs, run_id)] = run_id
+    score_runs = sorted(newest_by_file.values(),
                         key=lambda rid: runs[rid]["started_at"] or "")
     if not score_runs:
         raise SystemExit(f"arm {arm['arm_id']} ({arm['label']}) has no scored run; "
@@ -325,6 +352,34 @@ def _failure_shapes(base_pooled: EvalReport, cand_pooled: EvalReport) -> dict:
             "n_failed": {"without": sum(without.values()), "with": sum(with_.values())}}
 
 
+def _context_notes(workspace: pathlib.Path, index: dict) -> dict[str, str]:
+    """The `context-write --note` behind each version of the rules, by the
+    hash of the bytes it wrote: the one line a person gave on why. The
+    rounds table showed "rules v2" and dropped the reason, which is the part
+    a reader of the ledger actually wants. The newest note for a hash wins."""
+    notes: dict[str, str] = {}
+    runs = [r for r in index["runs"] if r["command"] == "context-write"
+            and r["finished"] and r["exit_code"] == 0]
+    for run in sorted(runs, key=lambda r: r["started_at"] or ""):
+        try:
+            manifest = _manifest(workspace, run["run_id"])
+        except (OSError, ValueError):
+            continue
+        record = (manifest.get("outputs", {}).get("to") or [{}])[0]
+        note = str((manifest.get("options") or {}).get("note") or "").strip()
+        if not note:
+            version = (manifest.get("outputs", {}).get("version_out") or [{}])[0]
+            if version.get("copy"):
+                try:
+                    note = str(json.loads((workspace / "runs" / run["run_id"]
+                                           / version["copy"]).read_text()).get("note") or "").strip()
+                except (OSError, ValueError, AttributeError):
+                    note = ""
+        if record.get("sha256") and note:
+            notes[record["sha256"]] = note
+    return notes
+
+
 def _rounds_table(workspace: pathlib.Path, index: dict, base_pooled: EvalReport) -> list[dict]:
     """Every fully scored context arm against the pinned baseline, in the
     order the versions first appeared: the ledger a slide shows. The same
@@ -337,11 +392,13 @@ def _rounds_table(workspace: pathlib.Path, index: dict, base_pooled: EvalReport)
     versions = sorted((a for a in index["arms"]
                        if has_context(a) and fully_scored(a) and not only_holdout(a)),
                       key=lambda a: a["first_seen"])
+    notes = _context_notes(workspace, index)
     rows = []
     for n, arm in enumerate(versions, start=1):
         retrieved = arm.get("retrieved_sha256")
         row = {"n": n, "arm_id": arm["arm_id"], "label": arm["label"], "runs": None,
-               "rule_lines": 0, "context": "no context file", "error": None}
+               "rule_lines": 0, "context": "no context file", "error": None,
+               "note": notes.get(arm.get("context_sha256") or "", "")}
         try:
             material = _arm_material(workspace, index, arm)
             row["label"] = _heading(material["context_text"],
@@ -509,6 +566,111 @@ def _slide_keys(workspace: pathlib.Path, index: dict, ablation: AblationReport,
     }
 
 
+def _more_columns(detail: str) -> bool:
+    """True when a strict MISMATCH's shape note says the prediction returned
+    more columns than the answer key on the same number of rows: the shape a
+    harmless display column takes under strict scoring."""
+    match = re.search(r"different column count: gold (\d+), prediction (\d+)", detail or "")
+    return bool(match) and int(match.group(2)) > int(match.group(1))
+
+
+def _strict_tolerate(base_reports: list[EvalReport], cand_reports: list[EvalReport]) -> dict:
+    """Strict accuracy (exact columns) beside accuracy that tolerates extra
+    columns, per setup, counted per answer like the rates in the lead.
+
+    A report scored with `--extra-columns tolerate` marks an answer that only
+    matched after dropping extra columns as MATCH_EXTRA_COLUMNS: right under
+    the tolerant rule, wrong under the strict one, so both rates are known.
+    A strictly scored report cannot say what tolerating would have given, so
+    it counts the strict misses whose only recorded difference is more
+    columns than the answer key, the ones worth re-scoring.
+    """
+    def tally(reports: list[EvalReport]) -> dict:
+        n = strict = tolerate = extra_matched = extra_missed = 0
+        for report in reports:
+            for result in report.results:
+                if result.execution_correct is None:
+                    continue
+                n += 1
+                if result.verdict == "MATCH_EXTRA_COLUMNS":
+                    tolerate += 1
+                    extra_matched += 1
+                elif result.execution_correct:
+                    strict += 1
+                    tolerate += 1
+                elif result.verdict == "MISMATCH" and _more_columns(result.detail):
+                    extra_missed += 1
+        rate = (lambda k: (k / n) if n else 0.0)
+        return {"n": n, "strict": strict, "tolerate": tolerate,
+                "extra_matched": extra_matched, "extra_missed": extra_missed,
+                "strict_text": f"{rate(strict):.1%}", "tolerate_text": f"{rate(tolerate):.1%}"}
+    without, with_ = tally(base_reports), tally(cand_reports)
+    return {"without": without, "with": with_,
+            "tolerated": bool(without["extra_matched"] or with_["extra_matched"])}
+
+
+def _cost_per_correct(base_arm: dict, cand_arm: dict, ablation: AblationReport) -> dict:
+    """Model spend per correct answer, per setup, or None with the reason.
+
+    None whenever nothing measured the spend: imported predictions and an
+    offline backend record no cost, and the customer's own agent run through
+    --backend command keeps its spend to itself. A zero recorded spend is
+    reported as not measured too, because "$0.0000 per correct answer" reads
+    as free when it means nobody counted.
+    """
+    def per(arm: dict, correct: int) -> float | None:
+        cost = arm.get("cost_usd")
+        if cost is None or cost <= 0 or correct <= 0:
+            return None
+        return cost / correct
+    if cand_arm.get("backend") == "command":
+        reason = "your own agent's spend is not visible here, so there is no cost to divide"
+        return {"without": None, "with": None, "text": "N/A", "reason": reason}
+    without = per(base_arm, ablation.without_context.k)
+    with_ = per(cand_arm, ablation.with_context.k)
+    if with_ is None and without is None:
+        return {"without": None, "with": None, "text": "N/A",
+                "reason": ("no model spend was recorded for these runs (imported "
+                           "predictions or an offline backend), so there is no cost to divide")}
+    text = f"${with_:.4f}" if with_ is not None else "N/A"
+    reason = (f"with the context, against ${without:.4f} without it" if without is not None
+              else "with the context; the run without it recorded no spend")
+    return {"without": without, "with": with_, "text": text, "reason": reason}
+
+
+def _arm_forensics(workspace: pathlib.Path, runs: dict, arm: dict,
+                   score_runs: list[str]) -> dict:
+    """Wall-clock time and warehouse bytes one setup cost, from the recorded
+    runs. None means not recorded, which is not the same as zero."""
+    def seconds(run_ids: list[str]) -> float | None:
+        values = [runs[r]["duration_seconds"] for r in run_ids
+                  if r in runs and runs[r].get("duration_seconds") is not None]
+        return round(sum(values), 3) if values else None
+    billed = []
+    for run_id in score_runs:
+        try:
+            telemetry = _manifest(workspace, run_id).get("telemetry") or {}
+        except (OSError, ValueError):
+            continue
+        if telemetry.get("bytes_billed") is not None:
+            billed.append(int(telemetry["bytes_billed"]))
+    return {"generate_seconds": seconds(arm.get("generate_runs") or []),
+            "score_seconds": seconds(score_runs),
+            "runs": len(score_runs),
+            "bytes_billed": sum(billed) if billed else None}
+
+
+def _rule_diff(base_text: str | None, cand_text: str | None,
+               base_label: str, cand_label: str) -> str:
+    """The rules the candidate was given against the rules the baseline was
+    given, as a unified diff. The workspace keys rules by hash, not by git
+    commit, so this is the diff the comparison actually measured."""
+    return "\n".join(difflib.unified_diff(
+        (base_text or "").splitlines(), (cand_text or "").splitlines(),
+        fromfile=f"without context ({base_label})", tofile=f"with {cand_label}",
+        lineterm=""))
+
+
 def collect(workspace: str | pathlib.Path, baseline: str | None = None,
             candidate: str | None = None, include_rows: bool = True) -> dict:
     """Everything verdict.html shows, as one JSON-serializable dict.
@@ -669,6 +831,13 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
             rule_lines.append({"line_no": number, "text": line,
                                "parsed": number in id_by_line,
                                "id": id_by_line.get(number)})
+    runs_by_id = {r["run_id"]: r for r in index["runs"]}
+    forensics = {
+        "baseline": _arm_forensics(workspace, runs_by_id, arms[baseline], base["score_runs"]),
+        "candidate": _arm_forensics(workspace, runs_by_id, arms[candidate], cand["score_runs"]),
+        "rule_diff": _rule_diff(base["context_text"], cand["context_text"],
+                                arms[baseline]["label"], arms[candidate]["label"]),
+    }
 
     return {
         "contextlift_version": __version__,
@@ -714,6 +883,11 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
         "leak": leak,
         "holdout_looks": index["holdout_looks"],
         "warnings": index["warnings"],
+        # strict exact columns against tolerating extra ones, per setup, so
+        # a harmless display column cannot pass for a logic regression
+        "strict_tolerate": _strict_tolerate(base["reports"], cand["reports"]),
+        "cost_per_correct": _cost_per_correct(arms[baseline], arms[candidate], ablation),
+        "forensics": forensics,
         **_slide_keys(workspace, index, ablation, pool(base["reports"]), cand_pooled, gate_summary),
     }
 
@@ -727,27 +901,48 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
 _PAGE = string.Template("""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>$headline</title>
 <style>
   body{max-width:960px;margin:32px auto;padding:0 20px;background:#FAFAF8;color:#1A1A18;
        font:14.5px/1.55 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
   h1{font-size:24px;margin:0 0 10px;letter-spacing:-.01em} h2{font-size:18px;margin:34px 0 10px}
+  h3{font-size:15px;margin:22px 0 8px}
   .eyebrow{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#5F5F5A;margin-bottom:6px}
   .lead{font-size:15.5px;max-width:720px}
   .mono,td.mono,code,pre{font-family:ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;font-size:12.5px}
-  .dim{color:#5F5F5A} .green{color:#147A45} .red{color:#B93327} .amber{color:#9A6A12}
+  code{background:#F3F3F0;border-radius:4px;padding:0 3px}
+  .dim{color:#5F5F5A} .grey{color:#5F5F5A} .green{color:#147A45} .red{color:#B93327} .amber{color:#9A6A12}
+  .band{margin:30px 0 8px;padding-top:10px;border-top:2px solid #1A1A18}
+  .band-label{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#5F5F5A;font-weight:700;margin:0 0 2px}
+  .band-intro{color:#5F5F5A;margin:0 0 10px;max-width:760px}
   .verdict{border:1px solid #E6E6E2;border-left:4px solid #9A6A12;border-radius:6px;padding:16px 20px;margin:16px 0;background:#fff}
-  .verdict.v-green{border-left-color:#147A45} .verdict.v-red{border-left-color:#B93327} .verdict.v-grey{border-left-color:#B5B5B0}
+  .verdict.v-green{border-left-color:#147A45} .verdict.v-red{border-left-color:#B93327}
+  .verdict.v-amber{border-left-color:#9A6A12} .verdict.v-grey{border-left-color:#B5B5B0}
   .word{font-size:30px;font-weight:700;margin-bottom:6px}
+  .plain{font-size:15.5px;margin-bottom:6px}
   .figs{display:flex;gap:14px;flex-wrap:wrap;margin:14px 0 6px}
   .fig{flex:1;min-width:200px;border:1px solid #E6E6E2;border-radius:6px;padding:10px 12px;background:#fff}
   .fig .n{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}
+  .cards{display:flex;gap:14px;flex-wrap:wrap;margin:12px 0}
+  .card{flex:1;min-width:220px;border:1px solid #E6E6E2;border-left:4px solid #B5B5B0;border-radius:6px;padding:12px 14px;background:#fff}
+  .card.v-green{border-left-color:#147A45} .card.v-red{border-left-color:#B93327}
+  .card.v-amber{border-left-color:#9A6A12} .card.v-grey{border-left-color:#B5B5B0}
+  .card .k{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:#5F5F5A}
+  .card .v{font-size:21px;font-weight:700;margin:2px 0 4px}
   .caveats{border:1px solid #E6E6E2;border-left:4px solid #9A6A12;border-radius:6px;padding:12px 18px;margin:12px 0;background:#fff}
   .caveats li{margin:4px 0}
+  .scroll{overflow-x:auto;max-width:100%}
   table{border-collapse:collapse;width:100%;font-size:13px;background:#fff;border:1px solid #E6E6E2;border-radius:6px}
-  th,td{text-align:left;padding:7px 9px;border-bottom:1px solid #E6E6E2;vertical-align:top} th{font-weight:600;color:#5F5F5A;font-size:12px}
-  details{margin:6px 0 8px} summary{cursor:pointer;color:#2B63C7} pre{white-space:pre-wrap;margin:6px 0;
+  th,td{text-align:left;padding:7px 9px;border-bottom:1px solid #E6E6E2;vertical-align:top;overflow-wrap:anywhere}
+  th{font-weight:600;color:#5F5F5A;font-size:12px}
+  details{margin:6px 0 8px} summary{cursor:pointer;color:#2B63C7}
+  summary h2{display:inline;font-size:17px;margin:0;color:#1A1A18}
+  details.forensic{border:1px solid #E6E6E2;border-radius:6px;padding:10px 14px;margin:12px 0;background:#fff}
+  pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow-x:auto;max-width:100%;margin:6px 0;
      background:#F3F3F0;padding:8px;border:1px solid #E6E6E2;border-radius:6px}
+  pre.diff .add{color:#147A45} pre.diff .del{color:#B93327}
+  ul.changes{list-style:none;padding-left:0} ul.changes li{margin:0 0 10px}
   .pill{display:inline-block;border-radius:999px;padding:1px 8px;font-size:11.5px;font-weight:600}
   .pill.broke{background:#FBEDEB;color:#B93327} .pill.fixed{background:#EAF6EF;color:#147A45}
   .pill.unstable{background:#FBF3E4;color:#9A6A12} .pill.wrong,.pill.right{background:#F3F3F0;color:#5F5F5A}
@@ -756,45 +951,31 @@ _PAGE = string.Template("""<!doctype html>
 </style></head><body>
 <div class="eyebrow">$eyebrow</div>
 <h1>$headline</h1>
+
+<!-- band 1: executive summary -->
+<section class="band" id="summary" aria-label="Summary">
+<div class="band-label">Summary</div>
 <p class="lead">$lead</p>
+$summary_band
+</section>
+<!-- /band 1 -->
 
-<div class="verdict v-$word_class">
-  <div class="word $word_class">$word</div>
-  <div>$luck_line</div>
-  $verdict_sentences
-  <div class="figs">
-    <div class="fig"><div class="dim">without context</div><div class="n">$base_rate%</div><div class="dim">plausible range $base_low&ndash;$base_high%</div></div>
-    <div class="fig"><div class="dim">with $cand_label</div><div class="n">$ctx_rate%</div><div class="dim">plausible range $ctx_low&ndash;$ctx_high%</div></div>
-    <div class="fig"><div class="dim">difference</div><div class="n">$lift</div><div class="dim">$range_note</div></div>
-  </div>
-  <details><summary>For the statistician: the test behind the word</summary>
-    <div class="dim">$stats_line</div></details>
-</div>
+<!-- band 2: steward view -->
+<section class="band" id="steward" aria-label="Steward view">
+<div class="band-label">Steward view</div>
+<p class="band-intro">For the person who owns the business definitions: what to check before repeating
+the number, which questions moved and why, and whether each rule earns its place.</p>
+$steward_band
+</section>
+<!-- /band 2 -->
 
-<div class="verdict v-$safety_class">
-  <div class="word $safety_class">$safety_word</div>
-  <div>$safety_line</div>
-  <div class="dim">This is a count, not an estimate. The word above is a claim
-  about questions the context was not written from, so it needs a test. This
-  one says what happened to the questions in front of it, so there is nothing
-  to estimate and no interval to print. A context can be unproven and safe at
-  the same time.</div>
-</div>
-
-<h2>Before you repeat this number</h2>
-<div class="caveats"><ul>$caveats</ul></div>
-
-<h2>What changed, question by question</h2>
-<div class="dim" style="margin-bottom:8px">$n_questions working questions, each asked $n_reps times in both setups. Regressions first. One mark per run: &#10003; right, &#10007; wrong.</div>
-<table>
-<tr><th>outcome</th><th>id</th><th>question</th><th>without</th><th>with</th><th>why</th><th>which rule did this?</th></tr>
-$rows
-</table>
-
-$slide_sections
-
-<h2>$rules_heading</h2>
-$rules
+<!-- band 3: engineer forensics -->
+<section class="band" id="forensics" aria-label="Engineer forensics">
+<div class="band-label">Engineer forensics</div>
+<p class="band-intro">Everything needed to reproduce or dispute the result. Each section opens on click.</p>
+$forensics_band
+</section>
+<!-- /band 3 -->
 
 <footer>
   <div><b>How to read this.</b> "Real gain" and "real loss" mean the difference would happen by luck less than 5 times
@@ -813,6 +994,64 @@ def _e(text) -> str:
     return html.escape("" if text is None else str(text))
 
 
+_TICKED = re.compile(r"`([^`\n]+)`")
+_RANGE_DASH = re.compile(r"(\d)\s*[\u2013\u2014]\s*(\d)")
+_PAUSE_DASH = re.compile(r"\s*[\u2013\u2014]\s*")
+
+
+def _undash(text: str) -> str:
+    """The page's house style has no em or en dashes. A library sentence
+    that uses one as a pause reads the same with a colon, and a numeric
+    range reads as "5 to 10"."""
+    return _PAUSE_DASH.sub(": ", _RANGE_DASH.sub(r"\1 to \2", text))
+
+
+def _prose(text) -> str:
+    """Escape a sentence written for a terminal, then turn its `code` spans
+    into <code>. Sentences from the library quote commands in backticks, and
+    a page printed them as literal backticks. A stray unpaired backtick
+    becomes a plain quote rather than a character a reader has to decode."""
+    escaped = _TICKED.sub(lambda m: f"<code>{m.group(1)}</code>",
+                          _e(_undash("" if text is None else str(text))))
+    return escaped.replace("`", "'")
+
+
+def _times(n: int) -> str:
+    """How many times a question was asked, in words: "once", "twice", "3 times"."""
+    return {1: "once", 2: "twice"}.get(n, f"{n} times")
+
+
+def _reps_phrase(n: int) -> str:
+    """The repetition count with its unit agreeing: "1 repetition", "3 repetitions"."""
+    return f"{n} repetition{'' if n == 1 else 's'}"
+
+
+def _looks_text(looks: int) -> str:
+    """What happened to the reserved questions, without the contradiction of
+    calling them sealed and scored in one breath."""
+    if looks == 0:
+        return "still sealed: not read yet"
+    if looks == 1:
+        return "read once"
+    return f"read {_times(looks)}"
+
+
+_ARM_WORD = re.compile(r"\b(arm)(s?)\b", re.I)
+
+
+def _reader_words(text: str) -> str:
+    """The reader's vocabulary for the top of the page: an "arm" is a setup.
+    Sentences shared with the terminal keep their own words in the forensics
+    band, where they appear verbatim."""
+    return _ARM_WORD.sub(lambda m: "setup" + m.group(2), text or "")
+
+
+def _scroll(inner: str) -> str:
+    """A wide table or block inside a container that scrolls sideways
+    instead of pushing the page past the screen."""
+    return f"<div class='scroll'>{inner}</div>"
+
+
 def _glyphs(flags: list[bool]) -> str:
     return "".join("&#10003;" if f else "&#10007;" for f in flags)
 
@@ -829,7 +1068,7 @@ def _preview_table(preview: dict | None) -> str:
         return ""
     if preview["rows"] is None:
         return (f"<div class='dim'>what the scorer saw: {_e(preview['verdict'])} &middot; "
-                f"{_e(preview['detail'])}</div>"
+                f"{_prose(preview['detail'])}</div>"
                 "<div class='dim'>row previews left out (bundle --no-rows)</div>")
     def table(rows: list[dict], total: int) -> str:
         if not rows:
@@ -839,12 +1078,13 @@ def _preview_table(preview: dict | None) -> str:
         body = "".join("<tr>" + "".join(f"<td class='mono'>{_e(r.get(c))}</td>"
                                         for c in cols) + "</tr>" for r in rows)
         more = f"<div class='dim'>{total} rows in total</div>" if total > len(rows) else ""
-        return f"<table><tr>{head}</tr>{body}</table>{more}"
+        return _scroll(f"<table><tr>{head}</tr>{body}</table>") + more
     return (f"<div class='dim'>what the scorer saw: {_e(preview['verdict'])} &middot; "
-            f"{_e(preview['detail'])}</div>"
-            f"<div style='display:flex;gap:16px'><div><b>correct rows</b>"
+            f"{_prose(preview['detail'])}</div>"
+            f"<div style='display:flex;gap:16px;flex-wrap:wrap'><div style='min-width:0;flex:1'>"
+            f"<b>correct rows</b>"
             f"{table(preview['rows']['gold'], preview['rows']['gold_total'])}</div>"
-            f"<div><b>the model's rows</b>"
+            f"<div style='min-width:0;flex:1'><b>the model's rows</b>"
             f"{table(preview['rows']['pred'], preview['rows']['pred_total'])}</div></div>")
 
 
@@ -854,9 +1094,9 @@ OUTCOME = {"broke": "Broke", "fixed": "Fixed", "unstable": "Unstable",
 
 def _row(q: dict) -> str:
     key = (" <span class='pill key'>answer key flagged</span>" if q.get("key_flagged") else "")
-    why = _e(q["bucket_meaning"]) if q["bucket"] else ""
+    why = _prose(q["bucket_meaning"]) if q["bucket"] else ""
     if q.get("key_flagged"):
-        why = (f"<span class='amber'>the answer key itself is wrong: {_e(q['key_detail'])}. "
+        why = (f"<span class='amber'>the answer key itself is wrong: {_prose(q['key_detail'])}. "
                f"Both setups are graded against it, so this row says nothing.</span>")
     n_runs = len(q["ctx"]) or 1
     if q["suspect_rules"]:
@@ -916,7 +1156,8 @@ def _rules_html(verdict: dict) -> str:
         if not line["parsed"]:
             note = "<span class='dim'>not in the rule format, so it cannot be credited or blamed</span>"
         rows.append(f"<tr><td class='mono'>{_e(line['id'] or '')}</td>"
-                    f"<td class='mono'>{_e(line['text'])}</td><td>{note or '&mdash;'}</td></tr>")
+                    f"<td class='mono'>{_e(line['text'])}</td>"
+                    f"<td>{note or '<span class=dim>no traced effect</span>'}</td></tr>")
     unattributed = ""
     if attribution.get("unattributed_broke") or attribution.get("unattributed_fixed"):
         broke = ", ".join(f"{_e(q)} in {n}" for q, n in attribution.get("unattributed_broke", []))
@@ -928,8 +1169,8 @@ def _rules_html(verdict: dict) -> str:
                         + (f"fixed {fixed}" if fixed else "") + "</div>")
     return ("<div class='dim' style='margin-bottom:8px'>Each line maps a business phrase to a table and column. "
             "A line is credited when the model's SQL for a changed question uses that column.</div>"
-            "<table><tr><th>line</th><th>rule</th><th>what it changed (question, runs)</th></tr>"
-            + "".join(rows) + "</table>" + unattributed)
+            + _scroll("<table><tr><th>line</th><th>rule</th><th>what it changed (question, runs)</th></tr>"
+                      + "".join(rows) + "</table>") + unattributed)
 
 
 def _holdout_html(verdict: dict) -> str:
@@ -937,6 +1178,10 @@ def _holdout_html(verdict: dict) -> str:
     read more than once (a curate set now, in red)."""
     looks = verdict["holdout_looks"]
     n = verdict["n_holdout"]
+    if looks == 0 and not n:
+        return ("<div class='dim'>No questions were reserved in this workspace, so there is "
+                "no honest test yet. <code>contextlift split</code> sets a share aside before "
+                "any context is written from the rest.</div>")
     if looks == 0:
         return (f"<div class='dim'>Sealed: the <b>{n} reserved questions</b> have not been read. "
                 "The reading is both versions answered over <code>holdout.csv</code> once, "
@@ -961,10 +1206,10 @@ def _holdout_html(verdict: dict) -> str:
                 f"{_e(reading['with_text'])}, difference <b>{_e(reading['lift_text'])}</b> "
                 f"{_e(reading['lift_interval_text'])}; fixed {reading['fixed']}, broke "
                 f"{reading['broke']} of {reading['n_questions']} reserved questions, each asked "
-                f"{reading['n_reps']} time(s); p = {_e(reading['p_text'])} "
+                f"{_times(reading['n_reps'])}; p = {_e(reading['p_text'])} "
                 f"<span class='dim'>({_e(reading['run_id'])})</span></div>")
             for sentence in reading.get("sentences") or []:
-                parts.append(f"<div class='dim'>{_e(sentence)}</div>")
+                parts.append(f"<div class='dim'>{_prose(sentence)}</div>")
         elif reading.get("rounds"):
             rounds = ", ".join(f"{_e(r['label'])} {_e(r['rate_text'])}" for r in reading["rounds"])
             parts.append(f"<div style='margin-top:8px'>climb over the reserved ids: {rounds} "
@@ -979,15 +1224,15 @@ def _shapes_html(shapes: dict) -> str:
     if not shapes["buckets"]:
         return "<div class='dim'>no failures in either setup</div>"
     rows = "".join(
-        f"<tr><td class='mono'>{_e(b['bucket'])}</td><td>{_e(b['meaning'])}</td>"
+        f"<tr><td class='mono'>{_e(b['bucket'])}</td><td>{_prose(b['meaning'])}</td>"
         f"<td class='mono'>{b['without']}</td><td class='mono'>{b['with']}</td></tr>"
         for b in shapes["buckets"])
     failed = shapes["n_failed"]
     return (f"<div class='dim' style='margin-bottom:8px'>Questions failing in at least one run: "
             f"{failed['without']} without context, {failed['with']} with. A question counts once, "
             "in the bucket of its first failing run.</div>"
-            "<table><tr><th>shape</th><th>meaning</th><th>without</th><th>with</th></tr>"
-            + rows + "</table>")
+            + _scroll("<table><tr><th>shape</th><th>meaning</th><th>without</th><th>with</th></tr>"
+                      + rows + "</table>"))
 
 
 def _rounds_html(rounds: list[dict]) -> str:
@@ -995,13 +1240,14 @@ def _rounds_html(rounds: list[dict]) -> str:
         return "<div class='dim'>no scored version with context yet</div>"
     rows = []
     for r in rounds:
+        note = (f"<div class='dim'>note: {_prose(r['note'])}</div>" if r.get("note") else "")
         if r["error"]:
-            rows.append(f"<tr><td class='mono'>{r['n']}</td><td>{_e(r['label'])}</td>"
-                        f"<td colspan='6' class='dim'>not comparable: {_e(r['error'])}</td></tr>")
+            rows.append(f"<tr><td class='mono'>{r['n']}</td><td>{_e(r['label'])}{note}</td>"
+                        f"<td colspan='6' class='dim'>not comparable: {_prose(r['error'])}</td></tr>")
             continue
         word_class = {"REAL GAIN": "green", "REAL LOSS": "red", "NOT PROVEN": "amber"}.get(r["word"], "dim")
         rows.append(
-            f"<tr><td class='mono'>{r['n']}</td><td>{_e(r['label'])}</td>"
+            f"<tr><td class='mono'>{r['n']}</td><td>{_e(r['label'])}{note}</td>"
             f"<td class='dim'>{_e(r.get('context') or '')}</td><td class='mono'>{r['runs']}</td>"
             f"<td class='mono'>{_e(r['with_text'])}</td>"
             f"<td class='mono'>{_e(r['lift_text'])} {_e(r['lift_interval_text'])}</td>"
@@ -1010,11 +1256,12 @@ def _rounds_html(rounds: list[dict]) -> str:
             f"<td class='mono'>{_e(r['p_text'])} <span class='{word_class}'>{_e(r['word'])}</span></td></tr>")
     return ("<div class='dim' style='margin-bottom:8px'>Every version with context against the same "
             "baseline, in the order the versions appeared. \"What it used\" is that round's own "
-            "context, not the last one's. Fixed and broke count questions, by majority over the "
-            "runs.</div>"
-            "<table><tr><th>round</th><th>version</th><th>what it used</th><th>runs</th>"
-            "<th>rate</th><th>lift [95%]</th>"
-            "<th>questions</th><th>p, verdict</th></tr>" + "".join(rows) + "</table>")
+            "context, not the last one's, and the note under a version is the one line its author "
+            "gave with <code>context-write --note</code>. Fixed and broke count questions, by "
+            "majority over the runs.</div>"
+            + _scroll("<table><tr><th>round</th><th>version</th><th>what it used</th><th>runs</th>"
+                      "<th>rate</th><th>lift [95%]</th>"
+                      "<th>questions</th><th>p, verdict</th></tr>" + "".join(rows) + "</table>"))
 
 
 def _routing_html(routing: list[dict]) -> str:
@@ -1022,13 +1269,13 @@ def _routing_html(routing: list[dict]) -> str:
         f"<tr><td>{_e(g['label'])}{' <span class=dim>(' + _e(g['role']) + ')</span>' if g.get('role') else ''}</td>"
         f"<td class='mono'>{len(g['runs'])}</td><td class='mono'>{_e(g['rate_text'])}</td>"
         f"<td class='mono'>{g['k']} of {g['n']}</td>"
-        f"<td class='dim'>{_e(g['low_text'])}&ndash;{_e(g['high_text'])}</td></tr>"
+        f"<td class='dim'>{_e(g['low_text'])} to {_e(g['high_text'])}</td></tr>"
         for g in routing)
     return ("<div class='dim' style='margin-bottom:8px'>Did the right table get picked, before any "
             "SQL was written: table accuracy from the score-routing reports, one row per version, "
             "repetitions added together.</div>"
-            "<table><tr><th>version</th><th>runs</th><th>table accuracy</th><th>right</th>"
-            "<th>plausible range</th></tr>" + rows + "</table>")
+            + _scroll("<table><tr><th>version</th><th>runs</th><th>table accuracy</th><th>right</th>"
+                      "<th>plausible range</th></tr>" + rows + "</table>"))
 
 
 def _funnel_html(funnel: dict) -> str:
@@ -1061,25 +1308,6 @@ def _spend_html(spend: dict) -> str:
             "command carries its own cost.</span></div>")
 
 
-def _slide_sections_html(verdict: dict) -> str:
-    """The sections after the per-question table, each from one key
-    `collect` computed; the routing section only when a routing report
-    exists in the workspace."""
-    parts = [
-        "<h2>The reserved questions</h2>", _holdout_html(verdict),
-        "<h2>Failures by shape, without &rarr; with context</h2>",
-        _shapes_html(verdict.get("failure_shapes") or {"buckets": [], "n_failed": {}}),
-        "<h2>Rounds</h2>", _rounds_html(verdict.get("rounds") or []),
-    ]
-    if verdict.get("routing"):
-        parts += ["<h2>Routing accuracy</h2>", _routing_html(verdict["routing"])]
-    parts += ["<h2>The question funnel</h2>", _funnel_html(verdict.get("funnel") or {}),
-              "<h2>Spend</h2>", _spend_html(verdict.get("spend") or
-                                             {"text": "$0.0000", "runs_with_spend": 0,
-                                              "model_usd": 0.0, "warehouse_usd": 0.0})]
-    return "\n".join(parts)
-
-
 def _db_fingerprint(db: dict) -> str:
     """The footer's database identity: the file hash, or the dataset of a
     `bq://` spec, which has no file to hash."""
@@ -1092,6 +1320,392 @@ def _db_fingerprint(db: dict) -> str:
             dataset = None
         return f"{dataset or db['path']} (BigQuery dataset)"
     return ""
+
+
+# --- band 1: the executive summary ------------------------------------------
+# No statistics vocabulary here and no "arm": the word, what it means in a
+# sentence, whether anything broke, what a correct answer costs, and whether
+# the number is the one to report. The test behind the word is in band 3.
+
+PLAIN_WORD = {
+    "REAL GAIN": "The context helped, and the gain is bigger than luck would produce.",
+    "REAL LOSS": "The context hurt, and the loss is bigger than luck would produce.",
+    "NOT PROVEN": ("The context may help, but this many questions cannot tell a real gain "
+                   "from luck."),
+    "UNDERPOWERED": ("Too few questions to see a gain of the size that matters, whatever "
+                     "happened here. Nothing on this page says the context does not help."),
+    "NO CHANGE": ("The context changed no answer, on a set big enough to have seen a "
+                  "change."),
+    "OVERFIT": ("The context fits the questions it was written from and does not carry to "
+                "new ones."),
+    "INVALID": "A check failed, so these numbers are not evidence. Fix it before reading them.",
+}
+
+
+def _holdout_badge(verdict: dict, on_holdout: bool) -> tuple[str, str, str]:
+    """(class, short label, sentence) for the holdout audit card."""
+    looks = verdict["holdout_looks"]
+    n = verdict["n_holdout"]
+    if on_holdout:
+        if looks <= 1:
+            return ("green", "Reported number",
+                    "Measured on the reserved questions, read once. This is the number to report.")
+        return ("red", f"Read {_times(looks)}",
+                f"Measured on the reserved questions, but they were read {_times(looks)}. A "
+                "second look was chosen knowing the first, so this is a training score now.")
+    if not n:
+        return ("red", "No reserved questions",
+                "Nothing was set aside, so there is no honest test yet. Run "
+                "<code>contextlift split</code> before writing more context.")
+    if looks == 0:
+        return ("amber", "Training score",
+                f"Measured on the working questions the rules were written from. The {n} "
+                "reserved questions are still sealed: not read yet. They are the honest test.")
+    if looks == 1:
+        return ("amber", "Training score",
+                f"Measured on the working questions. The {n} reserved questions were read once; "
+                "that reading, in the steward view, is the number to report.")
+    return ("red", "Training score",
+            f"Measured on the working questions, and the {n} reserved questions were read "
+            f"{_times(looks)}, so no honest test is left. Reserve new questions.")
+
+
+def _summary_band_html(verdict: dict, ctx: dict) -> str:
+    ab = verdict["ablation"]
+    word = ctx["word"]
+    sentences = ([f"difference {verdict['lift_interval_text']} at 95%"]
+                 if verdict.get("lift_interval_text") else [])
+    sentences += [_reader_words(s) for s in (verdict.get("verdict_sentences") or [])]
+    sentence_html = "".join(f"<div class='dim' style='margin-top:6px'>{_prose(s)}</div>"
+                            for s in sentences)
+    figs = (
+        "<div class='figs'>"
+        f"<div class='fig'><div class='dim'>without context</div>"
+        f"<div class='n'>{ab['without_context']['point'] * 100:.1f}%</div>"
+        f"<div class='dim'>plausible range {ctx['lo_b']} to {ctx['hi_b']}%</div></div>"
+        f"<div class='fig'><div class='dim'>with {_e(ctx['cand_label'])}</div>"
+        f"<div class='n'>{ab['with_context']['point'] * 100:.1f}%</div>"
+        f"<div class='dim'>plausible range {ctx['lo_c']} to {ctx['hi_c']}%</div></div>"
+        f"<div class='fig'><div class='dim'>difference</div>"
+        f"<div class='n'>{ab['lift'] * 100:+.1f} pts</div>"
+        f"<div class='dim'>{_e(ctx['range_note'])}</div></div>"
+        "</div>")
+    verdict_card = (
+        f"<div class='verdict v-{ctx['word_class']}'>"
+        f"<div class='word {ctx['word_class']}'>{_e(word)}</div>"
+        f"<div class='plain'>{_e(PLAIN_WORD.get(word, ''))}</div>"
+        f"<div>{ctx['luck_line']}</div>{sentence_html}{figs}</div>")
+    cost = verdict.get("cost_per_correct") or {"text": "N/A", "reason": "no cost was recorded"}
+    badge_class, badge_label, badge_text = _holdout_badge(verdict, ctx["on_holdout"])
+    cards = (
+        "<div class='cards'>"
+        f"<div class='card v-{ctx['safety_class']}'><div class='k'>Safety</div>"
+        f"<div class='v {ctx['safety_class']}'>{_e(ctx['safety_name'])}</div>"
+        f"<div>{_prose(ctx['safety_line'])}</div>"
+        "<div class='dim' style='margin-top:4px'>A count of what happened to these questions, "
+        "not an estimate. A context can be unproven and safe at the same time.</div></div>"
+        f"<div class='card v-grey'><div class='k'>Cost per correct answer</div>"
+        f"<div class='v'>{_e(cost['text'])}</div><div class='dim'>{_prose(cost['reason'])}</div></div>"
+        f"<div class='card v-{badge_class}'><div class='k'>Holdout audit</div>"
+        f"<div class='v {badge_class}'>{_e(badge_label)}</div><div>{badge_text}</div></div>"
+        "</div>")
+    return verdict_card + cards
+
+
+# --- band 2: the steward view -------------------------------------------------
+
+def _outcome_sentence(q: dict) -> str:
+    """One question's change in words: which way it moved and how often."""
+    runs = len(q["ctx"]) or 1
+    up = sum(1 for a, b in zip(q["base"], q["ctx"]) if not a and b)
+    down = sum(1 for a, b in zip(q["base"], q["ctx"]) if a and not b)
+    if q["status"] == "fixed":
+        text = "Wrong without the context, right with it"
+        moved = up
+    elif q["status"] == "broke":
+        text = "Right without the context, wrong with it"
+        moved = down
+    else:
+        text = "Flipped between runs, so neither fixed nor broken"
+        moved = up + down
+    if runs > 1:
+        text += f", in {moved} of {runs} runs"
+    return text + "."
+
+
+def _changes_html(verdict: dict, cap: int = 8) -> str:
+    """The broken and fixed questions as a steward reads them: the question,
+    one sentence on what changed, the reason when there is one, and the SQL
+    folded away."""
+    parts = []
+    for status, title in (("broke", "Broke"), ("fixed", "Fixed")):
+        chosen = [q for q in verdict["questions"] if q["status"] == status]
+        if not chosen:
+            parts.append(f"<div class='dim'>{title}: none.</div>")
+            continue
+        items = []
+        for q in chosen[:cap]:
+            why = ""
+            if q.get("key_flagged"):
+                why = ("<div class='amber'>The answer key for this question was flagged, so "
+                       "this change says nothing about the context.</div>")
+            elif status == "broke" and q.get("bucket_meaning"):
+                why = f"<div class='dim'>Now: {_prose(q['bucket_meaning'])}.</div>"
+            rules = ""
+            if q.get("suspect_rules"):
+                rules = ("<div class='dim'>A rule that may explain it: "
+                         + ", ".join(_e(s) for s in q["suspect_rules"]) + "</div>")
+            elif q.get("credited_rules"):
+                rules = ("<div class='dim'>Credited to: "
+                         + ", ".join(_e(c["rule"]) for c in q["credited_rules"]) + "</div>")
+            items.append(
+                f"<li><span class='pill {status}'>{title}</span> <b>{_e(q['question'])}</b> "
+                f"<span class='mono dim'>{_e(q['id'])}</span>"
+                f"<div>{_e(_outcome_sentence(q))}</div>{why}{rules}"
+                "<details><summary>See the SQL</summary>"
+                f"<div class='dim'>correct SQL (the answer key)</div><pre>{_e(q['gold_sql'])}</pre>"
+                f"{_sql_block('without context', q['base_sql'][:1])}"
+                f"{_sql_block('with context', q['ctx_sql'][:1])}</details></li>")
+        more = (f"<div class='dim'>and {len(chosen) - cap} more in the question-by-question "
+                "table in the forensics band</div>" if len(chosen) > cap else "")
+        parts.append(f"<h3>{title} ({len(chosen)})</h3><ul class='changes'>"
+                     + "".join(items) + f"</ul>{more}")
+    return "".join(parts)
+
+
+def _strict_tolerate_html(verdict: dict, cand_label: str) -> str:
+    st = verdict.get("strict_tolerate")
+    if not st:
+        return "<div class='dim'>no per-answer verdicts to compare</div>"
+    without, with_ = st["without"], st["with"]
+
+    def cell(side: dict, key: str) -> str:
+        return f"{side[key + '_text']} <span class='dim'>({side[key]} of {side['n']})</span>"
+    table = _scroll(
+        "<table><tr><th>scoring</th><th>without context</th>"
+        f"<th>with {_e(cand_label)}</th></tr>"
+        f"<tr><td>strict: the columns must match exactly</td><td class='mono'>{cell(without, 'strict')}</td>"
+        f"<td class='mono'>{cell(with_, 'strict')}</td></tr>"
+        f"<tr><td>tolerant: extra columns are ignored</td><td class='mono'>{cell(without, 'tolerate')}</td>"
+        f"<td class='mono'>{cell(with_, 'tolerate')}</td></tr></table>")
+    if st["tolerated"]:
+        note = (f"Scored with <code>--extra-columns tolerate</code>: {without['extra_matched']} "
+                f"answers without the context and {with_['extra_matched']} with it matched only "
+                "after their extra columns were dropped. Where the two rows differ, the "
+                "difference is display columns, not logic.")
+    elif without["extra_missed"] or with_["extra_missed"]:
+        note = (f"Scored strictly, so both rows read the same. {without['extra_missed']} answers "
+                f"without the context and {with_['extra_missed']} with it returned more columns "
+                "than the answer key and count as wrong here. Re-score with "
+                "<code>--extra-columns tolerate</code> to see whether those columns are only "
+                "for display before reading them as broken logic.")
+    else:
+        note = ("No answer returned more columns than the answer key, so strict and tolerant "
+                "scoring agree.")
+    return table + f"<div class='dim' style='margin-top:6px'>{note}</div>"
+
+
+def _rule_health_html(verdict: dict) -> str:
+    """Which rules can be traced to an answer, and which cannot. A rule out
+    of the rule format is not shown to be useless; it is untraceable, and the
+    only honest measure of it is removing it."""
+    lines = verdict.get("rule_lines") or []
+    if not lines and verdict.get("retrieval"):
+        return ("<div class='dim'>No rules file: the context was retrieved per question, so "
+                "no line can be traced to an answer. The unit of change is the retriever and "
+                "its documents.</div>")
+    if not lines:
+        return ("<div class='dim'>The context carries nothing in the rule format, so no "
+                "answer can be traced to a line.</div>")
+    impacts = {i["rule"]["id"]: i for i in (verdict.get("attribution") or {}).get("impacts", [])}
+    citable = [line for line in lines if line["parsed"]]
+    uncitable = len(lines) - len(citable)
+    credited = sum(1 for line in citable if (impacts.get(line["id"]) or {}).get("fixed"))
+    blamed = sum(1 for line in citable if (impacts.get(line["id"]) or {}).get("broke"))
+    quiet = sum(1 for line in citable
+                if not (impacts.get(line["id"]) or {}).get("fixed")
+                and not (impacts.get(line["id"]) or {}).get("broke"))
+    text = (f"<b>{len(lines)}</b> rule line{'' if len(lines) == 1 else 's'}. "
+            f"<b>{len(citable)}</b> name a table and column, so an answer can be traced to "
+            f"them: <span class='green'>{credited} credited with a fix</span>, "
+            f"<span class='red'>{blamed} blamed for a break</span>, {quiet} with no traced "
+            "effect on these questions.")
+    if uncitable:
+        text += (f" <b>{uncitable}</b> {'is' if uncitable == 1 else 'are'} not in the rule "
+                 "format, so no answer can be traced to "
+                 f"{'it' if uncitable == 1 else 'them'}: measure "
+                 f"{'it' if uncitable == 1 else 'them'} by removing "
+                 f"{'it' if uncitable == 1 else 'them'} (<code>contextlift classes</code> or "
+                 "<code>contextlift bisect</code>), not from this count.")
+    text += (" A blamed rule is a lead, not a verdict: confirm it by running the same "
+             "context without that line.")
+    return f"<div>{text}</div>"
+
+
+def _steward_band_html(verdict: dict, ctx: dict) -> str:
+    return "\n".join([
+        "<h2>Before you repeat this number</h2>",
+        f"<div class='caveats'><ul>{''.join(ctx['caveats'])}</ul></div>",
+        "<h2>What the context fixed and broke</h2>",
+        _changes_html(verdict),
+        "<h2>Strict scoring against tolerating extra columns</h2>",
+        _strict_tolerate_html(verdict, ctx["cand_label"]),
+        "<h2>Rule health</h2>",
+        _rule_health_html(verdict),
+        "<h2>The reserved questions</h2>", _holdout_html(verdict),
+        "<h2>Rounds</h2>", _rounds_html(verdict.get("rounds") or []),
+        f"<h2>{ctx['rules_heading']}</h2>",
+        _rules_html(verdict),
+    ])
+
+
+# --- band 3: engineer forensics -----------------------------------------------
+
+def _fold(title: str, body: str) -> str:
+    """One forensics section, folded: zero script, a <details> per section."""
+    return f"<details class='forensic'><summary><h2>{title}</h2></summary>{body}</details>"
+
+
+def _stats_html(verdict: dict, ctx: dict) -> str:
+    ab = verdict["ablation"]
+    p_text = verdict["p_text"]
+    n_reps = ctx["n_reps"]
+    rows = [
+        ("verdict word", f"{_e(ctx['word'])}, resting on p = {p_text['defended']}"),
+        ("questions, repetitions", f"{ctx['n_q']} questions, {_reps_phrase(n_reps)} each"),
+        ("rate without context", f"{ab['without_context']['point']:.1%} "
+                                 f"({ab['without_context']['k']} of {ab['without_context']['n']}), "
+                                 f"Wilson 95% {ab['without_context']['low']:.1%} to "
+                                 f"{ab['without_context']['high']:.1%}"),
+        ("rate with context", f"{ab['with_context']['point']:.1%} "
+                              f"({ab['with_context']['k']} of {ab['with_context']['n']}), "
+                              f"Wilson 95% {ab['with_context']['low']:.1%} to "
+                              f"{ab['with_context']['high']:.1%}"),
+        ("question-level mean lift", f"{ab['lift']:+.1%}".replace("%", " pts")
+         + (f", 95% {_e(verdict['lift_interval_text'])}" if verdict.get("lift_interval_text") else "")),
+    ]
+    if ab.get("clustered"):
+        c = ab["clustered"]
+        rows.append(("each question counted once",
+                     f"sign-flip test over the per-question differences (exact McNemar when "
+                     f"each question was asked once): fixed {c['c']}, broke {c['b']}, "
+                     f"p = {p_text['clustered']}"))
+    rows.append(("each answer counted separately",
+                 f"McNemar's exact test: fixed {ab['mcnemar']['c']}, broke {ab['mcnemar']['b']} of "
+                 f"{ab['n_paired']} paired answers, p = {p_text['pooled']}"))
+    if ab.get("reps_identical") is not None:
+        rows.append(("repetitions identical", "yes: copies of one run, not samples"
+                     if ab["reps_identical"] else "no"))
+    if ab.get("reps_correctness_stable") is not None:
+        rows.append(("correctness stable across repetitions",
+                     f"{ab['reps_correctness_stable']:.0%} of questions"))
+    if ab.get("unpaired_ids"):
+        rows.append(("scored by only one setup", _e(", ".join(ab["unpaired_ids"]))))
+    for name, passed, detail in ab.get("gates") or []:
+        rows.append((_e(name), ("passed: " if passed else "FAILED: ") + _prose(detail)))
+    table = _scroll("<table><tr><th>quantity</th><th>value</th></tr>"
+                    + "".join(f"<tr><td>{k}</td><td class='mono'>{v}</td></tr>" for k, v in rows)
+                    + "</table>")
+    sentences = "".join(f"<div class='dim'>{_prose(s)}</div>"
+                        for s in verdict.get("verdict_sentences") or [])
+    return (f"<div class='dim' style='margin-bottom:8px'>{ctx['stats_line']}</div>{table}"
+            + (f"<div style='margin-top:8px'><b>What the terminal prints after the ruling</b>"
+               f"{sentences}</div>" if sentences else ""))
+
+
+def _questions_html(verdict: dict, ctx: dict) -> str:
+    asked = _times(ctx["n_reps"])
+    return (f"<div class='dim' style='margin-bottom:8px'>{ctx['n_q']} working questions, each "
+            f"asked {asked} in both setups. Regressions first. One mark per run: &#10003; right, "
+            "&#10007; wrong.</div>"
+            + _scroll("<table><tr><th>outcome</th><th>id</th><th>question</th><th>without</th>"
+                      "<th>with</th><th>why</th><th>which rule did this?</th></tr>"
+                      + "\n".join(_row(q) for q in verdict["questions"]) + "</table>"))
+
+
+def _diff_pre(text: str) -> str:
+    """A unified diff, escaped, with added and removed lines coloured."""
+    lines = []
+    for line in text.splitlines():
+        cls = ("add" if line.startswith("+") and not line.startswith("+++")
+               else "del" if line.startswith("-") and not line.startswith("---") else "")
+        lines.append(f"<span class='{cls}'>{_e(line)}</span>" if cls else _e(line))
+    return "<pre class='diff'>" + "\n".join(lines) + "</pre>"
+
+
+def _sql_diffs_html(verdict: dict, cap: int = 25) -> str:
+    """Baseline SQL against candidate SQL for every question that moved,
+    first run of each, as a unified diff."""
+    moved = [q for q in verdict["questions"] if q["status"] in ("broke", "fixed", "unstable")]
+    if not moved:
+        return "<div class='dim'>no question changed, so there is nothing to diff</div>"
+    parts = []
+    for q in moved[:cap]:
+        base_sql = (q["base_sql"] or [""])[0] or ""
+        ctx_sql = (q["ctx_sql"] or [""])[0] or ""
+        diff = "\n".join(difflib.unified_diff(
+            base_sql.splitlines(), ctx_sql.splitlines(),
+            fromfile="without context, run 1", tofile="with context, run 1", lineterm=""))
+        parts.append(f"<h3><span class='pill {q['status']}'>{OUTCOME[q['status']]}</span> "
+                     f"<span class='mono'>{_e(q['id'])}</span></h3>"
+                     + (_diff_pre(diff) if diff else
+                        "<div class='dim'>the same SQL in both setups</div>"))
+    if len(moved) > cap:
+        parts.append(f"<div class='dim'>and {len(moved) - cap} more</div>")
+    return "".join(parts)
+
+
+def _timing_html(verdict: dict) -> str:
+    forensics = verdict.get("forensics") or {}
+
+    def seconds(value) -> str:
+        return "not recorded" if value is None else f"{value:.1f} s"
+
+    def billed(value) -> str:
+        return ("not recorded (no warehouse bill on this database)" if value is None
+                else f"{value:,} bytes ({value / 1e9:.3f} GB)")
+    rows = []
+    for name, key in (("without context", "baseline"), ("with context", "candidate")):
+        side = forensics.get(key) or {}
+        rows.append(f"<tr><td>{name}</td><td class='mono'>{side.get('runs', 0)}</td>"
+                    f"<td class='mono'>{seconds(side.get('generate_seconds'))}</td>"
+                    f"<td class='mono'>{seconds(side.get('score_seconds'))}</td>"
+                    f"<td class='mono'>{billed(side.get('bytes_billed'))}</td></tr>")
+    return ("<div class='dim' style='margin-bottom:8px'>Wall-clock time of the recorded runs "
+            "and the bytes the warehouse billed for scoring. Not recorded is not the same as "
+            "zero.</div>"
+            + _scroll("<table><tr><th>setup</th><th>scored runs</th><th>answering</th>"
+                      "<th>scoring</th><th>bytes billed</th></tr>" + "".join(rows) + "</table>"))
+
+
+def _rule_diff_html(verdict: dict) -> str:
+    diff = (verdict.get("forensics") or {}).get("rule_diff") or ""
+    if not diff:
+        return "<div class='dim'>the two setups were given the same rules text</div>"
+    return ("<div class='dim' style='margin-bottom:8px'>The rules each setup was given. The "
+            "workspace records rules by their hash, not by a git commit, so this is the "
+            "difference the comparison measured.</div>" + _diff_pre(diff))
+
+
+def _forensics_band_html(verdict: dict, ctx: dict) -> str:
+    parts = [
+        _fold("The test behind the word", _stats_html(verdict, ctx)),
+        _fold("What changed, question by question", _questions_html(verdict, ctx)),
+        _fold("SQL diffs", _sql_diffs_html(verdict)),
+        _fold("Rule diff", _rule_diff_html(verdict)),
+        _fold("Failures by shape, without &rarr; with context",
+              _shapes_html(verdict.get("failure_shapes") or {"buckets": [], "n_failed": {}})),
+    ]
+    if verdict.get("routing"):
+        parts.append(_fold("Routing accuracy", _routing_html(verdict["routing"])))
+    parts += [
+        _fold("The question funnel", _funnel_html(verdict.get("funnel") or {})),
+        _fold("Timing and bytes billed", _timing_html(verdict)),
+        _fold("Spend", _spend_html(verdict.get("spend") or
+                                   {"text": "$0.0000", "runs_with_spend": 0,
+                                    "model_usd": 0.0, "warehouse_usd": 0.0})),
+    ]
+    return "\n".join(parts)
 
 
 def render(verdict: dict) -> str:
@@ -1123,8 +1737,10 @@ def render(verdict: dict) -> str:
         "REAL GAIN": f"{cand_label} helps, and the gain is not luck.",
         "REAL LOSS": f"{cand_label} hurts, and the loss is not luck.",
         "NO CHANGE": f"{cand_label} changed nothing.",
+        "INVALID": f"{cand_label}: a check failed, so there is no verdict.",
     }.get(word, f"{cand_label} is not proven to help yet.")
-    lead = (f"On the <b>{n_q} working questions</b>, each asked <b>{n_reps} times</b>, the model got "
+    lead = (f"On the <b>{n_q} working questions</b>, each asked <b>{_times(n_reps)}</b> "
+            f"({_reps_phrase(n_reps)}), the model got "
             f"<b>{ab['without_context']['k']} of {ab['without_context']['n']}</b> answers right with no "
             f"context and <b>{ab['with_context']['k']} of {ab['with_context']['n']}</b> with "
             f"<code>{_e(cand_label)}</code>. That is <b>{ab['without_context']['point'] * 100:.0f}% "
@@ -1144,8 +1760,10 @@ def render(verdict: dict) -> str:
                      f"about <b>{luck} times in 100</b>; the bar for \"proven\" is 5 in 100.")
     if ab["clustered"]:
         c = ab["clustered"]
-        stats_line = (f"McNemar's exact test, counting each question once by majority over its "
-                      f"{n_reps} runs: fixed {c['c']}, broke {c['b']}, p = {p_text['clustered']}. "
+        stats_line = (f"Counting each question once over its {_reps_phrase(n_reps)}: fixed "
+                      f"{c['c']}, broke {c['b']}, p = {p_text['clustered']} (a sign-flip test over "
+                      f"the per-question differences, which is McNemar's exact test when each "
+                      f"question was asked once). "
                       f"Counting every run separately: fixed {ab['mcnemar']['c']}, broke "
                       f"{ab['mcnemar']['b']}, p = {p_text['pooled']}, which overstates the evidence "
                       f"because runs of one question are not independent. Wilson 95% intervals on the "
@@ -1166,14 +1784,19 @@ def render(verdict: dict) -> str:
     # a reader must not carry it away as a round's verdict.
     ungated = verdict["verdict"].get("ungated")
     if ungated:
-        caveats.append(f"<li>{_e(ungated)}</li>")
+        caveats.append(f"<li>{_prose(ungated)}</li>")
+    looks = verdict["holdout_looks"]
     if cand["on_holdout"]:
-        caveats.append(f"<li>Measured on the reserved questions, scored {verdict['holdout_looks']} time(s). "
-                       f"{'This is the number to report.' if verdict['holdout_looks'] == 1 else 'A second look makes it a training score.'}</li>")
+        caveats.append(f"<li>Measured on the reserved questions, {_looks_text(looks)}. "
+                       f"{'This is the number to report.' if looks == 1 else 'A second look makes it a training score.'}</li>")
     else:
+        reserved = (f"The <b>{verdict['n_holdout']} reserved questions</b> are {_looks_text(looks)}"
+                    + ("; they are the honest test." if looks <= 1 else
+                       ", so they are no longer an honest test.")
+                    if verdict["n_holdout"] else
+                    "No questions were reserved, so there is no honest test yet.")
         caveats.append(f"<li>This is a <b>training score</b>: the rules were written from these same {n_q} "
-                       f"questions. The <b>{verdict['n_holdout']} reserved questions</b> are sealed and "
-                       f"scored {verdict['holdout_looks']} times; they are the honest test.</li>")
+                       f"questions. {reserved}</li>")
     gate = verdict["gate"]
     if gate:
         flagged_here = [q["id"] for q in verdict["questions"] if q.get("key_flagged")]
@@ -1187,7 +1810,7 @@ def render(verdict: dict) -> str:
     else:
         caveats.append("<li class='red'>The answer key was never checked in this workspace.</li>")
     if (verdict.get("answer_key") or {}).get("caveat"):
-        caveats.append(f"<li class='amber'>{_e(verdict['answer_key']['caveat'])}</li>")
+        caveats.append(f"<li class='amber'>{_prose(verdict['answer_key']['caveat'])}</li>")
     leak = verdict["leak"]
     if leak["status"] == "clean":
         caveats.append("<li>Leak check on the context: <b>clean</b>, so the file does not contain the answers.</li>")
@@ -1215,31 +1838,21 @@ def render(verdict: dict) -> str:
                        f"{spend(cand)} (0 when the predictions were imported).</li>")
 
     retrieved_only = bool(verdict.get("retrieval")) and not verdict["rule_lines"]
-
+    ctx = {
+        "word": word, "word_class": word_class, "luck_line": luck_line,
+        "safety_name": safety_name, "safety_class": safety_class, "safety_line": safety_line,
+        "cand_label": cand_label, "range_note": range_note,
+        "lo_b": lo_b, "hi_b": hi_b, "lo_c": lo_c, "hi_c": hi_c,
+        "on_holdout": bool(cand["on_holdout"]), "caveats": caveats,
+        "rules_heading": "The retrieved context" if retrieved_only else "The rules file",
+        "stats_line": stats_line, "n_q": n_q, "n_reps": n_reps,
+    }
     return _PAGE.substitute(
         eyebrow=_e(f"{verdict['workspace']['name']} · {base['label']} vs {cand_label} · {who}"),
-        rules_heading="The retrieved context" if retrieved_only else "The rules file",
         headline=_e(headline), lead=lead,
-        word=_e(word), word_class=word_class, luck_line=luck_line,
-        safety_word=_e(safety_name), safety_class=safety_class,
-        safety_line=_e(safety_line),
-        base_rate=f"{ab['without_context']['point'] * 100:.1f}",
-        ctx_rate=f"{ab['with_context']['point'] * 100:.1f}",
-        cand_label=_e(cand_label),
-        lift=f"{ab['lift'] * 100:+.1f} pts", range_note=_e(range_note),
-        base_low=lo_b, base_high=hi_b, ctx_low=lo_c, ctx_high=hi_c,
-        stats_line=stats_line,
-        caveats="".join(caveats),
-        n_questions=n_q, n_reps=n_reps,
-        rows="\n".join(_row(q) for q in verdict["questions"]),
-        rules=_rules_html(verdict),
-        # the same sentences the terminal prints after the ruling, under the word
-        verdict_sentences="".join(
-            f"<div class='dim' style='margin-top:6px'>{_e(sentence)}</div>"
-            for sentence in ([f"difference {verdict['lift_interval_text']} at 95%"]
-                             if verdict.get("lift_interval_text") else [])
-            + list(verdict.get("verdict_sentences") or [])),
-        slide_sections=_slide_sections_html(verdict),
+        summary_band=_summary_band_html(verdict, ctx),
+        steward_band=_steward_band_html(verdict, ctx),
+        forensics_band=_forensics_band_html(verdict, ctx),
         base_arm=_e(base["arm_id"]), base_runs=_e(", ".join(base["score_runs"])),
         cand_arm=_e(cand["arm_id"]), cand_runs=_e(", ".join(cand["score_runs"])),
         who=_e(who),
