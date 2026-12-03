@@ -101,14 +101,9 @@ def _load(path: pathlib.Path) -> dict:
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".json":
         return json.loads(text)
-    try:
-        import yaml
-    except ImportError as missing:  # pragma: no cover - depends on the extra
-        raise SystemExit(
-            "reading an Ossie YAML file needs pyyaml: "
-            "`uv pip install -e '.[yaml]'`. A .json file needs nothing."
-        ) from missing
-    return yaml.safe_load(text)
+    from .export import safe_load_yaml
+
+    return safe_load_yaml(text, source_name="an Ossie YAML file")
 
 
 def read_ossie(path: str | pathlib.Path,

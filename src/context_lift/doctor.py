@@ -128,7 +128,13 @@ EXTRAS = {
     "catalog": ("google.cloud.dataplex_v1", "catalog-pull, catalog-push, catalog-route"),
     "ca": ("google.cloud.geminidataanalytics", "the ca_api runner and sentinel"),
     "lookml": ("lkml", "semantic --lookml"),
+    "duckdb": ("duckdb", "any command that runs SQL against duckdb://"),
+    "yaml": ("yaml", "spec repo YAML files and semantic --ossie"),
 }
+
+# Only cloud extras require Google Application Default Credentials; local extras
+# (duckdb, yaml, lookml) run offline without cloud auth.
+CLOUD_EXTRAS = frozenset({"bigquery", "gemini", "catalog", "ca"})
 
 
 def extras_for_module(module: str) -> list[tuple[str, str]]:
@@ -253,7 +259,7 @@ def preflight(
             f"{module} imports; {why}" if installed
             else f"{module} is missing. Run: uv pip install -e '.[{extra}]'  ({why})"))
 
-    if needs:
+    if any(extra in CLOUD_EXTRAS for extra in needs):
         account = have_credentials()
         forbidden = [f for f in forbidden_accounts(environ)
                      if account and f in account.lower()]

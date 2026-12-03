@@ -101,19 +101,69 @@ EXAMPLES_DIR = "examples"
 RELATIONSHIPS_FILE = "relationships"
 
 
+_YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_YAML12_LOADER_CACHE: type | None = None
+
+
+def _yaml12_safe_loader():
+    """Build a YAML 1.2 SafeLoader where on/off/yes/no stay plain strings.
+
+    PyYAML's default SafeLoader follows YAML 1.1 and coerces unquoted keys
+    such as `on:` (in relationships.yaml) or `no:` / `NO` into Python bools,
+    crashing `json.dumps(..., sort_keys=True)` inside `Arm.arm_id`.
+    """
+    global _YAML12_LOADER_CACHE
+    if _YAML12_LOADER_CACHE is not None:
+        return _YAML12_LOADER_CACHE
+    import yaml
+
+    class _Yaml12SafeLoader(yaml.SafeLoader):
+        pass
+
+    _Yaml12SafeLoader.yaml_implicit_resolvers = {
+        ch: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"]
+        for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    for ch in ("t", "T", "f", "F"):
+        _Yaml12SafeLoader.add_implicit_resolver(
+            "tag:yaml.org,2002:bool", _YAML12_BOOL_RE, [ch]
+        )
+    _YAML12_LOADER_CACHE = _Yaml12SafeLoader
+    return _YAML12_LOADER_CACHE
+
+
+def _stringify_mapping_keys(value):
+    """Ensure every nested mapping key is a string for deterministic JSON hashing."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            key = "true" if k is True else ("false" if k is False else str(k))
+            out[key] = _stringify_mapping_keys(v)
+        return out
+    if isinstance(value, list):
+        return [_stringify_mapping_keys(item) for item in value]
+    return value
+
+
+def safe_load_yaml(text: str, source_name: str = "YAML file"):
+    """Parse YAML safely using YAML 1.2 boolean rules and stringified mapping keys."""
+    try:
+        import yaml
+    except ImportError as missing:  # pragma: no cover - depends on the extra
+        raise SystemExit(
+            f"reading {source_name} needs pyyaml: `uv pip install -e '.[yaml]'`. "
+            "A .json file of the same shape needs nothing."
+        ) from missing
+    parsed = yaml.load(text, Loader=_yaml12_safe_loader())
+    return _stringify_mapping_keys(parsed)
+
+
 def _load_structured(path: pathlib.Path):
     """A `.yaml` or `.json` file as Python data."""
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".json":
         return json.loads(text)
-    try:
-        import yaml
-    except ImportError as missing:  # pragma: no cover - depends on the extra
-        raise SystemExit(
-            f"reading {path.name} needs pyyaml: `uv pip install -e '.[yaml]'`. "
-            "A .json file of the same shape needs nothing."
-        ) from missing
-    return yaml.safe_load(text)
+    return safe_load_yaml(text, source_name=path.name)
 
 
 def _structured_files(directory: pathlib.Path) -> list[pathlib.Path]:
@@ -279,10 +329,15 @@ def _read_schema(path: pathlib.Path, spec: Spec, into: dict) -> None:
     if not isinstance(data, dict):
         raise SystemExit(f"{path} should hold a mapping")
     table = path.stem
-    if table.count(".") != 2:
+    parts = table.split(".")
+    if (
+        not (1 <= len(parts) <= 3)
+        or any(not part.strip() or any(ch.isspace() for ch in part) for part in parts)
+    ):
         raise SystemExit(
             f"{path.name}: a schema file is named for its table, as "
-            f"project.dataset.table.yaml; got {table!r}")
+            f"table.yaml, schema.table.yaml, or project.dataset.table.yaml; "
+            f"got {table!r}")
     entry = TableSchema(
         description=str(data.get("description") or "").strip(),
         synonyms=[str(w) for w in (data.get("synonyms") or [])],
@@ -558,7 +613,7 @@ def read_catalog(catalog, tables: list[str]) -> Spec:
     # only entry above a table that holds an overview. Read first so they sit
     # first in `system_instruction`, which is the tier order the export
     # promises: estate, then table.
-    datasets = sorted({table.rsplit(".", 1)[0] for table in tables})
+    datasets = sorted({table.rsplit(".", 1)[0] for table in tables if "." in table})
     for dataset in datasets:
         entry_name = getattr(catalog, "resolve_dataset", lambda _d: None)(dataset)
         if not entry_name:
@@ -868,7 +923,7 @@ def write_catalog(catalog, spec: Spec, tables: list[str],
     if above_table:
         body = "\n\n".join(f"{RULES_NAME_PREFIX}{name}\n{text}"
                             for name, text in above_table)
-        datasets = sorted({table.rsplit(".", 1)[0] for table in tables})
+        datasets = sorted({table.rsplit(".", 1)[0] for table in tables if "." in table})
         if len(datasets) != 1:
             report.refused.append((
                 "the rules above the table",

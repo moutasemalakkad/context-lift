@@ -1,0 +1,323 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
+"""Subprocess runner for external, multi-turn, and MCP SQL agents.
+
+An external agent (in any language, single-turn or multi-turn MCP tool loop)
+receives one JSON object on stdin containing the question and the full Arm
+context (never the gold SQL) and prints one JSON object on stdout:
+
+    {
+      "sql": "SELECT ...",           // or null when refusing / asking clarification
+      "table": "orders",             // optional routed table (or "tables": [...])
+      "turns": 3,                    // optional agent turn count
+      "tool_calls": [...],           // optional list of tool invocations
+      "clarification_asked": false,  // optional bool
+      "cost_usd": 0.0125,            // optional per-question model/tool cost
+      "refused": false,              // optional explicit refusal flag
+      "error_class": null,           // optional error / refusal class ("REFUSED")
+      "note": ""                     // optional explanation
+    }
+
+Backward compatibility:
+- Legacy `{sql, table}` JSON responses parse identically, with multi-turn
+  telemetry fields defaulting to zero/empty/None.
+- Plain-text SQL stdout (including fenced ```sql blocks) also works.
+- Refusals (`refused: true`, `abstained: true`, `error_class: "REFUSED"`, or
+  structured JSON with `sql: null` / empty and no other error) produce
+  `Prediction(pred_sql=None, error_class="REFUSED")` so downstream callers can
+  separate refusals from syntax/execution errors.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import shlex
+import subprocess
+from collections.abc import Sequence
+from typing import Any
+
+from . import REFUSED, Arm, CostSheet, Prediction
+
+_FENCE = re.compile(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)```", re.DOTALL)
+
+
+def _strip_sql_fence(text: str) -> str:
+    stripped = (text or "").strip()
+    if not stripped:
+        return ""
+    match = _FENCE.search(stripped)
+    if match:
+        stripped = match.group(1).strip()
+    return stripped
+
+
+def _nonneg_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
+
+
+def _optional_cost(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _normalize_tool_calls(raw: Any) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        if isinstance(item, dict):
+            out.append(dict(item))
+        elif isinstance(item, str) and item.strip():
+            out.append({"name": item.strip()})
+    return out
+
+
+def _normalize_tables(data: dict) -> list[str]:
+    tables: list[str] = []
+    single = data.get("table")
+    if isinstance(single, str) and single.strip():
+        tables.append(single.strip())
+    many = data.get("tables")
+    if isinstance(many, list):
+        for entry in many:
+            name = str(entry or "").strip()
+            if name and name not in tables:
+                tables.append(name)
+    resolved = data.get("tables_resolved")
+    if isinstance(resolved, list):
+        for entry in resolved:
+            name = str(entry or "").strip()
+            if name and name not in tables:
+                tables.append(name)
+    return tables
+
+
+def parse_agent_response(raw: str, question_id: str, arm_id: str) -> Prediction:
+    """Parse stdout from a command/MCP agent into a `Prediction`.
+
+    Supports both legacy `{sql, table}` JSON (or bare SQL text) and the
+    extended multi-turn/MCP JSON contract carrying `{sql, table, turns,
+    tool_calls, clarification_asked, cost_usd, refused, error_class, note}`.
+    """
+    stripped = (raw or "").strip()
+    if not stripped:
+        return Prediction(
+            question_id=question_id,
+            arm_id=arm_id,
+            pred_sql=None,
+            error_class=REFUSED,
+        )
+
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            raw_sql = data.get("sql")
+            pred_sql = (
+                _strip_sql_fence(raw_sql)
+                if isinstance(raw_sql, str) and raw_sql.strip()
+                else None
+            )
+            turns = _nonneg_int(data.get("turns"), 0)
+            tool_calls = _normalize_tool_calls(data.get("tool_calls"))
+            clarification_asked = bool(data.get("clarification_asked", False))
+            cost_usd = _optional_cost(data.get("cost_usd"))
+            retries = _nonneg_int(data.get("retries"), 0)
+            tables_resolved = _normalize_tables(data)
+            note = str(data.get("note") or "").strip()
+            job_id = str(data["job_id"]).strip() if data.get("job_id") else None
+            matched_example = (
+                str(data["matched_example"]).strip()
+                if data.get("matched_example")
+                else None
+            )
+            citations = [
+                str(c).strip()
+                for c in (data.get("citations") or [])
+                if str(c).strip()
+            ] if isinstance(data.get("citations"), list) else []
+
+            raw_err = data.get("error_class")
+            error_class = str(raw_err).strip() if raw_err is not None and str(raw_err).strip() else None
+            if error_class is not None and error_class.upper() == REFUSED:
+                error_class = REFUSED
+
+            explicit_refusal = bool(data.get("refused")) or bool(data.get("abstained"))
+            if explicit_refusal:
+                pred_sql = None
+                if error_class is None:
+                    error_class = REFUSED
+            elif pred_sql is None and matched_example is None and error_class is None:
+                error_class = REFUSED
+
+            return Prediction(
+                question_id=question_id,
+                arm_id=arm_id,
+                pred_sql=pred_sql,
+                job_id=job_id,
+                matched_example=matched_example,
+                citations=citations,
+                tables_resolved=tables_resolved,
+                retries=retries,
+                error_class=error_class,
+                turns=turns,
+                tool_calls=tool_calls,
+                clarification_asked=clarification_asked,
+                cost_usd=cost_usd,
+                note=note,
+            )
+
+    sql = _strip_sql_fence(stripped)
+    if not sql:
+        return Prediction(
+            question_id=question_id,
+            arm_id=arm_id,
+            pred_sql=None,
+            error_class=REFUSED,
+        )
+    return Prediction(
+        question_id=question_id,
+        arm_id=arm_id,
+        pred_sql=sql,
+    )
+
+
+def build_agent_payload(question_id: str, question: str, arm: Arm) -> dict[str, Any]:
+    """Build the JSON request handed to an external agent on stdin.
+
+    Carries only the question and the Arm context, never the gold SQL.
+    """
+    return {
+        "id": question_id,
+        "question": question,
+        "arm_id": arm.arm_id,
+        "arm_label": arm.label,
+        "tables": list(arm.tables),
+        "table_descriptions": dict(arm.table_descriptions),
+        "field_descriptions": {t: dict(cols) for t, cols in arm.field_descriptions.items()},
+        "table_synonyms": {t: list(syns) for t, syns in arm.table_synonyms.items()},
+        "field_synonyms": {
+            t: {c: list(syns) for c, syns in cols.items()}
+            for t, cols in arm.field_synonyms.items()
+        },
+        "table_tags": {t: list(tags) for t, tags in arm.table_tags.items()},
+        "field_tags": {
+            t: {c: list(tags) for c, tags in cols.items()}
+            for t, cols in arm.field_tags.items()
+        },
+        "terms": [{"name": t.name, "definition": t.definition} for t in arm.terms],
+        "examples": [{"question": e.question, "sql": e.sql} for e in arm.examples],
+        "relationships": list(arm.relationships),
+        "system_instruction": arm.system_instruction,
+    }
+
+
+class CommandRunner:
+    """Runner executing an external command or MCP agent harness via argv (shell=False).
+
+    Satisfies the runtime-checkable `Runner` protocol. Invokes the command once
+    per question with JSON on stdin and parses stdout with `parse_agent_response`.
+    """
+
+    def __init__(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout: float | None = 120.0,
+        usd_per_call: float | None = None,
+        name: str = "command",
+    ):
+        if isinstance(command, str):
+            argv = shlex.split(command)
+        else:
+            argv = [str(part) for part in command]
+        if not argv:
+            raise ValueError("command must not be empty")
+        self.argv = argv
+        self.timeout = timeout
+        self.usd_per_call = usd_per_call
+        self.name = name
+        self.retries = 0
+        self.usage: dict[str, Any] = {
+            "calls": 0,
+            "failures": 0,
+            "timeouts": 0,
+            "refusals": 0,
+            "total_turns": 0,
+            "total_tool_calls": 0,
+            "total_cost_usd": 0.0,
+        }
+
+    def cost_sheet(self, n_questions: int, n_arms: int, k: int) -> CostSheet:
+        calls = n_questions * n_arms * k
+        if self.usd_per_call is None:
+            return CostSheet(
+                calls=calls,
+                minutes_at_quota=0.0,
+                usd_estimate=None,
+                basis="external command runner; model and tool spend is billed by the command",
+            )
+        return CostSheet(
+            calls=calls,
+            minutes_at_quota=0.0,
+            usd_estimate=calls * self.usd_per_call,
+            basis=f"supplied command runner rate, ${self.usd_per_call:.4f} per call",
+        )
+
+    def answer(self, question_id: str, question: str, arm: Arm) -> Prediction:
+        self.usage["calls"] += 1
+        payload = json.dumps(build_agent_payload(question_id, question, arm))
+        try:
+            done = subprocess.run(
+                self.argv,
+                shell=False,
+                input=payload,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            self.usage["timeouts"] += 1
+            return Prediction(
+                question_id=question_id,
+                arm_id=arm.arm_id,
+                pred_sql=None,
+                error_class="timeout",
+                note=f"runner timed out after {self.timeout}s",
+            )
+
+        if done.returncode != 0:
+            self.usage["failures"] += 1
+            return Prediction(
+                question_id=question_id,
+                arm_id=arm.arm_id,
+                pred_sql=None,
+                error_class="runner_error",
+                note=(done.stderr or "").strip()[:400],
+            )
+
+        pred = parse_agent_response(done.stdout, question_id, arm.arm_id)
+        self.retries += pred.retries
+        self.usage["total_turns"] += pred.turns
+        self.usage["total_tool_calls"] += len(pred.tool_calls)
+        if pred.cost_usd is not None:
+            self.usage["total_cost_usd"] += pred.cost_usd
+        if pred.is_refusal:
+            self.usage["refusals"] += 1
+        return pred

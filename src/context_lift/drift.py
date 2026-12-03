@@ -334,6 +334,55 @@ class LiveShapes:
         return self.shapes.get((table or "").lower())
 
 
+def _duckdb_view_sql(executor) -> dict[str, str]:
+    """{schema.view: sql, view: sql} from DuckDB information_schema.views."""
+    result = executor.execute(
+        "SELECT table_schema, table_name, view_definition "
+        "FROM information_schema.views "
+        "WHERE table_schema NOT IN ('information_schema', 'pg_catalog')"
+    )
+    if not result.ok:
+        return {}
+    found: dict[str, str] = {}
+    for row in (result.rows or []):
+        schema = str(row.get("table_schema") or "").strip().lower()
+        name = str(row.get("table_name") or "").strip().lower()
+        sql = str(row.get("view_definition") or "")
+        if not name:
+            continue
+        if schema:
+            found[f"{schema}.{name}"] = sql
+            if schema == "main":
+                found[name] = sql
+        else:
+            found[name] = sql
+    return found
+
+
+def _duckdb_view_columns(executor, schema: str, view: str) -> list[tuple[str, str]]:
+    """Columns of a DuckDB view from information_schema.columns."""
+    s_lit = schema.replace("'", "''")
+    v_lit = view.replace("'", "''")
+    result = executor.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        f"WHERE lower(table_schema) = '{s_lit}' AND lower(table_name) = '{v_lit}' "
+        "ORDER BY ordinal_position"
+    )
+    if not result.ok:
+        return []
+    return [
+        (str(row.get("column_name", "")), str(row.get("data_type", "") or ""))
+        for row in (result.rows or [])
+        if row.get("column_name")
+    ]
+
+
+def _executor_dialect(executor) -> str:
+    """Explicit dialect name (`sqlite`, `duckdb`, `bigquery`, or custom), never defaulting to sqlite."""
+    raw = getattr(executor, "dialect", None) or getattr(executor, "kind", None) or ""
+    return str(raw).strip().lower()
+
+
 def live_shapes(executor, tables: list[str] | None = None,
                 datasets: list[str] | None = None) -> LiveShapes:
     """Read every table's current shape, and say what could not be read."""
@@ -341,9 +390,9 @@ def live_shapes(executor, tables: list[str] | None = None,
 
     out = LiveShapes()
     infos = describe_tables(executor, tables, datasets)
-    kind = getattr(executor, "kind", "sqlite")
+    dialect = _executor_dialect(executor)
 
-    if kind == "bigquery":
+    if dialect == "bigquery":
         seen = sorted({info.dataset for info in infos if info.dataset})
         definitions = _bigquery_view_sql(executor, seen)
         if not definitions and seen:
@@ -351,15 +400,24 @@ def live_shapes(executor, tables: list[str] | None = None,
                 "VIEW_REDEFINED: could not read INFORMATION_SCHEMA.VIEWS on "
                 + ", ".join(seen[:3])
                 + ". A view replaced with the same columns will not be seen")
-    else:
+    elif dialect == "sqlite":
         definitions = _sqlite_view_sql(executor)
+    elif dialect == "duckdb":
+        definitions = _duckdb_view_sql(executor)
+    else:
+        definitions = {}
+        out.skipped.append(
+            f"VIEW_REDEFINED: view definition reading is not configured for "
+            f"dialect {dialect or 'unknown'!r}"
+        )
 
     for info in infos:
         key = (info.qualified or info.name).replace("`", "").lower()
         plain = info.name.lower()
         definition = definitions.get(key) or definitions.get(plain, "")
         shape = TableShape.of(
-            [(column.name, getattr(column, "type", "") or "")
+            [(column.name,
+              getattr(column, "data_type", None) or getattr(column, "type", "") or "")
              for column in info.columns],
             definition)
         # Recorded under every spelling a gold might use, because a gold may
@@ -369,14 +427,27 @@ def live_shapes(executor, tables: list[str] | None = None,
                          ".".join(key.split(".")[-2:]) if "." in key else key}:
             out.shapes[spelling] = shape
 
-    # Views, which `describe_tables` leaves out on sqlite. On BigQuery
-    # INFORMATION_SCHEMA.COLUMNS already covers them, so there is nothing to
-    # add and this loop does nothing.
-    if kind != "bigquery":
+    # Views, which `describe_tables` leaves out on sqlite and DuckDB. On BigQuery
+    # INFORMATION_SCHEMA.COLUMNS already covers them.
+    if dialect == "sqlite":
         for view, definition in definitions.items():
             if view in out.shapes:
                 continue
             columns = _sqlite_view_columns(executor, view)
             if columns:
                 out.shapes[view] = TableShape.of(columns, definition)
+    elif dialect == "duckdb":
+        for view_key, definition in definitions.items():
+            if view_key in out.shapes:
+                continue
+            if "." in view_key:
+                schema, view = view_key.split(".", 1)
+            else:
+                schema, view = "main", view_key
+            columns = _duckdb_view_columns(executor, schema, view)
+            if columns:
+                shape = TableShape.of(columns, definition)
+                out.shapes[view_key] = shape
+                if schema == "main":
+                    out.shapes[view] = shape
     return out

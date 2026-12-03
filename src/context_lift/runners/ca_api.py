@@ -55,6 +55,7 @@ PRICES_AS_OF = "2026-09-08"
 # produced SQL, and THOUGHT is the only per-call evidence that the service
 # does its own context lookup.
 THOUGHT_FORMS = ("THOUGHT", 2)
+FOLLOWUP_FORMS = ("FOLLOWUP_QUESTIONS", 4)
 
 
 def is_thought(kind) -> bool:
@@ -314,6 +315,8 @@ def parse_stream(messages: list[dict], question_id: str, arm_id: str) -> Predict
                 body = "".join(str(part) for part in body)
             if is_thought(kind):
                 prediction.thought_chars += len(body)
+            elif kind in FOLLOWUP_FORMS:
+                prediction.clarification_asked = True
 
         error = _first(system, "error")
         if isinstance(error, dict):

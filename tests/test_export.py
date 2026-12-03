@@ -144,11 +144,19 @@ def test_a_table_with_no_schema_file_stops_the_run(tmp_path):
 def test_a_schema_file_is_named_for_its_table(tmp_path):
     root = tmp_path / "spec"
     (root / "schema").mkdir(parents=True)
-    (root / "schema" / "orders.yaml").write_text("description: x\n", encoding="utf-8")
+    # 1-part (SQLite/DuckDB), 2-part (schema.table), and 3-part (project.dataset.table)
+    # names are all valid table names.
+    (root / "schema" / "orders.yaml").write_text("description: local\n", encoding="utf-8")
+    (root / "schema" / "finance.orders.yaml").write_text("description: two\n", encoding="utf-8")
+    spec = read_spec(root)
+    assert set(spec.schemas) == {"orders", "finance.orders"}
 
+    # Invalid 4-part or empty-segment names are still refused.
+    bad_root = tmp_path / "bad_spec"
+    (bad_root / "schema").mkdir(parents=True)
+    (bad_root / "schema" / "a.b.c.d.yaml").write_text("description: x\n", encoding="utf-8")
     with pytest.raises(SystemExit) as refused:
-        read_spec(root)
-
+        read_spec(bad_root)
     assert "project.dataset.table" in str(refused.value)
 
 

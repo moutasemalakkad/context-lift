@@ -27,9 +27,26 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
-from typing import Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from ..executor import table_missing
+
+# Canonical error_class when an agent deliberately declines to emit SQL
+# (refusal, abstention, or clarification request without SQL).
+REFUSED = "REFUSED"
+
+
+def _normalize_json_keys(value: Any) -> Any:
+    """Ensure every dict key is a string so json.dumps(..., sort_keys=True) never fails."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key = "true" if k is True else ("false" if k is False else str(k))
+            out[key] = _normalize_json_keys(v)
+        return out
+    if isinstance(value, list):
+        return [_normalize_json_keys(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -170,7 +187,7 @@ class Arm:
                 # for no change in what was measured.
                 "terms": sorted((t.name, t.definition) for t in self.terms),
                 "examples": sorted((e.question, e.sql) for e in self.examples),
-                "relationships": self.relationships,
+                "relationships": _normalize_json_keys(self.relationships),
                 "system_instruction": self.system_instruction,
                 "model_alias": self.model_alias,
             },
@@ -210,6 +227,12 @@ class Prediction:
     retries: int = 0
     error_class: str | None = None
     raw_path: str | None = None
+    # Multi-turn and MCP agent telemetry (defaults keep single-turn callers unchanged).
+    turns: int = 0
+    tool_calls: list[dict] = field(default_factory=list)
+    clarification_asked: bool = False
+    cost_usd: float | None = None
+    note: str = ""
 
     @property
     def is_lookup(self) -> bool:
@@ -219,6 +242,15 @@ class Prediction:
         nothing about writing SQL. Counted apart from generated accuracy.
         """
         return self.matched_example is not None
+
+    @property
+    def is_refusal(self) -> bool:
+        """True when the agent explicitly declined to emit SQL (REFUSED)."""
+        return (
+            self.pred_sql is None
+            and not self.is_lookup
+            and (self.error_class or "").upper() == REFUSED
+        )
 
 
 @dataclass
@@ -235,6 +267,7 @@ class CostSheet:
                 f"quota, {usd} ({self.basis})")
 
 
+@runtime_checkable
 class Runner(Protocol):
     """Answers one question under one arm."""
 
@@ -243,3 +276,21 @@ class Runner(Protocol):
     def cost_sheet(self, n_questions: int, n_arms: int, k: int) -> CostSheet: ...
 
     def answer(self, question_id: str, question: str, arm: Arm) -> Prediction: ...
+
+
+from .command import CommandRunner, build_agent_payload, parse_agent_response  # noqa: E402
+
+__all__ = [
+    "Arm",
+    "CommandRunner",
+    "CostSheet",
+    "Example",
+    "Prediction",
+    "REFUSED",
+    "Runner",
+    "Term",
+    "build_agent_payload",
+    "parse_agent_response",
+    "tables_that_are_gone",
+    "without_tables",
+]

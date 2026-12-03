@@ -91,12 +91,14 @@ class Dimension:
 
 @dataclass(frozen=True)
 class JoinPath:
-    """How two tables relate — stated, not inferred from a query log."""
+    """How two tables relate, stated rather than inferred from a query log."""
 
     left: str
     right: str
     on: str = ""
     relationship: str = ""
+    left_alias: str = ""
+    right_alias: str = ""
 
 
 @dataclass
@@ -225,7 +227,17 @@ class SemanticModel:
         if include_joins and self.joins:
             blocks.append("\n# How tables join")
             for join in self.joins:
-                line = f"- {join.left} to {join.right}"
+                left_label = (
+                    f"{join.left} (as {join.left_alias})"
+                    if join.left_alias
+                    else join.left
+                )
+                right_label = (
+                    f"{join.right} (as {join.right_alias})"
+                    if join.right_alias
+                    else join.right
+                )
+                line = f"- {left_label} to {right_label}"
                 if join.on:
                     line += f" on {join.on}"
                 if join.relationship:
@@ -279,19 +291,146 @@ class SemanticModel:
 # LookML writes `${TABLE}.column` and `${view.field}`; both are noise in a
 # description a human reads during review.
 _LOOKML_REF = re.compile(r"\$\{([^}]*)\}")
+# Liquid template blocks embedded in LookML SQL or descriptions.
+_LIQUID_BRANCH = re.compile(r"\{%-?\s*(?:else|elsif\b[^%]*?)\s*-?%\}", re.DOTALL)
+_LIQUID_TAG = re.compile(r"\{%-?.*?-?%\}", re.DOTALL)
+_LIQUID_VAR = re.compile(r"\{\{-?.*?-?\}\}", re.DOTALL)
+
+# Looker's default timeframes for `dimension_group` with `type: time`.
+_DEFAULT_TIMEFRAMES = ("raw", "time", "date", "week", "month", "quarter", "year")
+_DEFAULT_INTERVALS = ("day",)
+
+
+def _strip_liquid(text: str) -> str:
+    """Remove raw Liquid `{% ... %}` and `{{ ... }}` tags cleanly.
+
+    Conditional branch separators (`{% else %}` / `{% elsif ... %}`) become
+    ` / ` so mutually exclusive SQL expressions do not collide into one token.
+    """
+    if "{%" not in text and "{{" not in text:
+        return text
+    cleaned = _LIQUID_BRANCH.sub(" / ", text)
+    cleaned = _LIQUID_TAG.sub(" ", cleaned)
+    cleaned = _LIQUID_VAR.sub(" ", cleaned)
+    return " ".join(cleaned.split())
 
 
 def _clean_sql(sql: str | None) -> str:
     """LookML expression as readable text.
 
-    `${TABLE}.col` becomes `col` — the `${TABLE}` marker is the tool's way of
-    saying "this view's table", which a human reviewing the rule does not need.
+    `${TABLE}.col` becomes `col` and raw Liquid template tags are stripped.
     """
     if not sql:
         return ""
-    text = _LOOKML_REF.sub(lambda m: m.group(1), sql)
+    text = _strip_liquid(sql)
+    text = _LOOKML_REF.sub(lambda m: m.group(1), text)
     text = text.replace("TABLE.", "")
-    return " ".join(text.replace(";;", "").split())
+    text = text.replace(";;", "")
+    # Clean stray leading/trailing branch separators left by empty Liquid branches
+    cleaned = " ".join(text.split())
+    cleaned = re.sub(r"^(?:/\s*)+|(?:\s*/)+$", "", cleaned).strip()
+    return cleaned
+
+
+def _clean_text(text: str | None) -> str:
+    """Clean a LookML description string, stripping any raw Liquid markup."""
+    if not text:
+        return ""
+    return _strip_liquid(text).strip()
+
+
+def _is_hidden(item: dict) -> bool:
+    """True when a LookML field declares `hidden: yes`."""
+    value = item.get("hidden")
+    if value is True:
+        return True
+    return str(value or "").strip().lower() == "yes"
+
+
+def _extends_of(block: dict) -> list[str]:
+    """Parent view or explore names listed under `extends` / `extends__all`."""
+    raw = block.get("extends__all") or block.get("extends") or []
+    names: list[str] = []
+
+    def collect(node):
+        if isinstance(node, list):
+            for inner in node:
+                collect(inner)
+        elif isinstance(node, str):
+            name = node.strip()
+            if name and name not in names:
+                names.append(name)
+
+    collect(raw)
+    return names
+
+
+def _merge_named_list(base_items: list[dict], overlay_items: list[dict]) -> list[dict]:
+    """Merge LookML field lists by `name`, preserving base order and field overrides."""
+    merged: dict[str, dict] = {}
+    anonymous: list[dict] = []
+    for item in base_items:
+        if not isinstance(item, dict):
+            continue
+        name = (item.get("name") or "").strip()
+        if name:
+            merged[name] = dict(item)
+        else:
+            anonymous.append(dict(item))
+    for item in overlay_items:
+        if not isinstance(item, dict):
+            continue
+        name = (item.get("name") or "").strip()
+        if name and name in merged:
+            merged[name] = {**merged[name], **item}
+        elif name:
+            merged[name] = dict(item)
+        else:
+            anonymous.append(dict(item))
+    return list(merged.values()) + anonymous
+
+
+def _merge_views(base: dict, overlay: dict) -> dict:
+    """Apply a LookML view overlay (refinement or child view) on top of a base view."""
+    out = dict(base)
+    for key, value in overlay.items():
+        if key in ("dimensions", "dimension_groups", "measures", "extends", "extends__all"):
+            continue
+        out[key] = value
+    for list_key in ("dimensions", "dimension_groups", "measures"):
+        base_list = list(base.get(list_key) or [])
+        overlay_list = list(overlay.get(list_key) or [])
+        if base_list or overlay_list:
+            out[list_key] = _merge_named_list(base_list, overlay_list)
+    combined_extends = _extends_of(base)
+    for parent in _extends_of(overlay):
+        if parent not in combined_extends:
+            combined_extends.append(parent)
+    if combined_extends:
+        out["extends"] = combined_extends
+        out.pop("extends__all", None)
+    return out
+
+
+def _merge_explores(base: dict, overlay: dict) -> dict:
+    """Apply a LookML explore overlay (refinement or child explore) on top of a base."""
+    out = dict(base)
+    for key, value in overlay.items():
+        if key in ("joins", "extends", "extends__all"):
+            continue
+        out[key] = value
+    base_joins = list(base.get("joins") or [])
+    overlay_joins = list(overlay.get("joins") or [])
+    if base_joins or overlay_joins:
+        out["joins"] = _merge_named_list(base_joins, overlay_joins)
+    combined_extends = _extends_of(base)
+    for parent in _extends_of(overlay):
+        if parent not in combined_extends:
+            combined_extends.append(parent)
+    if combined_extends:
+        out["extends"] = combined_extends
+        out.pop("extends__all", None)
+    return out
 
 
 # A LookML measure's `type` IS the aggregation; `sql` is only its argument.
@@ -430,13 +569,65 @@ def apply_measure_type(kind: str, sql: str, primary_key: str = "") -> str:
     return sql or kind
 
 
+def _expand_dimension_group(dg: dict, table: str) -> list[Dimension]:
+    """Expand one LookML `dimension_group` into its concrete timeframe/interval fields."""
+    if _is_hidden(dg):
+        return []
+    group_name = (dg.get("name") or "").strip()
+    if not group_name:
+        return []
+    kind = (dg.get("type") or "time").strip().lower()
+    desc = _clean_text(dg.get("description"))
+    out: list[Dimension] = []
+
+    if kind == "duration":
+        intervals = dg.get("intervals") or list(_DEFAULT_INTERVALS)
+        sql_start = _clean_sql(dg.get("sql_start"))
+        sql_end = _clean_sql(dg.get("sql_end"))
+        if sql_start and sql_end:
+            sql_expr = f"{sql_start} to {sql_end}"
+        else:
+            sql_expr = sql_start or sql_end or _clean_sql(dg.get("sql"))
+        for interval in intervals:
+            iv = str(interval).strip()
+            if not iv:
+                continue
+            plural = iv if iv.endswith("s") else f"{iv}s"
+            out.append(Dimension(
+                name=f"{plural}_{group_name}",
+                kind=f"duration:{iv}",
+                description=f"{desc} ({plural})" if desc else "",
+                sql=sql_expr,
+                source_table=table,
+                is_key=False,
+            ))
+        return out
+
+    timeframes = dg.get("timeframes") or list(_DEFAULT_TIMEFRAMES)
+    sql_expr = _clean_sql(dg.get("sql"))
+    for timeframe in timeframes:
+        tf = str(timeframe).strip()
+        if not tf:
+            continue
+        out.append(Dimension(
+            name=f"{group_name}_{tf}",
+            kind=f"time:{tf}",
+            description=f"{desc} ({tf})" if desc else "",
+            sql=sql_expr,
+            source_table=table,
+            is_key=False,
+        ))
+    return out
+
+
 def read_lookml(directory: str | pathlib.Path) -> SemanticModel:
     """Read every .lkml file under `directory` into a SemanticModel.
 
-    Reads views for metrics and dimensions, and explores for join paths. Files
-    that fail to parse are skipped rather than raising: a real LookML project
-    usually has one file using a construct the parser does not know, and losing
-    the other 141 files to it helps nobody.
+    Reads views for metrics, dimensions, and dimension_groups, merges `+view`
+    refinements and `extends` inheritance across files, extracts explore-level
+    `sql_always_where` / `always_filter` rules and aliased join paths, strips
+    raw Liquid templates, and excludes `hidden: yes` fields. Files that fail to
+    parse are skipped and recorded in `model.unreadable`.
     """
     import lkml  # lazy: keeps the core install stdlib-only
 
@@ -446,12 +637,13 @@ def read_lookml(directory: str | pathlib.Path) -> SemanticModel:
         raise FileNotFoundError(f"no .lkml files under {directory}")
 
     model = SemanticModel(source=str(directory))
+    raw_views: list[dict] = []
+    raw_explores: list[dict] = []
+
     for path in paths:
         try:
-            parsed = lkml.load(path.read_text())
+            parsed = lkml.load(path.read_text(encoding="utf-8"))
         except Exception as error:  # noqa: BLE001 -- one bad file must not lose the rest
-            # Skipped, but RECORDED. `summary()` prints it. See
-            # `SemanticModel.unreadable` for why silence was the bug here.
             model.unreadable.append((
                 str(path.relative_to(directory)),
                 " ".join(str(error).split())[:120]))
@@ -460,63 +652,223 @@ def read_lookml(directory: str | pathlib.Path) -> SemanticModel:
         if "includes" in parsed or "include" in parsed:
             _count(model, "include statement(s)")
 
-        for view in parsed.get("views", []):
-            name = (view.get("name") or "").strip()
+        raw_views.extend(v for v in (parsed.get("views") or []) if isinstance(v, dict))
+        raw_explores.extend(e for e in (parsed.get("explores") or []) if isinstance(e, dict))
 
-            # `view: +orders { ... }` is a REFINEMENT: it adds fields to a view
-            # declared elsewhere. `lkml` keeps the `+`, and with no
-            # `sql_table_name` the old code used the name as the table, so a
-            # refinement produced the table `+orders`, which exists nowhere.
-            # The M9 spec predicted this exact fault before it was written.
-            if name.startswith("+"):
-                _count(model, "view refinement(s) (`view: +name`)")
-                name = name.lstrip("+").strip()
-            if "extends" in view or "extends__all" in view:
-                _count(model, "view(s) extending another view")
-            if "derived_table" in view:
-                _count(model, "derived table(s)")
+    # Pass 1: collect base views and merge `+view` refinements into their base.
+    base_views: dict[str, dict] = {}
+    view_refinements: list[tuple[str, dict]] = []
+    for view in raw_views:
+        raw_name = (view.get("name") or "").strip()
+        if raw_name.startswith("+"):
+            target = raw_name.lstrip("+").strip()
+            cleaned_view = dict(view)
+            cleaned_view["name"] = target
+            view_refinements.append((target, cleaned_view))
+        elif raw_name:
+            if raw_name in base_views:
+                base_views[raw_name] = _merge_views(base_views[raw_name], view)
+            else:
+                base_views[raw_name] = dict(view)
 
-            table = view.get("sql_table_name") or name
-            table = table.replace(";;", "").strip()
+    for target, ref_view in view_refinements:
+        if target in base_views:
+            base_views[target] = _merge_views(base_views[target], ref_view)
+        else:
+            # Base view is absent from this directory: keep fields under the
+            # stripped table name and report the unresolved refinement honestly.
+            _count(model, "view refinement(s) (`view: +name`)")
+            base_views[target] = ref_view
 
-            # Dimensions first, though measures are declared first in the file:
-            # `type: count` counts the view's PRIMARY KEY, so the key has to be
-            # known before a count measure can be written down honestly.
-            keys: list[str] = []
-            for dimension in view.get("dimensions", []):
-                if dimension.get("hidden") == "yes":
-                    continue  # hidden from users, so not a question anyone asks
-                if dimension.get("primary_key") == "yes":
-                    keys.append(dimension.get("name", ""))
-                model.dimensions.append(Dimension(
-                    name=dimension.get("name", ""),
-                    kind=dimension.get("type", ""),
-                    description=(dimension.get("description") or "").strip(),
-                    sql=_clean_sql(dimension.get("sql")),
-                    source_table=table,
-                    is_key=dimension.get("primary_key") == "yes",
-                ))
+    # Pass 2: resolve `extends` inheritance across views (with cycle protection).
+    resolved_views: dict[str, dict] = {}
+    missing_parent_views: set[str] = set()
 
-            for measure in view.get("measures", []):
-                kind = measure.get("type", "")
-                model.metrics.append(Metric(
-                    name=measure.get("name", ""),
-                    kind=kind,
-                    description=(measure.get("description") or "").strip(),
-                    sql=apply_measure_type(
-                        kind, _clean_sql(measure.get("sql")),
-                        keys[0] if keys else ""),
-                    source_table=table,
-                    restricted_to=measure_filters(measure),
-                ))
+    def _resolve_view(name: str, visiting: set[str]) -> dict:
+        if name in resolved_views:
+            return resolved_views[name]
+        view = base_views[name]
+        parents = _extends_of(view)
+        if not parents:
+            resolved_views[name] = view
+            return view
+        visiting.add(name)
+        acc: dict = {}
+        missing = False
+        for parent_name in parents:
+            if parent_name not in base_views:
+                missing = True
+                continue
+            if parent_name in visiting:
+                continue
+            parent_resolved = _resolve_view(parent_name, visiting)
+            acc = _merge_views(acc, parent_resolved) if acc else dict(parent_resolved)
+        visiting.discard(name)
+        if missing:
+            missing_parent_views.add(name)
+        # Child's own name and fields override inherited parents; clear parent's
+        # `extension: required` unless the child itself declares it.
+        child_overlay = dict(view)
+        if "extension" not in child_overlay and acc.get("extension") == "required":
+            acc = dict(acc)
+            acc.pop("extension", None)
+        merged = _merge_views(acc, child_overlay) if acc else dict(view)
+        merged["name"] = name
+        resolved_views[name] = merged
+        return merged
 
-        for explore in parsed.get("explores", []):
-            base = explore.get("from") or explore.get("view_name") or explore.get("name", "")
-            for join in explore.get("joins", []):
-                model.joins.append(JoinPath(
-                    left=base,
-                    right=join.get("name", ""),
-                    on=_clean_sql(join.get("sql_on")),
-                    relationship=join.get("relationship", ""),
-                ))
+    for view_name in list(base_views):
+        _resolve_view(view_name, set())
+
+    # Emit metrics, dimensions, and dimension_groups for each concrete view.
+    view_table_map: dict[str, str] = {}
+    for view_name, view in resolved_views.items():
+        table = _clean_sql(view.get("sql_table_name")) or view_name
+        view_table_map[view_name] = table
+
+        if str(view.get("extension") or "").strip().lower() == "required":
+            continue
+        if view_name in missing_parent_views:
+            _count(model, "view(s) extending another view")
+        if "derived_table" in view:
+            _count(model, "derived table(s)")
+
+        # Dimensions first so `type: count` knows the view's primary key.
+        keys: list[str] = []
+        for dimension in view.get("dimensions") or []:
+            if not isinstance(dimension, dict):
+                continue
+            is_pk = str(dimension.get("primary_key") or "").strip().lower() == "yes"
+            if is_pk:
+                keys.append(dimension.get("name", ""))
+            if _is_hidden(dimension):
+                continue
+            model.dimensions.append(Dimension(
+                name=dimension.get("name", ""),
+                kind=dimension.get("type", ""),
+                description=_clean_text(dimension.get("description")),
+                sql=_clean_sql(dimension.get("sql")),
+                source_table=table,
+                is_key=is_pk,
+            ))
+
+        for dg in view.get("dimension_groups") or []:
+            if isinstance(dg, dict):
+                model.dimensions.extend(_expand_dimension_group(dg, table))
+
+        for measure in view.get("measures") or []:
+            if not isinstance(measure, dict) or _is_hidden(measure):
+                continue
+            kind = measure.get("type", "")
+            model.metrics.append(Metric(
+                name=measure.get("name", ""),
+                kind=kind,
+                description=_clean_text(measure.get("description")),
+                sql=apply_measure_type(
+                    kind, _clean_sql(measure.get("sql")),
+                    keys[0] if keys else ""),
+                source_table=table,
+                restricted_to=measure_filters(measure),
+            ))
+
+    # Pass 3: merge `+explore` refinements and resolve explore `extends`.
+    base_explores: dict[str, dict] = {}
+    explore_refinements: list[tuple[str, dict]] = []
+    for explore in raw_explores:
+        raw_name = (explore.get("name") or "").strip()
+        if raw_name.startswith("+"):
+            target = raw_name.lstrip("+").strip()
+            cleaned = dict(explore)
+            cleaned["name"] = target
+            explore_refinements.append((target, cleaned))
+        elif raw_name:
+            if raw_name in base_explores:
+                base_explores[raw_name] = _merge_explores(base_explores[raw_name], explore)
+            else:
+                base_explores[raw_name] = dict(explore)
+
+    for target, ref_explore in explore_refinements:
+        if target in base_explores:
+            base_explores[target] = _merge_explores(base_explores[target], ref_explore)
+        else:
+            base_explores[target] = ref_explore
+
+    resolved_explores: dict[str, dict] = {}
+
+    def _resolve_explore(name: str, visiting: set[str]) -> dict:
+        if name in resolved_explores:
+            return resolved_explores[name]
+        explore = base_explores[name]
+        parents = _extends_of(explore)
+        if not parents:
+            resolved_explores[name] = explore
+            return explore
+        visiting.add(name)
+        acc: dict = {}
+        for parent_name in parents:
+            if parent_name not in base_explores or parent_name in visiting:
+                continue
+            parent_resolved = _resolve_explore(parent_name, visiting)
+            acc = _merge_explores(acc, parent_resolved) if acc else dict(parent_resolved)
+        visiting.discard(name)
+        merged = _merge_explores(acc, explore) if acc else dict(explore)
+        merged["name"] = name
+        resolved_explores[name] = merged
+        return merged
+
+    for explore_name in list(base_explores):
+        _resolve_explore(explore_name, set())
+
+    for explore_name, explore in resolved_explores.items():
+        if str(explore.get("extension") or "").strip().lower() == "required":
+            continue
+
+        # Extract explore-level global filters into model.instructions.
+        always_where = _clean_sql(explore.get("sql_always_where"))
+        if always_where:
+            model.instructions.append(
+                f"Explore {explore_name} always filters rows where: {always_where}"
+            )
+        always_having = _clean_sql(explore.get("sql_always_having"))
+        if always_having:
+            model.instructions.append(
+                f"Explore {explore_name} always applies HAVING: {always_having}"
+            )
+        always_filter = explore.get("always_filter")
+        if isinstance(always_filter, dict):
+            filt_text = measure_filters(always_filter)
+            if filt_text:
+                model.instructions.append(
+                    f"Explore {explore_name} requires default filter(s): {filt_text} "
+                    "(Looker filter syntax, not SQL)"
+                )
+
+        # Preserve both physical/target table name and SQL alias for explore & joins.
+        explore_from = (explore.get("from") or explore.get("view_name") or "").strip()
+        if explore_from and explore_from != explore_name:
+            left = view_table_map.get(explore_from, explore_from)
+            left_alias = explore_name
+        else:
+            left = explore_name
+            left_alias = ""
+
+        for join in explore.get("joins") or []:
+            if not isinstance(join, dict):
+                continue
+            join_name = (join.get("name") or "").strip()
+            join_from = (join.get("from") or join.get("view_name") or "").strip()
+            if join_from and join_from != join_name:
+                right = view_table_map.get(join_from, join_from)
+                right_alias = join_name
+            else:
+                right = join_name
+                right_alias = ""
+            model.joins.append(JoinPath(
+                left=left,
+                right=right,
+                on=_clean_sql(join.get("sql_on")),
+                relationship=join.get("relationship", ""),
+                left_alias=left_alias,
+                right_alias=right_alias,
+            ))
     return model
