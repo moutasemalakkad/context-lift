@@ -92,7 +92,9 @@ def test_an_unrouted_example_bank_is_refused_with_its_measurement():
     assert "examples without routing" in refusals
     basis = next(f.basis for f in report.refusals
                  if f.check == "examples without routing")
-    assert "-24.3" in basis
+    assert "-24.3" not in basis
+    assert "+6.9" in basis
+    assert "596" in basis
 
 
 def test_declaring_the_routing_clears_that_refusal(tmp_path):

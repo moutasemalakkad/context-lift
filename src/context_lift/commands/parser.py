@@ -490,6 +490,12 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
              "--candidates it is written at prepare time; with --sheet alone it is "
              "written for an existing sheet")
     review_p.add_argument(
+        "--db", default=None,
+        help=f"{DB_HELP}; optional with --html to run read-only 5-row masked result previews")
+    review_p.add_argument(
+        "--domain", default=None, metavar="NAME",
+        help="filter or label the steward review pack for one business domain")
+    review_p.add_argument(
         "--import-decisions", default=None, metavar="decisions.json",
         help="read a steward's decisions.json back into --sheet: approve becomes "
              "keep yes, a wrong definition becomes keep no with the steward's note "
@@ -2180,6 +2186,11 @@ def _parse_with_project_config(parser: argparse.ArgumentParser, given: list[str]
             flag = token.split("=", 1)[0]
             if flag in opt_map:
                 explicit_keys.add(opt_map[flag])
+        # Explicit --runner on the CLI selects the runner backend and must
+        # prevent contextlift.yaml's runner.backend from populating --backend
+        # and silently overriding --runner.
+        if "runner" in explicit_keys:
+            explicit_keys.add("backend")
         apply_config_defaults(args, config, explicit_keys=explicit_keys)
         for action in relaxed:
             if getattr(args, action.dest, None) is None:

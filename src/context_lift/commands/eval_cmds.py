@@ -587,7 +587,15 @@ def _record_round_workspace_artifacts(
     from ..harness import QuestionResult, _report_from_results, save_report
     from ..io_atomic import atomic_write_text
     from ..round import REPEAT_MARKER
-    from ..workspace import SCHEMA_VERSION, arm_id as ws_arm_id, chmod_600, new_run_id, sha256_of_file, write_manifest
+    from ..workspace import (
+        SCHEMA_VERSION,
+        arm_id as ws_arm_id,
+        chmod_600,
+        db_input_record,
+        new_run_id,
+        sha256_of_file,
+        write_manifest,
+    )
 
     runs_dir = ws / "runs"
     arms_dir = ws / "arms"
@@ -705,12 +713,21 @@ def _record_round_workspace_artifacts(
     # Render context rules file for treatment attribution & index tracking.
     ctx_parts: list[str] = []
     if getattr(args, "spec", None):
-        spec_rules_dir = pathlib.Path(args.spec) / "rules"
-        if spec_rules_dir.is_dir():
-            for md in sorted(spec_rules_dir.glob("*.md")):
-                txt = md.read_text(encoding="utf-8").strip()
+        spec_root = pathlib.Path(args.spec)
+        domain = getattr(args, "domain", None)
+        if domain:
+            from ..lint import load_domain_rules
+            for _rule_name, body in load_domain_rules(spec_root, domain=domain):
+                txt = body.strip()
                 if txt:
                     ctx_parts.append(txt)
+        else:
+            spec_rules_dir = spec_root / "rules"
+            if spec_rules_dir.is_dir():
+                for md in sorted(spec_rules_dir.glob("*.md")):
+                    txt = md.read_text(encoding="utf-8").strip()
+                    if txt:
+                        ctx_parts.append(txt)
     if not ctx_parts and getattr(treatment, "system_instruction", ""):
         ctx_parts.append(treatment.system_instruction.strip())
     if not ctx_parts:
@@ -726,17 +743,7 @@ def _record_round_workspace_artifacts(
     ctx_sha = sha256_of_file(ctx_file)
 
     db_spec = str(getattr(args, "db", "") or "")
-    if db_spec.startswith("bq://"):
-        db_rec = {"path": db_spec, "sha256": None, "kind": "bigquery"}
-    elif db_spec and pathlib.Path(db_spec).is_file():
-        db_rec = {"path": db_spec, "sha256": sha256_of_file(db_spec), "bytes": pathlib.Path(db_spec).stat().st_size, "copy": None}
-    else:
-        from ..backends_db import parse_db_spec
-        parsed_path = parse_db_spec(db_spec).spec if db_spec else ""
-        if parsed_path and pathlib.Path(parsed_path).is_file():
-            db_rec = {"path": db_spec, "sha256": sha256_of_file(parsed_path), "bytes": pathlib.Path(parsed_path).stat().st_size, "copy": None}
-        else:
-            db_rec = {"path": db_spec, "sha256": None, "kind": "sqlite"}
+    db_rec = db_input_record(db_spec)
 
     runner_name = getattr(runner, "name", None) or getattr(args, "backend", None) or getattr(args, "runner", None) or "ca_api"
     runner_version = getattr(args, "runner_version", None)
@@ -1073,10 +1080,24 @@ def _cmd_round(args: argparse.Namespace) -> int:
     lint_report = None
     allow_lint = bool(getattr(args, "allow_lint_refusals", False))
     if args.spec and not getattr(args, "served", False) and not getattr(args, "catalog", False):
-        from ..lint import lint as _lint
+        from ..lint import lint as _lint, lint_with_db as _lint_with_db
         from ..round import lint_gate
         authored = _spec_for(args)
-        lint_report = _lint(authored, [g.gold_sql for g in golds])
+        # Sealed-holdout firewall: never pass reserved holdout gold SQL into
+        # lint coverage checks, so holdout queries never enter pre-round
+        # diagnostics.
+        holdout_id_set = set(holdout_ids)
+        curate_gold_sql = [g.gold_sql for g in golds if g.id not in holdout_id_set]
+        if getattr(args, "db", None):
+            try:
+                lint_report = _lint_with_db(authored, gold_sql=curate_gold_sql, db=args.db)
+            except (OSError, ValueError, RuntimeError, ModuleNotFoundError):
+                lint_report = _lint(authored, curate_gold_sql)
+                lint_report.skipped.append(
+                    "invalid enum literal: database could not be reached for pre-round check"
+                )
+        else:
+            lint_report = _lint(authored, curate_gold_sql)
         gates.append(lint_gate(lint_report, allow=allow_lint))
         if lint_report.refusals:
             print("")
@@ -1430,6 +1451,11 @@ def _cmd_round(args: argparse.Namespace) -> int:
             runner,
             golds,
         )
+    if result.verdict.word == "INVALID" and (
+        result.calls == 0
+        or any(g.name == "resolvable lift" and not g.passed for g in result.gates)
+    ):
+        return 2
     return 0
 
 

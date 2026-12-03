@@ -538,6 +538,7 @@ class _TermDef:
     defn_raw: str
     scope: str
     where: str
+    source: str = "rule"  # "rule" or "vocabulary"
 
 
 @dataclass(frozen=True)
@@ -548,6 +549,8 @@ class _FilterAssertion:
     polarity: int  # +1 required/included, -1 excluded/negated
     scope: str
     where: str
+    subject: str = ""
+    clause_idx: int = 0
 
 
 def _scope_of_rule(rule_name: str) -> str:
@@ -570,6 +573,414 @@ def _normalize_term_name(raw: str) -> str:
     return re.sub(r"\s+", " ", cleaned).lower()
 
 
+def _light_singular(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+_SUBJECT_GENERIC_WORDS = frozenset({
+    "a", "an", "the", "all", "any", "every", "each", "default", "standard",
+    "general", "global", "always", "never", "only", "must", "should",
+    "query", "queries", "report", "reports", "reporting", "metric", "metrics",
+    "rule", "rules", "row", "rows", "record", "records", "data", "table",
+    "tables", "value", "values", "filter", "filtering", "result", "results",
+    "calculation", "calculations", "computation", "computations",
+    "for", "of", "in", "on", "to", "with", "when", "computing", "calculating",
+    "querying", "measuring", "counting", "summing",
+})
+_CLAUSE_EXCLUSION_PREFIX = re.compile(
+    r"\b(?:exclude|excludes|excluding|omit|omits|omitting|ignore|ignores|"
+    r"ignoring|drop|drops|dropping|filter\s+out|do\s+not\s+include|"
+    r"never\s+include|not\s+include)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_CONTRAST_SPLIT = re.compile(
+    r",?\s+(?:whereas|while|however|but|except\s+for|except\s+when|"
+    r"rather\s+than|instead\s+of)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_AND_CLAUSE_SPLIT = re.compile(
+    r",\s+and\s+(?=(?:for|when|in|use|filter|require|exclude|include|set|"
+    r"only|always|never)\b|[A-Za-z][A-Za-z0-9 _\"'/-]{1,35}\s+"
+    r"(?:have|has|require|requires|use|uses|filter|filters|include|includes|"
+    r"exclude|excludes)\b)",
+    re.IGNORECASE,
+)
+_CLAUSE_PREFIX_SCOPE = re.compile(
+    r"^(?:for|when\s+(?:computing|calculating|querying|measuring|reporting)|"
+    r"to\s+(?:compute|calculate|measure|get)|in)\s+"
+    r"(?P<subj>[A-Za-z0-9 _\"'/-]{2,45}?)"
+    r"(?:,|\s+(?:use|filter|require|include|exclude|set|apply|keep|select|"
+    r"check|where|always|only|must|should)\b)",
+    re.IGNORECASE,
+)
+_CLAUSE_IMPERATIVE = re.compile(
+    r"^(?:always|never|only|default\s+to|filter|use|require|include|exclude|"
+    r"set|apply|restrict|limit|keep|select|where|omit|ignore|drop)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_TRAILING_SCOPE = re.compile(
+    r"(?:\s+for|\s+when\s+(?:computing|calculating|querying|measuring))\s+"
+    r"(?P<subj>[A-Za-z0-9 _\"'/-]{2,45}?)(?:[.,;]|$)",
+    re.IGNORECASE,
+)
+_CLAUSE_DECL_SUBJECT = re.compile(
+    r"^(?P<subj>[A-Za-z0-9 _\"'/-]{2,45}?)\s+"
+    r"(?:have|has|require|requires|use|uses|filter|filters|include|includes|"
+    r"exclude|excludes|must|should|need|needs|match|matches|equal|equals|are|is)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_PREDICATE_LABEL = re.compile(
+    r"\b(?:are|is|represent|represents|count\s+as|mean|means|denote|denotes)\s+"
+    r"(?P<subj>[A-Za-z0-9 _\"'/-]{2,40}?)(?:[.,;]|$)",
+    re.IGNORECASE,
+)
+_PROSE_INCLUDE_PHRASE = re.compile(
+    r"\b(?:include|includes|including)\s+([^.,;()]+)",
+    re.IGNORECASE,
+)
+_PROSE_EXCLUDE_PHRASE = re.compile(
+    r"\b(?:exclude|excludes|excluding|without|omit|omits|omitting|"
+    r"neither|except(?:\s+for)?)\s+([^.,;()]+)",
+    re.IGNORECASE,
+)
+_PROSE_WITH_PHRASE = re.compile(r"\bwith\s+([a-z][a-z0-9_-]{2,25})\b", re.IGNORECASE)
+_PROSE_WITHOUT_PHRASE = re.compile(r"\bwithout\s+([a-z][a-z0-9_-]{2,25})\b", re.IGNORECASE)
+_PROSE_POLARITY_STOP = frozenset({
+    "a", "an", "the", "all", "any", "of", "in", "on", "at", "to", "for", "by",
+    "from", "with", "and", "or", "nor", "that", "which", "are", "is", "be",
+    "only", "also", "other", "order", "orders", "item", "items", "row", "rows",
+    "record", "records", "account", "accounts", "customer", "customers",
+    "line", "lines", "entry", "entries", "value", "values", "data",
+})
+_PAREN_PREDICATE_HINT = re.compile(
+    r"(?:=|!=|<>|\bIN\s*\(|\binclude|\bexclude|\bwhereas\b|\bwhile\b)",
+    re.IGNORECASE,
+)
+
+
+def _split_clauses(text: str) -> list[str]:
+    """Split a multi-clause bullet into independent clauses outside quotes/backticks.
+
+    Preserves dotted identifiers (`orders.status`), decimal numbers (`0.75`),
+    and SQL `IN (...)` expressions while separating semicolon clauses, separate
+    sentences, contrast clauses (`whereas`/`while`/`but`), and commentary
+    parentheticals that carry their own filter predicates.
+    """
+    if not text or not text.strip():
+        return []
+
+    # Step 1: extract commentary parentheticals that contain their own predicate,
+    # leaving SQL function calls (`SUM(...)`) and `IN (...)` intact.
+    raw_segments: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            buf.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if in_bt:
+            buf.append(ch)
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`":
+            in_bt = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            prefix = "".join(buf)
+            is_sql_paren = bool(
+                re.search(r"(?:\bIN|\bNOT\s+IN|[A-Za-z0-9_])\s*$", prefix, re.IGNORECASE)
+                and not re.search(r"\b(?:and|or|where|with|for|of|in|on|to|is|are|have|has|use|filter)\s+$", prefix, re.IGNORECASE)
+            )
+            # Find matching ')'
+            depth = 1
+            j = i + 1
+            p_sq = p_dq = p_bt = False
+            while j < n and depth > 0:
+                c2 = text[j]
+                if p_sq:
+                    if c2 == "'":
+                        p_sq = False
+                elif p_dq:
+                    if c2 == '"':
+                        p_dq = False
+                elif p_bt:
+                    if c2 == "`":
+                        p_bt = False
+                else:
+                    if c2 == "'":
+                        p_sq = True
+                    elif c2 == '"':
+                        p_dq = True
+                    elif c2 == "`":
+                        p_bt = True
+                    elif c2 == "(":
+                        depth += 1
+                    elif c2 == ")":
+                        depth -= 1
+                j += 1
+            inner = text[i + 1 : j - 1].strip() if depth == 0 else ""
+            if depth == 0 and not is_sql_paren and inner and _PAREN_PREDICATE_HINT.search(inner):
+                if "".join(buf).strip():
+                    raw_segments.append("".join(buf).strip())
+                buf = []
+                raw_segments.append(inner)
+                i = j
+                continue
+        if ch == ";":
+            if "".join(buf).strip():
+                raw_segments.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        if ch == "." and i + 1 < n and text[i + 1].isspace():
+            if "".join(buf).strip():
+                raw_segments.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if "".join(buf).strip():
+        raw_segments.append("".join(buf).strip())
+
+    # Step 2: split each segment on contrast conjunctions and clause-level
+    # ", and ..." boundaries outside quotes/backticks.
+    clauses: list[str] = []
+    for seg in raw_segments:
+        masked = list(seg)
+        s_sq = s_dq = s_bt = False
+        for idx, ch in enumerate(seg):
+            if s_sq:
+                masked[idx] = " "
+                if ch == "'":
+                    s_sq = False
+            elif s_dq:
+                masked[idx] = " "
+                if ch == '"':
+                    s_dq = False
+            elif s_bt:
+                masked[idx] = " "
+                if ch == "`":
+                    s_bt = False
+            elif ch == "'":
+                s_sq = True
+                masked[idx] = " "
+            elif ch == '"':
+                s_dq = True
+                masked[idx] = " "
+            elif ch == "`":
+                s_bt = True
+                masked[idx] = " "
+        masked_str = "".join(masked)
+        split_spans = sorted(
+            [(m.start(), m.end()) for m in _CLAUSE_CONTRAST_SPLIT.finditer(masked_str)]
+            + [(m.start(), m.end()) for m in _CLAUSE_AND_CLAUSE_SPLIT.finditer(masked_str)]
+        )
+        last = 0
+        for start, end in split_spans:
+            if start < last:
+                continue
+            part = seg[last:start].strip(" ,.;")
+            if part:
+                clauses.append(part)
+            last = end
+        tail = seg[last:].strip(" ,.;")
+        if tail:
+            clauses.append(tail)
+    return clauses
+
+
+def _normalize_subject(raw: str, col_key: str = "") -> str:
+    cleaned = re.sub(r"^\s*rule\s+\d+\s*:?\s*", "", raw or "", flags=re.IGNORECASE)
+    cleaned = re.sub(r"[^a-z0-9_]+", " ", cleaned.lower()).strip()
+    if not cleaned:
+        return ""
+    tokens = [
+        _light_singular(tok)
+        for tok in cleaned.split()
+        if tok not in _SUBJECT_GENERIC_WORDS and not tok.isdigit()
+    ]
+    norm = " ".join(tokens)
+    if not norm:
+        return ""
+    if col_key and not col_key.startswith("rule:"):
+        parts = [_light_singular(p) for p in col_key.lower().split(".") if p]
+        if norm in parts:
+            return ""
+    return norm
+
+
+def _extract_clause_subject(clause: str, col_key: str = "") -> str:
+    stripped = re.sub(r"^\s*rule\s+\d+\s*:?\s*", "", clause.strip(), flags=re.IGNORECASE)
+    if not stripped:
+        return ""
+    # Explicit term definition at clause start
+    term_def = _extract_term_def_from_bullet(stripped, "org", "")
+    if term_def is not None:
+        return _normalize_subject(term_def.term_display, col_key)
+    # Scoped prefix: "For actuals, filter ...", "When computing revenue, ..."
+    pref = _CLAUSE_PREFIX_SCOPE.match(stripped)
+    if pref:
+        return _normalize_subject(pref.group("subj"), col_key)
+    # Blanket/imperative rule: check optional trailing scope ("for actuals"), else global ""
+    if _CLAUSE_IMPERATIVE.match(stripped):
+        trail = _CLAUSE_TRAILING_SCOPE.search(stripped)
+        if trail:
+            return _normalize_subject(trail.group("subj"), col_key)
+        return ""
+    # Direct SQL predicate at clause start ("status = 'AVG_MTH' ...")
+    if col_key and not col_key.startswith("rule:"):
+        bare_col = col_key.rsplit(".", 1)[-1]
+        if re.match(
+            rf"^`?(?:{re.escape(col_key)}|{re.escape(bare_col)})`?\b",
+            stripped,
+            re.IGNORECASE,
+        ):
+            trail = _CLAUSE_TRAILING_SCOPE.search(stripped)
+            if trail:
+                return _normalize_subject(trail.group("subj"), col_key)
+            return ""
+    # Declarative subject before verb ("Enterprise customers have ...")
+    decl = _CLAUSE_DECL_SUBJECT.match(stripped)
+    if decl:
+        subj = _normalize_subject(decl.group("subj"), col_key)
+        if subj:
+            return subj
+    # Predicate-first descriptive clause ("rows with status != 'Complete' are unfulfilled")
+    label = _CLAUSE_PREDICATE_LABEL.search(stripped)
+    if label:
+        subj = _normalize_subject(label.group("subj"), col_key)
+        if subj:
+            return subj
+    return ""
+
+
+def _subjects_overlap(subj_a: str, subj_b: str) -> bool:
+    if not subj_a or not subj_b:
+        return True
+    return subj_a == subj_b
+
+
+def _prose_polarity_targets(text: str) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Extract (included_terms, excluded_terms, with_terms, without_terms) from prose."""
+    def _tokens(fragment: str) -> set[str]:
+        norm = re.sub(r"[^a-z0-9_]+", " ", fragment.lower()).strip()
+        return {
+            _light_singular(t)
+            for t in norm.split()
+            if len(t) > 2 and t not in _PROSE_POLARITY_STOP
+        }
+
+    included: set[str] = set()
+    excluded: set[str] = set()
+    with_terms: set[str] = set()
+    without_terms: set[str] = set()
+    for match in _PROSE_INCLUDE_PHRASE.finditer(text):
+        included |= _tokens(match.group(1))
+    for match in _PROSE_EXCLUDE_PHRASE.finditer(text):
+        excluded |= _tokens(match.group(1))
+    for match in _PROSE_WITH_PHRASE.finditer(text):
+        with_terms |= _tokens(match.group(1))
+    for match in _PROSE_WITHOUT_PHRASE.finditer(text):
+        without_terms |= _tokens(match.group(1))
+    return included, excluded, with_terms, without_terms
+
+
+def _definitions_contradict(defn_a: str, defn_b: str) -> bool:
+    """True when two definitions for the same term carry explicit contradictions."""
+    clean_a = _strip_term_suffixes(defn_a)
+    clean_b = _strip_term_suffixes(defn_b)
+
+    # 1. Explicit SQL filter polarity or same-column literal contradictions
+    filters_a = _extract_filter_assertions(clean_a, "org", "a")
+    filters_b = _extract_filter_assertions(clean_b, "org", "b")
+
+    def _same_col(col_a: str, col_b: str) -> bool:
+        if col_a == col_b:
+            return True
+        if col_a.startswith("rule:") or col_b.startswith("rule:"):
+            return False
+        tbl_a, _, name_a = col_a.rpartition(".")
+        tbl_b, _, name_b = col_b.rpartition(".")
+        if name_a != name_b:
+            return False
+        return not (tbl_a and tbl_b and tbl_a != tbl_b)
+
+    for fa in filters_a:
+        for fb in filters_b:
+            if not _same_col(fa.col_key, fb.col_key):
+                continue
+            if fa.literal == fb.literal and fa.polarity != fb.polarity:
+                return True
+
+    # Group positive column constraints by clause for each side
+    pos_a: dict[tuple[str, int], set[str]] = {}
+    for fa in filters_a:
+        if fa.polarity > 0 and not fa.col_key.startswith("rule:"):
+            pos_a.setdefault((fa.col_key, fa.clause_idx), set()).add(fa.literal)
+    pos_b: dict[tuple[str, int], set[str]] = {}
+    for fb in filters_b:
+        if fb.polarity > 0 and not fb.col_key.startswith("rule:"):
+            pos_b.setdefault((fb.col_key, fb.clause_idx), set()).add(fb.literal)
+    for (col_a, _ca), lits_a in pos_a.items():
+        for (col_b, _cb), lits_b in pos_b.items():
+            if _same_col(col_a, col_b) and lits_a.isdisjoint(lits_b):
+                return True
+
+    # 2. Prose include-vs-exclude / with-vs-without inversion
+    inc_a, exc_a, with_a, without_a = _prose_polarity_targets(clean_a)
+    inc_b, exc_b, with_b, without_b = _prose_polarity_targets(clean_b)
+    if (inc_a & exc_b) or (inc_b & exc_a) or (with_a & without_b) or (with_b & without_a):
+        return True
+
+    # 3. Conflicting numeric thresholds when both carry numbers and neither refines the other
+    nums_a = set(re.findall(r"\b\d+(?:\.\d+)?\b", clean_a))
+    nums_b = set(re.findall(r"\b\d+(?:\.\d+)?\b", clean_b))
+    if nums_a and nums_b and not (nums_a <= nums_b or nums_b <= nums_a):
+        return True
+
+    # 4. Disjoint bare quoted literals when neither side had column-qualified SQL assertions
+    if not filters_a and not filters_b:
+        quoted_a = {m.lower() for m in _SINGLE_QUOTED.findall(clean_a)}
+        quoted_b = {m.lower() for m in _SINGLE_QUOTED.findall(clean_b)}
+        if quoted_a and quoted_b and quoted_a.isdisjoint(quoted_b):
+            return True
+
+    return False
+
+
 def _definition_signature(defn: str) -> tuple[str, set[str], set[str]]:
     clean = _strip_term_suffixes(defn)
     norm = re.sub(r"[^a-z0-9_]+", " ", clean.lower()).strip()
@@ -582,10 +993,19 @@ def _definition_signature(defn: str) -> tuple[str, set[str], set[str]]:
     return norm, tokens, numbers | quoted
 
 
-def _definitions_agree(defn_a: str, defn_b: str) -> bool:
+def _definitions_agree(
+    defn_a: str,
+    defn_b: str,
+    *,
+    allow_refinement: bool = False,
+) -> bool:
+    if _definitions_contradict(defn_a, defn_b):
+        return False
     norm_a, tokens_a, anchors_a = _definition_signature(defn_a)
     norm_b, tokens_b, anchors_b = _definition_signature(defn_b)
     if norm_a == norm_b:
+        return True
+    if allow_refinement:
         return True
     if anchors_a != anchors_b:
         return False
@@ -618,59 +1038,83 @@ def _extract_term_def_from_bullet(
             defn_raw=defn,
             scope=scope,
             where=where,
+            source="rule",
         )
     return None
 
 
 def _extract_filter_assertions(
-    text: str, scope: str, where: str
+    text: str,
+    scope: str,
+    where: str,
+    *,
+    default_subject: str = "",
 ) -> list[_FilterAssertion]:
     found: list[_FilterAssertion] = []
-    for match in _EQ_LITERAL.finditer(text):
-        ref = (match.group(1) or match.group(2) or "").strip()
-        op = match.group(3)
-        lit = match.group(4)
-        if not ref or ref.lower() in _LITERAL_STOP_REFS:
-            continue
-        polarity = 1 if op == "=" else -1
-        found.append(_FilterAssertion(
-            col_key=ref.lower(),
-            col_display=ref,
-            literal=lit,
-            polarity=polarity,
-            scope=scope,
-            where=where,
-        ))
-    for match in _IN_LITERAL.finditer(text):
-        ref = (match.group(1) or match.group(2) or "").strip()
-        negated = bool(match.group(3))
-        body = match.group(4)
-        if not ref or ref.lower() in _LITERAL_STOP_REFS:
-            continue
-        for lit in _SINGLE_QUOTED.findall(body):
+    clauses = _split_clauses(text)
+    for clause_idx, clause in enumerate(clauses):
+        seen_in_clause: set[tuple[str, str, int]] = set()
+
+        def _polarity_for(prefix: str, base: int) -> int:
+            return -base if _CLAUSE_EXCLUSION_PREFIX.search(prefix) else base
+
+        def _record(ref: str, literal: str, polarity: int) -> None:
+            col_key = ref.lower()
+            if not col_key or col_key in _LITERAL_STOP_REFS:
+                return
+            key = (col_key, literal, polarity)
+            if key in seen_in_clause:
+                return
+            seen_in_clause.add(key)
+            subj = _extract_clause_subject(clause, col_key) or _normalize_subject(default_subject, col_key)
             found.append(_FilterAssertion(
-                col_key=ref.lower(),
+                col_key=col_key,
                 col_display=ref,
-                literal=lit,
-                polarity=-1 if negated else 1,
-                scope=scope,
-                where=where,
-            ))
-    ie = _INCLUDE_EXCLUDE.match(text.strip())
-    if ie:
-        subj = _normalize_term_name(ie.group("subject"))
-        verb = ie.group("verb").lower()
-        target = _normalize_term_name(ie.group("target"))
-        if subj and target and subj not in _DEF_STOP_TERMS:
-            polarity = -1 if verb.startswith("exclude") else 1
-            found.append(_FilterAssertion(
-                col_key=f"rule:{subj}",
-                col_display=ie.group("subject").strip(),
-                literal=target,
+                literal=literal,
                 polarity=polarity,
                 scope=scope,
                 where=where,
+                subject=subj,
+                clause_idx=clause_idx,
             ))
+
+        for match in _EQ_LITERAL.finditer(clause):
+            ref = (match.group(1) or match.group(2) or "").strip()
+            op = match.group(3)
+            lit = match.group(4)
+            base_pol = 1 if op == "=" else -1
+            pol = _polarity_for(clause[: match.start()], base_pol)
+            _record(ref, lit, pol)
+        for match in _IN_LITERAL.finditer(clause):
+            ref = (match.group(1) or match.group(2) or "").strip()
+            negated = bool(match.group(3))
+            body = match.group(4)
+            base_pol = -1 if negated else 1
+            pol = _polarity_for(clause[: match.start()], base_pol)
+            for lit in _SINGLE_QUOTED.findall(body):
+                _record(ref, lit, pol)
+        for match in _PROSE_LITERAL.finditer(clause):
+            ref = (match.group(1) or match.group(2) or "").strip()
+            lit = match.group(3)
+            pol = _polarity_for(clause[: match.start()], 1)
+            _record(ref, lit, pol)
+        ie = _INCLUDE_EXCLUDE.match(clause.strip())
+        if ie:
+            subj = _normalize_term_name(ie.group("subject"))
+            verb = ie.group("verb").lower()
+            target = _normalize_term_name(ie.group("target"))
+            if subj and target and subj not in _DEF_STOP_TERMS:
+                polarity = -1 if verb.startswith("exclude") else 1
+                found.append(_FilterAssertion(
+                    col_key=f"rule:{subj}",
+                    col_display=ie.group("subject").strip(),
+                    literal=target,
+                    polarity=polarity,
+                    scope=scope,
+                    where=where,
+                    subject=_normalize_subject(subj),
+                    clause_idx=clause_idx,
+                ))
     return found
 
 
@@ -689,14 +1133,44 @@ def _collect_spec_definitions(spec) -> tuple[list[_TermDef], list[_FilterAsserti
         defn = getattr(term, "definition", "").strip()
         tier = (getattr(term, "tier", "") or "org").strip() or "org"
         if name and defn:
+            where = f"vocabulary:{tier}/{name}"
             defs.append(_TermDef(
                 term_norm=_normalize_term_name(name),
                 term_display=name,
                 defn_raw=defn,
                 scope=tier,
-                where=f"vocabulary:{tier}/{name}",
+                where=where,
+                source="vocabulary",
+            ))
+            filters.extend(_extract_filter_assertions(
+                _strip_term_suffixes(defn),
+                tier,
+                where,
+                default_subject=name,
             ))
     return defs, filters
+
+
+def _canonical_filter_col(
+    col_key: str,
+    owners: dict[str, set[str]],
+    table_map: dict[str, list[tuple[str, set[str]]]],
+) -> str:
+    """Resolve unambiguous bare/short column refs to a canonical table.column key."""
+    if col_key.startswith("rule:"):
+        return col_key
+    if "." in col_key:
+        qual, col = col_key.rsplit(".", 1)
+        matches = table_map.get(qual, [])
+        carrying = [tbl.lower() for tbl, cols in matches if col in cols]
+        if len(carrying) == 1:
+            return f"{carrying[0]}.{col}"
+        return col_key
+    tbls = owners.get(col_key, set())
+    if len(tbls) == 1:
+        only_tbl = next(iter(tbls)).lower()
+        return f"{only_tbl}.{col_key}"
+    return col_key
 
 
 def detect_conflicts(spec) -> list[Finding]:
@@ -704,14 +1178,18 @@ def detect_conflicts(spec) -> list[Finding]:
 
     Severity rules:
     - Same-scope term definition conflict or opposite filter polarity -> REFUSE
+    - Same-scope contradicting positive literal assertions on the same column -> REFUSE
     - Two peer domains loaded together defining the same term differently -> REFUSE
     - Sibling domains on disk defining the same term differently (when not
       simultaneously loaded in the same arm) -> WARN for Conflict Radar visibility
     """
     findings: list[Finding] = []
     defs, filters = _collect_spec_definitions(spec)
+    owners = _columns_in_arm(spec)
+    table_map = _tables_in_arm(spec)
 
     # 1. Same-scope term contradictions (hard REFUSE)
+    reported_where_pairs: set[frozenset[str]] = set()
     by_scope_term: dict[tuple[str, str], list[_TermDef]] = {}
     for item in defs:
         by_scope_term.setdefault((item.scope, item.term_norm), []).append(item)
@@ -719,40 +1197,124 @@ def detect_conflicts(spec) -> list[Finding]:
     for (scope, _term_norm), group in sorted(by_scope_term.items()):
         if len(group) < 2:
             continue
-        first = group[0]
-        for other in group[1:]:
-            if not _definitions_agree(first.defn_raw, other.defn_raw):
-                findings.append(Finding(
-                    "conflicting rule",
-                    REFUSE,
-                    f"{first.where} vs {other.where}",
-                    f"in scope '{scope}', term '{first.term_display}' has conflicting "
-                    f"definitions: {first.defn_raw!r} vs {other.defn_raw!r}.",
-                    basis="2 conflicting definitions for the same term in one prompt; "
-                          "contradictory rules cause non-deterministic SQL across repetitions",
-                ))
+        reported = False
+        for i, first in enumerate(group):
+            for other in group[i + 1 :]:
+                # Same-scope vocabulary entry refining/summarizing a rule bullet
+                # is allowed as long as it does not invert polarity or conflict
+                # on explicit filters/numbers.
+                allow_refinement = first.source != other.source
+                if not _definitions_agree(
+                    first.defn_raw,
+                    other.defn_raw,
+                    allow_refinement=allow_refinement,
+                ):
+                    reported_where_pairs.add(frozenset({first.where, other.where}))
+                    findings.append(Finding(
+                        "conflicting rule",
+                        REFUSE,
+                        f"{first.where} vs {other.where}",
+                        f"in scope '{scope}', term '{first.term_display}' has conflicting "
+                        f"definitions: {first.defn_raw!r} vs {other.defn_raw!r}.",
+                        basis="2 conflicting definitions for the same term in one prompt; "
+                              "contradictory rules cause non-deterministic SQL across repetitions",
+                    ))
+                    reported = True
+                    break
+            if reported:
                 break
 
-    # 2. Same-scope filter polarity contradictions (hard REFUSE)
+    # 2a. Same-scope filter polarity contradictions (hard REFUSE)
+    # Multi-clause bullets are separated per clause, and assertions from the
+    # same line never self-contradict (file:11 vs file:11).
     by_scope_pred: dict[tuple[str, str, str], list[_FilterAssertion]] = {}
     for assertion in filters:
-        key = (assertion.scope, assertion.col_key, assertion.literal)
+        canon_col = _canonical_filter_col(assertion.col_key, owners, table_map)
+        key = (assertion.scope, canon_col, assertion.literal)
         by_scope_pred.setdefault(key, []).append(assertion)
 
     for (scope, _col_key, literal), group in sorted(by_scope_pred.items()):
         positives = [a for a in group if a.polarity > 0]
         negatives = [a for a in group if a.polarity < 0]
         if positives and negatives:
-            pos, neg = positives[0], negatives[0]
-            findings.append(Finding(
-                "conflicting rule",
-                REFUSE,
-                f"{pos.where} vs {neg.where}",
-                f"in scope '{scope}', contradictory filter on {pos.col_display} for "
-                f"'{literal}': {pos.where} requires it while {neg.where} excludes it.",
-                basis="2 contradictory constraints in the same scope produce 0-row "
-                      "queries or unpredictable arm behavior",
-            ))
+            conflict_pair = None
+            for pos in positives:
+                for neg in negatives:
+                    if pos.where == neg.where:
+                        continue
+                    if frozenset({pos.where, neg.where}) in reported_where_pairs:
+                        continue
+                    if _subjects_overlap(pos.subject, neg.subject):
+                        conflict_pair = (pos, neg)
+                        break
+                if conflict_pair is not None:
+                    break
+            if conflict_pair is not None:
+                pos, neg = conflict_pair
+                reported_where_pairs.add(frozenset({pos.where, neg.where}))
+                findings.append(Finding(
+                    "conflicting rule",
+                    REFUSE,
+                    f"{pos.where} vs {neg.where}",
+                    f"in scope '{scope}', contradictory filter on {pos.col_display} for "
+                    f"'{literal}': {pos.where} requires it while {neg.where} excludes it.",
+                    basis="2 contradictory constraints in the same scope produce 0-row "
+                          "queries or unpredictable arm behavior",
+                ))
+
+    # 2b. Same-scope contradicting positive literal assertions on the same column
+    # (for example, status = 'AVG_MTH' vs status = 'BUDGET' for the same metric/scope).
+    clause_constraints: dict[tuple[str, str, str, int], dict] = {}
+    for assertion in filters:
+        if assertion.polarity <= 0 or assertion.col_key.startswith("rule:"):
+            continue
+        canon_col = _canonical_filter_col(assertion.col_key, owners, table_map)
+        ckey = (assertion.scope, canon_col, assertion.where, assertion.clause_idx)
+        slot = clause_constraints.setdefault(ckey, {
+            "scope": assertion.scope,
+            "canon_col": canon_col,
+            "col_display": assertion.col_display,
+            "where": assertion.where,
+            "subject": assertion.subject,
+            "literals": set(),
+        })
+        slot["literals"].add(assertion.literal)
+        if not slot["subject"] and assertion.subject:
+            slot["subject"] = assertion.subject
+
+    by_scope_col: dict[tuple[str, str], list[dict]] = {}
+    for slot in clause_constraints.values():
+        by_scope_col.setdefault((slot["scope"], slot["canon_col"]), []).append(slot)
+
+    for (scope, _canon_col), constraints in sorted(by_scope_col.items()):
+        if len(constraints) < 2:
+            continue
+        reported_col = False
+        for i, first_c in enumerate(constraints):
+            for other_c in constraints[i + 1 :]:
+                if first_c["where"] == other_c["where"]:
+                    continue
+                if frozenset({first_c["where"], other_c["where"]}) in reported_where_pairs:
+                    continue
+                if not _subjects_overlap(first_c["subject"], other_c["subject"]):
+                    continue
+                if first_c["literals"].isdisjoint(other_c["literals"]):
+                    reported_where_pairs.add(frozenset({first_c["where"], other_c["where"]}))
+                    lit_a = ", ".join(repr(v) for v in sorted(first_c["literals"]))
+                    lit_b = ", ".join(repr(v) for v in sorted(other_c["literals"]))
+                    findings.append(Finding(
+                        "conflicting rule",
+                        REFUSE,
+                        f"{first_c['where']} vs {other_c['where']}",
+                        f"in scope '{scope}', contradictory filter on {first_c['col_display']}: "
+                        f"{first_c['where']} requires {lit_a} while {other_c['where']} requires {lit_b}.",
+                        basis="2 contradictory column literal constraints in the same scope "
+                              "produce 0-row queries or unpredictable arm behavior",
+                    ))
+                    reported_col = True
+                    break
+            if reported_col:
+                break
 
     # 3. Unscoped multi-domain collisions among actively loaded peer domains (hard REFUSE)
     loaded_domains = set(getattr(spec, "_loaded_domains", ()) or ())
@@ -1278,8 +1840,10 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
                 "no identifier", WARN, where,
                 f'"{text[:70]}" names no table or column, so it can be '
                 "measured as part of a class but never credited or blamed.",
-                basis="the rules class measured +12.2 points while 0 of 15 "
-                      "lines were attributable, on the same round"))
+                basis="hand-written rules measured +20.0 points held out "
+                      "(p = 0.0312, docs/WALKTHROUGH.md) while 14 of 15 rule "
+                      "lines named no table or column and could not be "
+                      "attributed individually"))
 
     report.findings.extend(detect_conflicts(spec))
 
@@ -1288,10 +1852,12 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
             "examples without routing", REFUSE, f"{spec.root}/examples",
             f"{len(spec.examples)} worked example(s) ship with every question. "
             "Route them per question, or do not ship them.",
-            basis="-24.3 points [-34.8, -13.9] measured by leave-one-class-out "
-                  "on 74 questions: 66% without the bank against 42% with it. "
-                  "About 1 question in 3 matched an example; the rest carried "
-                  "9 KB of SQL answering something else"))
+            basis="per-question routed worked examples measured +6.9 points on "
+                  "the 596-question BEAVER holdout (p < 0.0001, "
+                  "docs/CASE_STUDY.md) and +10.1 points per question on the "
+                  "69-question seed-77 holdout; shipping an unrouted bank "
+                  "attaches unrelated SQL to every prompt, which degrades LLM "
+                  "reasoning (Shi et al., ICML 2023; Chroma Research, 2025)"))
     return report
 
 
@@ -1300,8 +1866,8 @@ def _routing_declared(spec) -> bool:
 
     A marker file rather than inference: whether examples are routed is a
     fact about how the round is run, and a linter must not guess it. Absent
-    the marker the check refuses, because shipping a bank to every question
-    is the measured default and it cost 24 points.
+    the marker the check refuses, because shipping an unrouted bank attaches
+    unrelated SQL to every question instead of routing relevant examples.
     """
     return (spec.root / "examples" / "ROUTED").exists() or \
            (spec.root / "routing.yaml").exists()

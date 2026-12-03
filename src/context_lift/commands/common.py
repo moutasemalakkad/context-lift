@@ -2191,13 +2191,52 @@ def _progress_printer(stage: str, usd=None, heartbeat_extra=None):
     return say
 
 
+def _workspace_split_files(
+    workspace: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path, str] | None:
+    """Locate pre-existing split id files recorded in a workspace."""
+    root_c, root_h = workspace / "curate_ids.txt", workspace / "holdout_ids.txt"
+    if root_c.is_file() and root_h.is_file():
+        return root_c, root_h, f"workspace ({root_c.name} and {root_h.name})"
+    runs_dir = workspace / "runs"
+    if runs_dir.is_dir():
+        manifests: list[tuple[str, pathlib.Path, dict]] = []
+        for mp in runs_dir.glob("*/manifest.json"):
+            try:
+                m = json.loads(mp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if m.get("command") == "split" and m.get("exit_code") == 0:
+                manifests.append((str(m.get("started_at") or mp.parent.name), mp.parent, m))
+        for _ts, run_dir, m in sorted(manifests, reverse=True):
+            outputs = m.get("outputs") or {}
+            c_recs = outputs.get("out_curate") or []
+            h_recs = outputs.get("out_holdout") or []
+            if isinstance(c_recs, dict):
+                c_recs = [c_recs]
+            if isinstance(h_recs, dict):
+                h_recs = [h_recs]
+            if not (c_recs and h_recs):
+                continue
+            c_rec, h_rec = c_recs[0], h_recs[0]
+            c_path = (run_dir / c_rec["copy"]) if c_rec.get("copy") else pathlib.Path(c_rec.get("path") or "")
+            h_path = (run_dir / h_rec["copy"]) if h_rec.get("copy") else pathlib.Path(h_rec.get("path") or "")
+            if c_path.is_file() and h_path.is_file():
+                return c_path, h_path, f"workspace split run {m.get('run_id', run_dir.name)}"
+    arms_c = workspace / "arms" / "curate_ids.txt"
+    arms_h = workspace / "arms" / "holdout_ids.txt"
+    if arms_c.is_file() and arms_h.is_file():
+        return arms_c, arms_h, "workspace arms/ (curate_ids.txt and holdout_ids.txt)"
+    return None
+
+
 def _split_from_files(args: argparse.Namespace) -> tuple[list[str], list[str]] | None:
     """The split `contextlift split` wrote, if it can be found.
 
-    Looked for beside `--golds`, because that is where `split` puts it, and
-    a step whose output nothing reads is a step people stop running. Printed
-    either way: silently using a file somebody forgot about is as bad as
-    silently ignoring one.
+    Looked for beside `--golds` and in `--workspace` (workspace root, recorded
+    split run manifests, or `arms/`), because a step whose output nothing reads
+    is a step people stop running. Printed either way: silently using a file
+    somebody forgot about is as bad as silently ignoring one.
     """
     given_c = getattr(args, "curate_ids", None)
     given_h = getattr(args, "holdout_ids", None)
@@ -2208,17 +2247,25 @@ def _split_from_files(args: argparse.Namespace) -> tuple[list[str], list[str]] |
         curate, holdout = pathlib.Path(given_c), pathlib.Path(given_h)
         _require_file(str(curate), "the working ids (--curate-ids)")
         _require_file(str(holdout), "the reserved ids (--holdout-ids)")
+        source_desc = f"{curate.name} and {holdout.name}"
     else:
         beside = pathlib.Path(args.golds).parent
         curate, holdout = beside / "curate_ids.txt", beside / "holdout_ids.txt"
-        if not (curate.is_file() and holdout.is_file()):
-            print(f"  no split files beside {args.golds}, so the round makes "
-                  f"its own from --holdout-share and --seed. Run `split` first "
-                  "if you built worked examples from one half")
-            return None
-    ids = ([l.strip() for l in curate.read_text().splitlines() if l.strip()],
-           [l.strip() for l in holdout.read_text().splitlines() if l.strip()])
-    print(f"  split read from {curate.name} and {holdout.name}: "
+        if curate.is_file() and holdout.is_file():
+            source_desc = f"{curate.name} and {holdout.name}"
+        else:
+            ws = getattr(args, "workspace", None)
+            ws_found = _workspace_split_files(pathlib.Path(ws)) if ws else None
+            if ws_found is not None:
+                curate, holdout, source_desc = ws_found
+            else:
+                print(f"  no split files beside {args.golds}, so the round makes "
+                      f"its own from --holdout-share and --seed. Run `split` first "
+                      "if you built worked examples from one half")
+                return None
+    ids = ([l.strip() for l in curate.read_text(encoding="utf-8").splitlines() if l.strip()],
+           [l.strip() for l in holdout.read_text(encoding="utf-8").splitlines() if l.strip()])
+    print(f"  split read from {source_desc}: "
           f"{len(ids[0])} working, {len(ids[1])} reserved")
     return ids
 

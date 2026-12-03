@@ -304,16 +304,16 @@ def test_score_judge_enforces_budget_and_allow_rows_opt_in(tmp_path, monkeypatch
 def test_offline_csv_round_runs_without_tty_or_yes_or_budget(tmp_path, capsys):
     db = _seed_db(tmp_path)
     spec = _make_spec(tmp_path)
-    golds = _make_golds(tmp_path, n=10)
+    golds = _make_golds(tmp_path, n=22)
     ctrl = _write_csv(
         tmp_path / "ctrl.csv",
         ["id", "pred_sql"],
-        [(f"q{i:02d}", f"SELECT SUM(amount) + {i} AS total FROM orders") for i in range(10)],
+        [(f"q{i:02d}", f"SELECT SUM(amount) + {i} AS total FROM orders") for i in range(22)],
     )
     treat = _write_csv(
         tmp_path / "treat.csv",
         ["id", "pred_sql"],
-        [(f"q{i:02d}", f"SELECT SUM(amount) + {i} AS total FROM orders") for i in range(10)],
+        [(f"q{i:02d}", f"SELECT SUM(amount) + {i} AS total FROM orders") for i in range(22)],
     )
     ws = tmp_path / "ws"
     code = main([
@@ -445,7 +445,7 @@ def test_round_default_workspace_ledger_resolves_split_and_never_burns_on_prefli
         "--predictions-control", ctrl, "--predictions-treatment", treat,
         "--target-lift", "5.0",
     ])
-    assert code_invalid == 0
+    assert code_invalid == 2
     assert "INVALID" in capsys.readouterr().out
     assert not (ws_preflight / "holdout_ledger.json").exists(), (
         "0-call pre-flight gate failure must never burn the holdout ledger"

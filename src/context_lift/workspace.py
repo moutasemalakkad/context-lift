@@ -362,6 +362,51 @@ def new_run_id(runs_dir: pathlib.Path, command: str,
     return candidate
 
 
+def _resolve_db_spec(db_spec: str) -> tuple[str, str | None]:
+    """Resolve a `--db` value via `parse_db_spec` into `(kind, local_file_path)`."""
+    from .backends_db import parse_db_spec
+
+    if not db_spec:
+        return "sqlite", None
+    try:
+        parsed = parse_db_spec(db_spec)
+    except ValueError:
+        if db_spec.startswith("bq://"):
+            return "bigquery", None
+        return "sqlite", db_spec
+    if parsed.kind == "bigquery":
+        return "bigquery", None
+    raw_path = parsed.spec
+    if parsed.kind == "duckdb" and raw_path.startswith("duckdb://"):
+        raw_path = raw_path[len("duckdb://"):]
+        while raw_path.startswith("//"):
+            raw_path = raw_path[1:]
+    if not raw_path or raw_path == ":memory:":
+        return parsed.kind, None
+    return parsed.kind, raw_path
+
+
+def db_input_record(db_spec: str) -> dict:
+    """Build an `inputs['db']` manifest record resolving URIs via `parse_db_spec`."""
+    kind, local_path = _resolve_db_spec(db_spec)
+    if kind == "bigquery":
+        return {"path": db_spec, "sha256": None, "kind": "bigquery"}
+    if local_path:
+        try:
+            resolved = pathlib.Path(local_path)
+            if resolved.is_file():
+                return {
+                    "path": db_spec,
+                    "sha256": sha256_of_file(resolved),
+                    "bytes": resolved.stat().st_size,
+                    "copy": None,
+                    "kind": kind,
+                }
+        except OSError:
+            pass
+    return {"path": db_spec, "sha256": None, "bytes": None, "copy": None, "kind": kind}
+
+
 def _file_record(path: str, copy_dir: pathlib.Path | None,
                  used_names: set[str]) -> dict:
     """Hash one file and, unless copy_dir is None, copy it next to the
@@ -751,16 +796,19 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
         if key in SKIP_OPTION_KEYS or key in OUTPUT_FLAGS:
             continue
         if key in HASH_ONLY_FLAGS and isinstance(value, str):
-            if value.startswith("bq://"):
+            if key == "db":
+                # Resolve duckdb://, sqlite:///, bare .duckdb, and bq:// via
+                # parse_db_spec so URIs hash the real file and carry the right kind.
+                inputs[key] = db_input_record(value)
+            elif value.startswith("bq://"):
                 inputs[key] = {"path": value, "sha256": None, "kind": "bigquery"}
             else:
                 try:
                     is_file = bool(value) and pathlib.Path(value).is_file()
                 except OSError:
                     is_file = False
-                if key == "db" or is_file:
-                    # a gold cache that does not exist yet is not an input;
-                    # the database is recorded even when the path is wrong
+                if is_file:
+                    # a gold cache that does not exist yet is not an input
                     inputs[key] = _file_record(value, None, used_names)
             continue
         if key in DIRECTORY_INPUT_FLAGS and isinstance(value, str):
@@ -1211,9 +1259,22 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
                 if source:
                     produced_by[flag] = source
         db_record = inputs.get("db") or {}
+        db_rec_kind = db_record.get("kind")
+        db_rec_path = db_record.get("path")
+        if not db_rec_kind and isinstance(db_rec_path, str) and db_rec_path:
+            db_rec_kind, _ = _resolve_db_spec(db_rec_path)
+        db_rec_sha = db_record.get("sha256")
+        if not db_rec_sha and isinstance(db_rec_path, str) and db_rec_path and db_rec_kind != "bigquery":
+            _, resolved_local = _resolve_db_spec(db_rec_path)
+            if resolved_local:
+                try:
+                    if pathlib.Path(resolved_local).is_file():
+                        db_rec_sha = sha256_of_file(resolved_local)
+                except OSError:
+                    pass
         # identity: the file hash, or the bq:// spec (no file to hash)
-        db_identity = db_record.get("sha256") or (
-            db_record.get("path") if db_record.get("kind") == "bigquery" else None)
+        db_identity = db_rec_sha or (
+            db_rec_path if db_rec_kind == "bigquery" else None)
         if db_identity:
             db_hashes[db_identity] += 1
         entry = {
@@ -1350,14 +1411,31 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
     warnings = []
     if len(db_hashes) > 1:
         warnings.append(f"runs used {len(db_hashes)} different databases")
-    db_path, db_kind = None, None
+    db_path, db_kind, db_sha = None, None, None
     if db_hashes:
         top = db_hashes.most_common(1)[0][0]
         for _, manifest in manifests:
             record = manifest.get("inputs", {}).get("db")
-            if record and (record.get("sha256") or record.get("path")) == top:
-                db_path = record["path"]
-                db_kind = record.get("kind") or "sqlite"
+            if not record:
+                continue
+            rec_path = record.get("path")
+            rec_kind = record.get("kind")
+            if not rec_kind and isinstance(rec_path, str) and rec_path:
+                rec_kind, _ = _resolve_db_spec(rec_path)
+            rec_sha = record.get("sha256")
+            if not rec_sha and isinstance(rec_path, str) and rec_path and rec_kind != "bigquery":
+                _, resolved_local = _resolve_db_spec(rec_path)
+                if resolved_local:
+                    try:
+                        if pathlib.Path(resolved_local).is_file():
+                            rec_sha = sha256_of_file(resolved_local)
+                    except OSError:
+                        pass
+            rec_identity = rec_sha or (rec_path if rec_kind == "bigquery" else None)
+            if rec_identity == top:
+                db_path = rec_path
+                db_kind = rec_kind or "sqlite"
+                db_sha = rec_sha if db_kind != "bigquery" else None
                 break
 
     index = {
@@ -1366,8 +1444,7 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
         "workspace": {
             "name": workspace.resolve().name,
             "db": {"path": db_path,
-                   "sha256": (db_hashes.most_common(1)[0][0]
-                              if db_hashes and db_kind != "bigquery" else None),
+                   "sha256": db_sha,
                    "kind": db_kind},
         },
         "pins": effective_pins(read_pins(workspace), list(arms.values())),
