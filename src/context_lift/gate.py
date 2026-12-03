@@ -92,13 +92,16 @@ Warnings (shown, counted, never acted on):
 """
 from __future__ import annotations
 
+import calendar
+import datetime
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
-from .compare import compare, normalize_value
-from .executor import (PLATFORM_REFUSAL_ADVICE, Executor, is_read_only, mask_string_literals,
-                       over_budget, platform_refused, strip_comments, table_missing)
+from .compare import compare
+from .executor import (PLATFORM_REFUSAL_ADVICE, Executor, is_read_only,
+                       over_budget, platform_refused, table_missing)
 
 NON_SELECT = "NON_SELECT"
 PLACEHOLDER_COMMENT = "PLACEHOLDER_COMMENT"
@@ -141,6 +144,197 @@ _DATE_FORMAT = re.compile(r"^(?:%[A-Za-z][^%A-Za-z]*)+$")
 _NOT_ALPHANUMERIC = re.compile(r"[^0-9a-z]+")
 
 
+def _scan_sql(sql: str) -> list[tuple[str, int, int]]:
+    """Single-pass lexical spans for SQL comments, strings, and quoted tokens.
+
+    Masking strings and stripping comments in one pass avoids both ordering
+    bugs: comment markers inside string literals ('a -- b') never truncate
+    the query, and apostrophes inside comments (-- don't) never open a literal.
+    """
+    text = sql or ""
+    n = len(text)
+    spans: list[tuple[str, int, int]] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            j = text.find("\n", i + 2)
+            end = n if j < 0 else j
+            spans.append(("comment", i, end))
+            i = end
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "/" and j + 1 < n and text[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif text[j] == "*" and j + 1 < n and text[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            spans.append(("comment", i, j))
+            i = j
+        elif ch == "'":
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif text[j] == "'":
+                    if j + 1 < n and text[j + 1] == "'":
+                        j += 2
+                    else:
+                        j += 1
+                        break
+                else:
+                    j += 1
+            spans.append(("single", i, j))
+            i = j
+        elif ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif text[j] == '"':
+                    if j + 1 < n and text[j + 1] == '"':
+                        j += 2
+                    else:
+                        j += 1
+                        break
+                else:
+                    j += 1
+            spans.append(("double", i, j))
+            i = j
+        elif ch == "`":
+            j = i + 1
+            while j < n:
+                if text[j] == "`":
+                    if j + 1 < n and text[j + 1] == "`":
+                        j += 2
+                    else:
+                        j += 1
+                        break
+                else:
+                    j += 1
+            spans.append(("backtick", i, j))
+            i = j
+        else:
+            i += 1
+    return spans
+
+
+def strip_comments_preserving_strings(sql: str) -> str:
+    """Replace SQL comments with spaces while keeping string literals intact."""
+    text = sql or ""
+    if not text:
+        return ""
+    out = list(text)
+    for kind, start, end in _scan_sql(text):
+        if kind == "comment":
+            for pos in range(start, end):
+                if out[pos] != "\n":
+                    out[pos] = " "
+    return "".join(out)
+
+
+def _mask_single_quoted_strings(sql: str) -> str:
+    """Blank single-quoted string contents while preserving SQL comments.
+
+    Used by PLACEHOLDER_COMMENT so `WHERE status = 'TODO'` is not flagged while
+    `-- TODO` and `/* FIXME */` comments are still caught.
+    """
+    text = sql or ""
+    if not text:
+        return ""
+    out = list(text)
+    for kind, start, end in _scan_sql(text):
+        if kind == "single" and end - start >= 2:
+            for pos in range(start + 1, end - 1):
+                if out[pos] != "\n":
+                    out[pos] = " "
+    return "".join(out)
+
+
+def _strip_comments_and_mask_strings(sql: str) -> str:
+    """Remove comments and blank single-quoted string literals in one pass."""
+    text = sql or ""
+    if not text:
+        return ""
+    out = list(text)
+    for kind, start, end in _scan_sql(text):
+        if kind == "comment":
+            for pos in range(start, end):
+                if out[pos] != "\n":
+                    out[pos] = " "
+        elif kind == "single" and end - start >= 2:
+            for pos in range(start + 1, end - 1):
+                if out[pos] != "\n":
+                    out[pos] = "_"
+    return "".join(out)
+
+
+_AFTER_IDENT_OP = re.compile(
+    r"^\s*(?:\.|=|!=|<>|>=|<=|>|<|\b(?:NOT\s+)?(?:IN|LIKE|ILIKE|BETWEEN)\b|"
+    r"\bIS\b|\bREGEXP\b|\bSIMILAR\b)",
+    re.I,
+)
+_BEFORE_VALUE_OP = re.compile(
+    r"(?:=|!=|<>|>=|<=|>|<|\b(?:NOT\s+)?(?:LIKE|ILIKE|BETWEEN)\b)\s*$",
+    re.I,
+)
+_BEFORE_BETWEEN_AND = re.compile(
+    r"\bBETWEEN\b[^;()]*\bAND\s*$",
+    re.I,
+)
+_DOUBLE_QUOTED_LHS = re.compile(r'"[^"]*"\s*(?:=|!=|<>|>=|<=|>|<)\s*$')
+
+
+def _is_inside_in_list(text: str, start: int) -> bool:
+    """True when position `start` sits inside a `col [NOT] IN (...)` list."""
+    pos = start - 1
+    while pos >= 0 and text[pos].isspace():
+        pos -= 1
+    if pos < 0:
+        return False
+    if text[pos] not in ("(", ","):
+        return False
+    depth = 0
+    scan = pos
+    while scan >= 0:
+        ch = text[scan]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                prefix = text[:scan].rstrip()
+                return bool(re.search(r"\bIN\s*$", prefix, re.I))
+            depth -= 1
+        scan -= 1
+    return False
+
+
+def _is_double_quoted_value(text: str, start: int, end: int) -> bool:
+    """Distinguish a BigQuery double-quoted string literal from an ANSI/DuckDB
+    double-quoted identifier such as `WHERE "status" = 'POSTED'`."""
+    prefix = text[:start]
+    suffix = text[end:]
+    stripped_prefix = prefix.rstrip()
+    if stripped_prefix.endswith("."):
+        return False
+    if _AFTER_IDENT_OP.match(suffix):
+        return False
+    if _DOUBLE_QUOTED_LHS.search(prefix):
+        return False
+    if _BEFORE_VALUE_OP.search(prefix):
+        return True
+    if _BEFORE_BETWEEN_AND.search(prefix):
+        return True
+    if _is_inside_in_list(text, start):
+        return True
+    return False
+
+
 def _quoted_text(match: "re.Match") -> str:
     """The value inside a quoted literal, whichever quote style matched.
 
@@ -152,16 +346,55 @@ def _quoted_text(match: "re.Match") -> str:
 
 
 def _blank_string_values(text: str) -> str:
-    """The same text with the inside of every quoted value blanked out.
+    """The same text with the inside of every string literal blanked out.
 
     Every character keeps its place, so a span found here reads back out of
-    the original text. `mask_string_literals` shortens the statement, and the
-    offsets stop lining up. The point is that a clause word inside a value
-    ("paid on time", "sent from lab") cannot open or close a condition.
+    the original text. Double-quoted SQL identifiers (`"status" = 'POSTED'`)
+    are left intact while BigQuery double-quoted string literals (`= "2026-06-20"`)
+    are blanked.
     """
-    return _QUOTED_VALUE.sub(
-        lambda m: m.group(0)[0] + "_" * (len(m.group(0)) - 2) + m.group(0)[-1],
-        text)
+    if not text:
+        return ""
+    out = list(text)
+    for kind, start, end in _scan_sql(text):
+        if kind == "single" and end - start >= 2:
+            for pos in range(start + 1, end - 1):
+                out[pos] = "_"
+        elif kind == "double" and end - start >= 2:
+            if _is_double_quoted_value(text, start, end):
+                for pos in range(start + 1, end - 1):
+                    out[pos] = "_"
+    return "".join(out)
+
+
+def _blank_for_structure(text: str) -> str:
+    """Blank every quoted literal and quoted identifier at identical offsets.
+
+    Prevents keywords or digits inside quoted identifiers (`"from"`, `"col_20"`)
+    from closing a WHERE span or leaking digits into `_NUMBER_VALUE`.
+    """
+    if not text:
+        return ""
+    out = list(text)
+    for kind, start, end in _scan_sql(text):
+        if kind in ("single", "double", "backtick") and end - start >= 2:
+            for pos in range(start + 1, end - 1):
+                out[pos] = "_"
+    return "".join(out)
+
+
+def _iter_value_literals(text: str, span_start: int, span_end: int):
+    """Yield (rel_start, rel_end, value) for string value literals in a span."""
+    for kind, start, end in _scan_sql(text):
+        if start < span_start or end > span_end:
+            continue
+        if kind == "single" and end - start >= 2:
+            raw = text[start + 1:end - 1].replace("''", "'")
+            yield start - span_start, end - span_start, raw
+        elif kind == "double" and end - start >= 2:
+            if _is_double_quoted_value(text, start, end):
+                raw = text[start + 1:end - 1].replace('""', '"')
+                yield start - span_start, end - span_start, raw
 
 
 def _squashed(text: str) -> str:
@@ -195,14 +428,9 @@ def _blank_regex_arguments(text: str) -> str:
     """
     out = list(text)
     for call in _REGEX_CALL.finditer(text):
-        depth, at = 1, call.end()
-        while at < len(text) and depth:
-            if text[at] == "(":
-                depth += 1
-            elif text[at] == ")":
-                depth -= 1
-            at += 1
-        for literal in _QUOTED_VALUE.finditer(text, call.end(), at):
+        close = _balanced_paren_end(text, call.end() - 1)
+        end = min(close + 1, len(text))
+        for literal in _QUOTED_VALUE.finditer(text, call.end(), end):
             for position in range(literal.start(), literal.end()):
                 out[position] = " "
     return "".join(out)
@@ -244,10 +472,19 @@ def _condition_ends_at(blanked: str, after: int) -> int:
     return len(blanked)
 
 
-# `col = 'x'`, `t.col IN ('a','b')`, `col LIKE '%x%'`, `col > 0.75`
+# `col = 'x'`, `"col" = 'x'`, `t.col IN ('a','b')`, `col LIKE '%x%'`, `col > 0.75`
+_IDENT_PART = r'(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][\w]*))'
 _COLUMN_BEFORE_VALUE = re.compile(
-    r"([A-Za-z_][\w]*)\s*(?:\.\s*([A-Za-z_][\w]*))?\s*"
-    r"(?:=|!=|<>|>=|<=|>|<|\bLIKE\b|\bIN\b|\bBETWEEN\b)\s*\(?\s*$", re.I)
+    rf"(?:{_IDENT_PART}\s*\.\s*)?{_IDENT_PART}\s*"
+    r"(?:=|!=|<>|>=|<=|>|<|\b(?:NOT\s+)?LIKE\b|\b(?:NOT\s+)?ILIKE\b|"
+    r"\b(?:NOT\s+)?IN\b|\b(?:NOT\s+)?BETWEEN\b)\s*\(?\s*$", re.I)
+
+
+def _matched_column(match: re.Match | None) -> str:
+    if not match:
+        return ""
+    # Groups 4, 5, 6 belong to the column identifier (after optional table.)
+    return match.group(4) or match.group(5) or match.group(6) or ""
 
 
 def filter_pairs(sql: str) -> list[tuple[str, str]]:
@@ -264,28 +501,29 @@ def filter_pairs(sql: str) -> list[tuple[str, str]]:
     'LIST69...'", so the agent wrote `WHERE OWNER =` and got zero rows. The
     value is present, the column is not, and the literal check passes it.
     """
-    text = _blank_regex_arguments(strip_comments(sql or ""))
+    text = _blank_regex_arguments(strip_comments_preserving_strings(sql or ""))
+    structural = _blank_for_structure(text)
     blanked = _blank_string_values(text)
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for start in _CONDITION_START.finditer(blanked):
-        stop = _condition_ends_at(blanked, start.end())
-        span = text[start.end():stop]
+    for start in _CONDITION_START.finditer(structural):
+        stop = _condition_ends_at(structural, start.end())
         blanked_span = blanked[start.end():stop]
-        for match in _QUOTED_VALUE.finditer(span):
-            value = _quoted_text(match).strip()
+        structural_span = structural[start.end():stop]
+        for rel_start, _rel_end, raw in _iter_value_literals(text, start.end(), stop):
+            value = raw.strip()
             if not value or _DATE_FORMAT.match(value) or value in seen:
                 continue
             seen.add(value)
-            before = _COLUMN_BEFORE_VALUE.search(blanked_span[:match.start()])
-            found.append((before.group(2) or before.group(1) if before else "", value))
-        for match in _NUMBER_VALUE.finditer(blanked_span):
+            before = _COLUMN_BEFORE_VALUE.search(blanked_span[:rel_start])
+            found.append((_matched_column(before), value))
+        for match in _NUMBER_VALUE.finditer(structural_span):
             number = match.group(0)
             if len(number.replace(".", "")) < 2 or number in seen:
                 continue
             seen.add(number)
             before = _COLUMN_BEFORE_VALUE.search(blanked_span[:match.start()])
-            found.append((before.group(2) or before.group(1) if before else "", number))
+            found.append((_matched_column(before), number))
     return found
 
 
@@ -297,16 +535,16 @@ def filter_literals(sql: str) -> list[str]:
     (`is_deleted = 0`), and one digit also matches by accident inside any
     longer number the question happens to carry.
     """
-    text = _blank_regex_arguments(strip_comments(sql or ""))
-    blanked = _blank_string_values(text)
+    text = _blank_regex_arguments(strip_comments_preserving_strings(sql or ""))
+    structural = _blank_for_structure(text)
     found: list[str] = []
-    for start in _CONDITION_START.finditer(blanked):
-        stop = _condition_ends_at(blanked, start.end())
-        for match in _QUOTED_VALUE.finditer(text[start.end():stop]):
-            value = _quoted_text(match).strip()
+    for start in _CONDITION_START.finditer(structural):
+        stop = _condition_ends_at(structural, start.end())
+        for _rel_start, _rel_end, raw in _iter_value_literals(text, start.end(), stop):
+            value = raw.strip()
             if value and not _DATE_FORMAT.match(value) and value not in found:
                 found.append(value)
-        for number in _NUMBER_VALUE.findall(blanked[start.end():stop]):
+        for number in _NUMBER_VALUE.findall(structural[start.end():stop]):
             if len(number.replace(".", "")) > 1 and number not in found:
                 found.append(number)
     return found
@@ -329,6 +567,19 @@ _PARAMETER_COLUMN = re.compile(
     rf"|(?:^|_)(?:{_BOUND_WORD})_(?:{_TIME_WORD})(?:$|_)"
     rf"|(?:^|_)(?:{_TIME_WORD})_(?:{_BOUND_WORD})(?:$|_)"
     r"|(?:^|_)(?:id|key|number|no|num)(?:$|_)", re.I)
+
+# Chart-of-accounts, accounting, and business classification code columns.
+# Values like gl_acct_no = '4000' or company_code = '1000' are business codes
+# that written context teaches, not arbitrary entity/user IDs.
+_ACCOUNTING_CODE_COLUMN = re.compile(
+    r"(?:^|_)(?:acct|gl_acct|gl_account|coa|coa_acct|ledger|cost_center|"
+    r"profit_center|fund|dept|department|division|segment|company|comp|"
+    r"plant|org|currency|tax|code)_(?:no|num|number|code)$"
+    r"|(?:^|_)(?:gl_acct|gl_account|coa|coa_acct|code)_(?:id|key)$"
+    r"|(?:^|_)account_(?:no|num|number|code)$"
+    r"|^(?:acct|coa|gl)(?:_?(?:no|num|number|code))$",
+    re.I,
+)
 
 # And a value that is plainly a moment, whatever column it sits on.
 _PARAMETER_VALUE = re.compile(
@@ -370,46 +621,126 @@ def sentinel_date(value: str) -> bool:
     return year < _BUSINESS_YEAR_LOW or year > _BUSINESS_YEAR_HIGH
 
 
-def _column_filtered_on(gold_sql: str, value: str) -> str:
-    """The column name a value is compared against, or "".
+_IN_CLAUSE_HEAD = re.compile(
+    rf"(?:{_IDENT_PART}\s*\.\s*)?{_IDENT_PART}\s+(?:NOT\s+)?IN\s*\(",
+    re.I,
+)
+_BETWEEN_CLAUSE = re.compile(
+    rf"(?:{_IDENT_PART}\s*\.\s*)?{_IDENT_PART}\s+(?:NOT\s+)?BETWEEN\s+"
+    r"('(?:[^']|'')*'|\"[^\"]*\"|\d+(?:\.\d+)?)\s+AND\s+"
+    r"('(?:[^']|'')*'|\"[^\"]*\"|\d+(?:\.\d+)?)",
+    re.I,
+)
+_BINARY_CLAUSE = re.compile(
+    rf"(?:{_IDENT_PART}\s*\.\s*)?{_IDENT_PART}\s*"
+    r"(?:=|!=|<>|>=|<=|>|<|\b(?:NOT\s+)?LIKE\b|\b(?:NOT\s+)?ILIKE\b)\s*"
+    r"('(?:[^']|'')*'|\"[^\"]*\"|\d+(?:\.\d+)?)",
+    re.I,
+)
 
-    Read from the SQL text rather than parsed, because the question is only
-    "does this column name look like a date or an id", and a wrong answer
-    costs a warning worded slightly wrong rather than a wrong score.
+
+def _unquote_literal(token: str) -> str:
+    t = (token or "").strip()
+    if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
+        return t[1:-1].replace("''", "'").strip()
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        return t[1:-1].replace('""', '"').strip()
+    return t
+
+
+def _balanced_paren_end(text: str, open_pos: int) -> int:
+    """Index of the closing ')' matching `text[open_pos] == '('`, respecting strings."""
+    masked = _blank_for_structure(text)
+    depth = 0
+    for pos in range(open_pos, len(masked)):
+        ch = masked[pos]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return pos
+    return len(text)
+
+
+def _columns_for_values(gold_sql: str) -> dict[str, list[str]]:
+    """Map every filter literal in `gold_sql` to the column(s) compared to it.
+
+    Scans full `IN (...)` and `NOT IN (...)` lists (with no character lookback
+    limit), `BETWEEN low AND high`, and binary comparisons.
     """
-    for match in re.finditer(re.escape(value), gold_sql):
-        before = gold_sql[max(0, match.start() - 120):match.start()]
-        column = _COLUMN_BEFORE_VALUE.search(before.rstrip().rstrip("'\""))
+    text = strip_comments_preserving_strings(gold_sql or "")
+    structural = _blank_for_structure(text)
+    mapping: dict[str, list[str]] = {}
+
+    def record(col: str, val: str) -> None:
+        if col and val:
+            cols = mapping.setdefault(val, [])
+            if col not in cols:
+                cols.append(col)
+
+    # 1. Full IN (...) / NOT IN (...) lists (skip subqueries like IN (SELECT ...))
+    for match in _IN_CLAUSE_HEAD.finditer(text):
+        col = _matched_column(match)
+        open_pos = match.end() - 1
+        close_pos = _balanced_paren_end(text, open_pos)
+        if re.match(r"^\s*(?:SELECT|WITH)\b", text[open_pos + 1:close_pos], re.I):
+            continue
+        for _s, _e, raw in _iter_value_literals(text, open_pos + 1, close_pos):
+            record(col, raw.strip())
+        for num in _NUMBER_VALUE.findall(structural[open_pos + 1:close_pos]):
+            record(col, num)
+
+    # 2. BETWEEN low AND high
+    for match in _BETWEEN_CLAUSE.finditer(text):
+        col = _matched_column(match)
+        record(col, _unquote_literal(match.group(7)))
+        record(col, _unquote_literal(match.group(8)))
+
+    # 3. Direct binary comparisons (=, !=, <>, >, <, LIKE, ILIKE)
+    for match in _BINARY_CLAUSE.finditer(text):
+        col = _matched_column(match)
+        val_tok = match.group(7)
+        if val_tok.startswith('"') and not _is_double_quoted_value(
+                text, match.start(7), match.end(7)):
+            continue
+        record(col, _unquote_literal(val_tok))
+
+    return mapping
+
+
+def _column_filtered_on(gold_sql: str, value: str) -> str:
+    """The column name a value is compared against, or ""."""
+    cols = _columns_for_values(gold_sql).get(value)
+    if cols:
+        return cols[0]
+    text = strip_comments_preserving_strings(gold_sql or "")
+    for match in re.finditer(re.escape(value), text):
+        before = text[:match.start()].rstrip().rstrip("'\"")
+        column = _COLUMN_BEFORE_VALUE.search(before)
         if column:
-            return column.group(2) or column.group(1)
+            return _matched_column(column)
     return ""
+
+
+def _is_parameter_column(column: str) -> bool:
+    """True for time or arbitrary entity ID columns; False for COA/code columns."""
+    if not column:
+        return False
+    if _ACCOUNTING_CODE_COLUMN.search(column):
+        return False
+    return bool(_PARAMETER_COLUMN.search(column))
 
 
 def parameter_literals(gold_sql: str, missing: list[str]) -> list[str]:
     """Which missing values are question PARAMETERS, not business rules.
 
-    This split is the difference between a warning worth acting on and one
-    worth ignoring, and the gate printed one sentence for both.
-
-    With `mine --rules-in-context` the drafted question deliberately leaves
-    out the values the gold filters on, because a question that states the
-    business rule hands it to the bare arm for free. That is right for a
-    business CODE -- `company_code '1000'` meaning Chile is exactly what
-    written context should supply, and measuring whether it does is the whole
-    point. It is fatal for a question PARAMETER: no context on earth can tell
-    an agent which month the person meant, so the gold scores wrong in BOTH
-    arms and dilutes the lift the same way a dashboard tile does.
-
-    Measured on 39 clean golds from one estate: 15 omitted only codes, about
-    3 omitted a parameter -- a fiscal period, one date, two order numbers.
-    Nobody could see that split without reading 39 rows by hand, which is
-    what somebody did.
-
     A value is a parameter when it looks like a moment or a long identifier,
-    or when the column it is filtered on is named like one. Otherwise it is
-    treated as a rule, because that is the side where being wrong is cheap:
-    calling a rule a parameter tells a reviewer to fix a gold that was fine.
+    or when the column it is filtered on is a time or entity ID column (and
+    not an accounting COA or business code column like gl_acct_no or
+    company_code).
     """
+    col_map = _columns_for_values(gold_sql)
     out = []
     for value in missing:
         if sentinel_date(value):
@@ -417,8 +748,12 @@ def parameter_literals(gold_sql: str, missing: list[str]) -> list[str]:
         if _PARAMETER_VALUE.search(value.strip()):
             out.append(value)
             continue
-        column = _column_filtered_on(gold_sql, value)
-        if column and _PARAMETER_COLUMN.search(column):
+        columns = col_map.get(value) or []
+        if not columns:
+            fallback = _column_filtered_on(gold_sql, value)
+            if fallback:
+                columns = [fallback]
+        if any(_is_parameter_column(col) for col in columns):
             out.append(value)
     return out
 
@@ -439,22 +774,42 @@ _DAY_MONTH_YEAR = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?"
 # "April 2026", with no day at all
 _MONTH_YEAR = re.compile(rf"\b({_MONTH_NAMES})\s+(\d{{4}})\b", re.I)
 
+_ORDINAL_QUARTER = {"1st": 1, "first": 1, "2nd": 2, "second": 2,
+                    "3rd": 3, "third": 3, "4th": 4, "fourth": 4}
+# "FY2026 Q1", "FY 2026 Q1", "FY26-Q1", "fiscal year 2026 Q1"
+_FISCAL_QUARTER_FY_FIRST = re.compile(
+    r"\b(?:fy|fiscal(?:\s+year)?)\s*'?(\d{2}|\d{4})\s*[-\s]?\s*q([1-4])\b", re.I)
+# "Q1 FY2026", "Q1 FY 26", "fiscal Q1 2026"
+_FISCAL_QUARTER_Q_FIRST = re.compile(
+    r"\bq([1-4])\s+(?:of\s+)?(?:fy|fiscal(?:\s+year)?)\s*'?(\d{2}|\d{4})\b"
+    r"|\bfiscal\s+q([1-4])\s+(?:of\s+)?(\d{4})\b", re.I)
+# "Q1 2026", "Q1 of 2026", "2026 Q1", "2026-Q1", "2026Q1"
+_CAL_QUARTER_Q_FIRST = re.compile(r"\bq([1-4])\s*(?:of\s+)?(\d{4})\b", re.I)
+_CAL_QUARTER_Y_FIRST = re.compile(r"\b(\d{4})\s*[-\s]?\s*q([1-4])\b", re.I)
+_ORDINAL_QUARTER_RE = re.compile(
+    r"\b(1st|first|2nd|second|3rd|third|4th|fourth)\s+quarter\s+(?:of\s+)?(?:(fy|fiscal(?:\s+year)?)\s*)?(\d{4})\b",
+    re.I,
+)
+_FISCAL_YEAR_RE = re.compile(r"\b(?:fy|fiscal\s+year)\s*'?(\d{2}|\d{4})\b", re.I)
+_CAL_YEAR_RE = re.compile(
+    r"\b(?:in|for|during|full\s+year|year)\s+(\d{4})\b(?![-/]\d)", re.I)
+
+_YEAR_MONTH_LITERAL = re.compile(r"^(\d{4})-?([01]\d)$")
+_FISCAL_PERIOD_LITERAL = re.compile(r"^(\d{4})0([01]\d)$")
+_QUARTER_LITERAL = re.compile(r"^(?:fy)?(\d{4})-?q([1-4])$", re.I)
+
+
+def _expand_year(raw: str) -> int:
+    year = int(raw)
+    return 2000 + year if len(raw) == 2 else year
+
 
 def dates_in_words(question: str) -> tuple[set[str], set[str]]:
     """Dates the question states in English, as ISO days and ISO months.
 
-    The bug this closes, and it threw away most of a customer gold set. A
-    person asks "for each day since December 1, 2025" and the SQL says
-    `>= '2025-12-01'`. The literal check squashes both sides to letters and
-    digits, compares `december12025` against `20251201`, finds no match, and
-    reports the date as a value the question never gave. On one estate that
-    single comparison refused 47 of 62 otherwise-clean candidates, and the
-    docstring above `missing_literals` had named the gap and left it to "the
-    reviewer decides". Nobody reviewed.
-
     Two sets come back, because a month named without a day is weaker
-    evidence than a day. "since April 2026" does state `2026-04-01`; it does
-    not state `2026-04-15`. The caller decides which it is willing to accept.
+    evidence than a day. "since April 2026" states `2026-04-01` (and month-end
+    `2026-04-30`), not `2026-04-15`.
     """
     text = question or ""
     days: set[str] = set()
@@ -470,29 +825,166 @@ def dates_in_words(question: str) -> tuple[set[str], set[str]]:
     for match in _MONTH_YEAR.finditer(text):
         number = _MONTH_NUMBER[match.group(1).lower()]
         months.add(f"{int(match.group(2)):04d}-{number:02d}")
-    # An ISO date in the question already survives `_squashed`, but it is
-    # cheap to carry it here too so one function answers the whole question.
     for match in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
         days.add(match.group(0))
         months.add(f"{match.group(1)}-{match.group(2)}")
     return days, months
 
 
-def question_states_date(value: str, question: str) -> bool:
-    """True when the question gives this date, in ISO or in English.
+def _periods_in_words(question: str):
+    """Extract natural-language days, months, quarters, and fiscal periods."""
+    text = question or ""
+    days, month_strs = dates_in_words(text)
+    months: set[tuple[int, int]] = set()
+    for item in month_strs:
+        y, m = item.split("-")
+        months.add((int(y), int(m)))
+    for match in re.finditer(r"\b(\d{4})-([01]\d)\b(?!-\d)", text):
+        m = int(match.group(2))
+        if 1 <= m <= 12:
+            months.add((int(match.group(1)), m))
 
-    A month with no day counts only for the first of that month, which is
-    what "since April 2026" against `>= '2026-04-01'` means. Any other day
-    of that month is a different filter and stays reported.
-    """
-    match = _ANY_DATE.match((value or "").strip())
-    if not match:
+    fiscal_quarters: set[tuple[int, int]] = set()
+    cal_quarters: set[tuple[int, int]] = set()
+    fiscal_years: set[int] = set()
+    cal_years: set[int] = set()
+
+    for match in _FISCAL_QUARTER_FY_FIRST.finditer(text):
+        fy = _expand_year(match.group(1))
+        fiscal_quarters.add((fy, int(match.group(2))))
+    for match in _FISCAL_QUARTER_Q_FIRST.finditer(text):
+        if match.group(1):
+            fiscal_quarters.add((_expand_year(match.group(2)), int(match.group(1))))
+        else:
+            fiscal_quarters.add((int(match.group(4)), int(match.group(3))))
+    for match in _ORDINAL_QUARTER_RE.finditer(text):
+        q = _ORDINAL_QUARTER[match.group(1).lower()]
+        y = int(match.group(3))
+        if match.group(2):
+            fiscal_quarters.add((y, q))
+        else:
+            cal_quarters.add((y, q))
+    for match in _CAL_QUARTER_Q_FIRST.finditer(text):
+        pair = (int(match.group(2)), int(match.group(1)))
+        if pair not in fiscal_quarters:
+            cal_quarters.add(pair)
+    for match in _CAL_QUARTER_Y_FIRST.finditer(text):
+        # Skip if immediately preceded by FY/fiscal
+        prefix = text[max(0, match.start() - 12):match.start()]
+        pair = (int(match.group(1)), int(match.group(2)))
+        if re.search(r"\b(?:fy|fiscal(?:\s+year)?)\s*$", prefix, re.I):
+            fiscal_quarters.add(pair)
+        elif pair not in fiscal_quarters:
+            cal_quarters.add(pair)
+    for match in _FISCAL_YEAR_RE.finditer(text):
+        fiscal_years.add(_expand_year(match.group(1)))
+    for match in _CAL_YEAR_RE.finditer(text):
+        cal_years.add(int(match.group(1)))
+
+    return days, months, cal_quarters, fiscal_quarters, fiscal_years, cal_years
+
+
+def _is_month_boundary(year: int, month: int, day: int) -> bool:
+    if not (1 <= month <= 12):
         return False
-    day = f"{int(match.group(1)):04d}-{match.group(2)}-{match.group(3)}"
-    days, months = dates_in_words(question)
-    if day in days:
-        return True
-    return match.group(3) == "01" and day[:7] in months
+    return day == 1 or day == calendar.monthrange(year, month)[1]
+
+
+def question_states_date(value: str, question: str) -> bool:
+    """True when the question gives this date or period, in ISO or English.
+
+    A month name ("March 2025") covers both the first and last day of that
+    month (2025-03-01 and 2025-03-31) as well as period keys (2025-03, 202503,
+    2025003), without matching mid-month days like 2025-03-15. Quarters
+    ("Q1 2026") and fiscal periods ("FY2026 Q1") match their corresponding
+    boundary dates and period keys.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return False
+    days, months, cal_quarters, fiscal_quarters, fiscal_years, cal_years = (
+        _periods_in_words(question)
+    )
+
+    # 1. Full date YYYY-MM-DD or YYYYMMDD
+    match = _ANY_DATE.match(raw)
+    if match:
+        year = int(match.group(1))
+        month = int(match.group(2))
+        day_num = int(match.group(3))
+        iso = f"{year:04d}-{month:02d}-{day_num:02d}"
+        if iso in days:
+            return True
+        if not (1 <= month <= 12):
+            return False
+        if (year, month) in months and _is_month_boundary(year, month, day_num):
+            return True
+        for qy, q in cal_quarters:
+            if year != qy:
+                continue
+            q_start = 3 * (q - 1) + 1
+            q_end = 3 * q
+            if (month == q_start and day_num == 1) or (
+                month == q_end and day_num == calendar.monthrange(year, q_end)[1]
+            ):
+                return True
+        for fy, _q in fiscal_quarters:
+            if year in (fy, fy - 1) and _is_month_boundary(year, month, day_num):
+                return True
+        for fy in fiscal_years:
+            if year in (fy, fy - 1) and _is_month_boundary(year, month, day_num):
+                return True
+        if year in cal_years and (
+            (month == 1 and day_num == 1) or (month == 12 and day_num == 31)
+        ):
+            return True
+        return False
+
+    # 2. Year-month / fiscal period codes: YYYY-MM, YYYYMM, YYYY0MM
+    ym = _YEAR_MONTH_LITERAL.match(raw) or _FISCAL_PERIOD_LITERAL.match(raw)
+    if ym:
+        year, month = int(ym.group(1)), int(ym.group(2))
+        if 1 <= month <= 12:
+            if (year, month) in months:
+                return True
+            q = (month - 1) // 3 + 1
+            if (year, q) in cal_quarters or (year, q) in fiscal_quarters:
+                return True
+            if year in fiscal_years or year in cal_years:
+                return True
+        return False
+
+    # 3. Quarter literals: 2026-Q1, 2026Q1, FY2026-Q1, FY2026Q1, or bare Q1
+    qm = _QUARTER_LITERAL.match(raw)
+    if qm:
+        year, q = int(qm.group(1)), int(qm.group(2))
+        return (year, q) in cal_quarters or (year, q) in fiscal_quarters
+    bare_q = re.fullmatch(r"q([1-4])", raw, re.I)
+    if bare_q:
+        q = int(bare_q.group(1))
+        return any(item[1] == q for item in cal_quarters | fiscal_quarters)
+
+    return False
+
+
+def _is_exclusive_period_end(gold_sql: str, value: str, question: str) -> bool:
+    """True when `value` is a strict `< 'YYYY-MM-01'` bound whose previous day
+    is the end of a month, quarter, or year stated in `question`."""
+    match = _ANY_DATE.match((value or "").strip())
+    if not match or match.group(3) != "01":
+        return False
+    year, month = int(match.group(1)), int(match.group(2))
+    if not (1 <= month <= 12):
+        return False
+    text = strip_comments_preserving_strings(gold_sql or "")
+    pattern = re.compile(
+        r"(?<![<>=!])<\s*(?:DATE\s+)?['\"]" + re.escape(value.strip()) + r"['\"]",
+        re.I,
+    )
+    if not pattern.search(text):
+        return False
+    prev_day = datetime.date(year, month, 1) - datetime.timedelta(days=1)
+    return question_states_date(prev_day.isoformat(), question)
 
 
 def documents(value: str, text: str) -> bool:
@@ -567,7 +1059,8 @@ def missing_literals(gold_sql: str, question: str,
     out = []
     for value in filter_literals(gold_sql):
         squashed = _squashed(value)
-        if question_states_date(value, question):
+        if question_states_date(value, question) or _is_exclusive_period_end(
+                gold_sql, value, question):
             continue
         given = (squashed in words if len(squashed) < 3 else squashed in asked)
         # Documented counts as given. Checked after the question so the
@@ -594,7 +1087,7 @@ def orders_rows(sql: str) -> bool:
     inside a window frame (`OVER (ORDER BY x)`) or a CTE does not order what
     the caller gets back.
     """
-    text = mask_string_literals(strip_comments(sql or "")).replace("`", "")
+    text = _strip_comments_and_mask_strings(sql or "").replace("`", "")
     depth = 0
     for piece in _LIMIT_PIECE.finditer(text):
         word = piece.group(0).upper()
@@ -732,7 +1225,7 @@ def projects_named(sql: str) -> list[str]:
     Two-part names are not here on purpose: they resolve in the project the
     job runs in, so they are always the run's own project.
     """
-    text = strip_comments(sql or "").replace("`", "")
+    text = _strip_comments_and_mask_strings(sql or "").replace("`", "")
     found: list[str] = []
     for name in _TABLE_NAME.findall(text):
         parts = name.strip(",;()").split(".")
@@ -758,6 +1251,22 @@ def set_data_projects(names) -> None:
     EXTRA_DATA_PROJECTS.update(n.strip().lower() for n in (names or []) if n.strip())
 
 
+def _executor_dialect(executor: "Executor") -> str:
+    """Return lowercase dialect/kind for an executor, unwrapping thin wrappers."""
+    seen: set[int] = set()
+    current = executor
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for attr in ("dialect", "kind"):
+            value = getattr(current, attr, None)
+            if isinstance(value, str) and value.strip():
+                return value.strip().lower()
+        if getattr(current, "supports_sqlite_typeof_probe", False):
+            return "sqlite"
+        current = getattr(current, "inner", None)
+    return ""
+
+
 def _other_projects(gold_sql: str, executor: "Executor") -> list[str]:
     """Projects the gold names that the run does not read. Warehouse only:
     SQLite has no project, and a name with no project is the run's own.
@@ -769,7 +1278,7 @@ def _other_projects(gold_sql: str, executor: "Executor") -> list[str]:
     which is every estate that separates billing from storage.
     """
     billing = (getattr(executor, "project", None) or "").lower()
-    if getattr(executor, "kind", "sqlite") != "bigquery" or not billing:
+    if _executor_dialect(executor) != "bigquery" or not billing:
         return []
     # the spec's dataset is "data_project.dataset" when it names one
     data_project = (getattr(executor, "dataset", None) or "").partition(".")[0].lower()
@@ -782,7 +1291,81 @@ def _other_projects(gold_sql: str, executor: "Executor") -> list[str]:
 # depth is all this has to track.
 _SELECT_PIECE = re.compile(r"\(|\)|,|\bSELECT\b|\bFROM\b", re.I)
 # `*`, `t.*`, `project.dataset.table.*`, with DISTINCT in front of the first one
-_WHOLE_ROW_ITEM = re.compile(r"(?:(?:DISTINCT|ALL)\s+)?(?:[\w\-]+\.)*\*", re.I)
+_WHOLE_ROW_ITEM = re.compile(
+    r"^(?:(?:DISTINCT|ALL)\s+)?((?:[`\"\w\-]+\.)*)\*(.*)$", re.I | re.S)
+_STAR_EXCLUDE = re.compile(r"^\s*EXCLUDE\b", re.I)
+_CTE_HEAD = re.compile(r"^\s*WITH\b(?:\s+RECURSIVE\b)?", re.I)
+_CTE_NAME = re.compile(r"""^\s*(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][\w]*))""")
+_CTE_AS = re.compile(
+    r"^\s*AS\b(?:\s+(?:NOT\s+)?MATERIALIZED\b)?\s*\(", re.I)
+_FROM_STOP = re.compile(
+    r"\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|QUALIFY|WINDOW|"
+    r"UNION|EXCEPT|INTERSECT)\b|;", re.I)
+_JOIN_KW = re.compile(
+    r"\b(?:(?:LEFT|RIGHT|FULL|INNER|OUTER|CROSS|NATURAL|SEMI|ANTI)\s+)*JOIN\b",
+    re.I,
+)
+_TABLE_REF_HEAD = re.compile(
+    r"""^\s*(?:`([^`]+)`|"([^"]+)"|([\w.\-]+))(?:\s+(?:AS\s+)?(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][\w]*)))?""",
+    re.I,
+)
+_NON_ALIAS_WORDS = frozenset({
+    "on", "using", "where", "group", "having", "order", "limit", "offset",
+    "qualify", "window", "union", "except", "intersect", "join", "left",
+    "right", "full", "inner", "outer", "cross", "natural", "set",
+})
+
+
+def _parse_cte_list(text: str, start: int) -> list[tuple[str, str]]:
+    """Parse CTE `(name, body)` pairs starting just after `WITH [RECURSIVE]`."""
+    out: list[tuple[str, str]] = []
+    pos = start
+    n = len(text)
+    while pos < n:
+        name_match = _CTE_NAME.match(text[pos:])
+        if not name_match:
+            break
+        cte_name = (name_match.group(1) or name_match.group(2)
+                    or name_match.group(3) or "").lower()
+        pos += name_match.end()
+        # Optional column list: WITH cte (a, b) AS (...)
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == "(":
+            pos = _balanced_paren_end(text, pos) + 1
+        as_match = _CTE_AS.match(text[pos:])
+        if not as_match:
+            break
+        open_pos = pos + as_match.end() - 1
+        close_pos = _balanced_paren_end(text, open_pos)
+        out.append((cte_name, text[open_pos + 1:close_pos]))
+        pos = close_pos + 1
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == ",":
+            pos += 1
+            continue
+        break
+    return out
+
+
+def cte_bodies(sql: str) -> list[tuple[str, str]]:
+    """Top-level CTE `(name_lower, body_sql)` pairs in definition order."""
+    text = _strip_comments_and_mask_strings(sql or "")
+    head = _CTE_HEAD.match(text)
+    if not head:
+        return []
+    return _parse_cte_list(text, head.end())
+
+
+def all_cte_names(sql: str) -> set[str]:
+    """Every CTE alias defined at any nesting depth in `sql`, lower-cased."""
+    text = _strip_comments_and_mask_strings(sql or "")
+    names: set[str] = set()
+    for match in re.finditer(r"\bWITH\b(?:\s+RECURSIVE\b)?", text, re.I):
+        for cte_name, _body in _parse_cte_list(text, match.end()):
+            names.add(cte_name)
+    return names
 
 
 def outermost_select(sql: str) -> tuple[list[str], str]:
@@ -795,7 +1378,7 @@ def outermost_select(sql: str) -> tuple[list[str], str]:
     WITH is read the same way, because the outermost SELECT is the one after
     the last CTE.
     """
-    text = mask_string_literals(strip_comments(sql or "")).replace("`", "")
+    text = _strip_comments_and_mask_strings(sql or "").replace("`", "")
     depth = 0
     items: list[str] = []
     item_start = None                      # None until the outermost SELECT
@@ -829,24 +1412,8 @@ _LIMIT_PIECE = re.compile(r"\(|\)|\bORDER\s+BY\b|\bLIMIT\b", re.I)
 
 
 def limit_without_order(sql: str) -> bool:
-    """True when the outermost query caps its rows and does not order them.
-
-    `SELECT id, day FROM orders LIMIT 20` has no fixed answer: the warehouse
-    may return any 20 rows that satisfy the query, and two runs of the same
-    statement can return different sets. Nothing can be keyed against that.
-
-    Only depth 0 counts, and an ORDER BY inside a window frame
-    (`OVER (ORDER BY x)`) does not order the output, so it does not rescue an
-    outer LIMIT.
-
-    Reading depth 0 only is a choice to under-report, not a claim that deeper
-    caps are safe: `SELECT SUM(x) FROM (SELECT x FROM t LIMIT 5)` picks five
-    arbitrary rows and its sum moves between runs. Catching that needs the
-    cap and the ordering matched per subquery, and getting it wrong drops
-    good golds. A reviewer sees the SQL either way, so the gate stays quiet
-    on the shape it cannot read confidently.
-    """
-    text = mask_string_literals(strip_comments(sql or "")).replace("`", "")
+    """True when the outermost query caps its rows and does not order them."""
+    text = _strip_comments_and_mask_strings(sql or "").replace("`", "")
     depth = 0
     ordered = limited = False
     for piece in _LIMIT_PIECE.finditer(text):
@@ -864,18 +1431,124 @@ def limit_without_order(sql: str) -> bool:
     return limited and not ordered
 
 
-def selects_whole_row(sql: str) -> bool:
-    """True when the outermost query hands back a whole table row: `SELECT *`
-    or `SELECT t.*` over a named table.
+def _outermost_from_sources(source: str) -> tuple[list[str], dict[str, str], bool]:
+    """Parse table names and aliases from an outermost FROM clause.
 
-    `SELECT * FROM (SELECT id, day FROM orders)` is not that: the columns are
-    written down in the query, so the answer has a shape a prediction can
-    match. A star over a table has no such list.
+    Returns `(table_names, alias_to_table, has_subquery)`.
     """
+    # Trim at the first depth-0 clause that ends the FROM/JOIN block.
+    depth = 0
+    stop = len(source)
+    for match in re.finditer(r"[()]|" + _FROM_STOP.pattern, source, re.I):
+        tok = match.group(0)
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            stop = match.start()
+            break
+    clause = source[:stop]
+
+    # Split at depth-0 JOIN keywords and commas to isolate each relation.
+    parts: list[str] = []
+    depth = 0
+    last = 0
+    for match in re.finditer(r"[(),]|" + _JOIN_KW.pattern, clause, re.I):
+        tok = match.group(0)
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            parts.append(clause[last:match.start()].strip())
+            last = match.end()
+    parts.append(clause[last:].strip())
+
+    tables: list[str] = []
+    aliases: dict[str, str] = {}
+    has_subquery = False
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("("):
+            has_subquery = True
+            close_pos = _balanced_paren_end(part, 0)
+            tail = part[close_pos + 1:].strip()
+            alias_match = re.match(
+                r"""^(?:AS\s+)?(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][\w]*))""",
+                tail, re.I,
+            )
+            if alias_match:
+                alias = (alias_match.group(1) or alias_match.group(2)
+                         or alias_match.group(3) or "").lower()
+                if alias and alias not in _NON_ALIAS_WORDS:
+                    aliases[alias] = "__subquery__"
+            continue
+        ref = _TABLE_REF_HEAD.match(part)
+        if not ref:
+            continue
+        tbl = (ref.group(1) or ref.group(2) or ref.group(3) or "").strip('`"').lower()
+        if not tbl:
+            continue
+        tables.append(tbl)
+        aliases[tbl] = tbl
+        if "." in tbl:
+            aliases[tbl.rsplit(".", 1)[-1]] = tbl
+        alias = (ref.group(4) or ref.group(5) or ref.group(6) or "").lower()
+        if alias and alias not in _NON_ALIAS_WORDS:
+            aliases[alias] = tbl
+    return tables, aliases, has_subquery
+
+
+def _selects_whole_row_with_ctes(sql: str, shaped_ctes: set[str]) -> bool:
     items, source = outermost_select(sql)
+    star_qualifiers: list[str | None] = []
+    for item in items:
+        match = _WHOLE_ROW_ITEM.match(item.strip())
+        if not match:
+            continue
+        rest = match.group(2) or ""
+        if _STAR_EXCLUDE.match(rest):
+            continue
+        prefix = (match.group(1) or "").rstrip(".").strip('`"').lower()
+        star_qualifiers.append(prefix or None)
+    if not star_qualifiers:
+        return False
     if source.startswith("("):
         return False
-    return any(_WHOLE_ROW_ITEM.match(item.strip()) for item in items)
+
+    tables, aliases, _has_subquery = _outermost_from_sources(source)
+    for qualifier in star_qualifiers:
+        if qualifier is not None:
+            target = aliases.get(qualifier, qualifier)
+            if target == "__subquery__":
+                continue
+            if target not in shaped_ctes:
+                return True
+        else:
+            if not tables:
+                return True
+            if any(tbl not in shaped_ctes for tbl in tables):
+                return True
+    return False
+
+
+def selects_whole_row(sql: str) -> bool:
+    """True when the outermost query hands back a whole table row: `SELECT *`
+    or `SELECT t.*` over a raw table.
+
+    Exempts subqueries (`SELECT * FROM (SELECT id, day FROM orders)`), CTEs
+    with explicit column projections (`WITH agg AS (SELECT a, b ...) SELECT *
+    FROM agg`), and DuckDB `SELECT * EXCLUDE (...)`.
+    """
+    shaped: set[str] = set()
+    ctes = cte_bodies(sql)
+    for name, body in ctes:
+        # Allow a recursive CTE to refer to itself if its non-star columns are explicit
+        if not _selects_whole_row_with_ctes(body, shaped | {name}):
+            shaped.add(name)
+    return _selects_whole_row_with_ctes(sql, shaped)
 
 
 # sum(Name) on a text column ran clean on SQLite and ranked countries
@@ -886,31 +1559,28 @@ _FROM_TABLE_RE = re.compile(r"\bFROM\s+\"?([A-Za-z_]\w*)\"?", re.IGNORECASE)
 
 
 def _text_aggregates(gold_sql: str, executor: "Executor") -> list[str]:
-    """Columns that sum()/avg() over non-numeric text, found by asking the
-    database. A CSV-imported column can be stored as text yet hold numbers
-    ("100"), which SQLite converts correctly; only text that casts to 0
-    without being zero is the defect. Flagged when most values are like
-    that. Single-table golds only: the column is probed on the first FROM
-    table, and any probe failure means no finding.
+    """Columns that sum()/avg() over non-numeric text, found by asking SQLite.
 
-    SQLite only: the probe is SQLite SQL (typeof, GLOB), and a warehouse
-    does not need it. BigQuery refuses SUM over a STRING at dry-run time,
-    so such a gold is already EXEC_FAIL; the probe would only add one
-    failing round trip per aggregate."""
-    if getattr(executor, "kind", "sqlite") != "sqlite":
+    Dispatches strictly on dialect/capability so SQLite-only SQL (`typeof()`,
+    `NOT GLOB`) never runs on DuckDB, BigQuery, Postgres, or untyped executors.
+    """
+    if _executor_dialect(executor) != "sqlite":
         return []
-    aggregated = {column for _fn, column in _NUMERIC_AGGREGATE_RE.findall(gold_sql)}
-    table = _FROM_TABLE_RE.search(gold_sql)
+    cleaned = _strip_comments_and_mask_strings(gold_sql or "")
+    aggregated = {column for _fn, column in _NUMERIC_AGGREGATE_RE.findall(cleaned)}
+    table = _FROM_TABLE_RE.search(cleaned)
     if not aggregated or not table:
         return []
+    table_escaped = table.group(1).replace('"', '""')
     text_columns = []
     for column in sorted(aggregated):
+        col_escaped = column.replace('"', '""')
         probe = executor.execute(
-            f'SELECT SUM(CASE WHEN typeof("{column}") = \'text\' '
-            f'AND CAST("{column}" AS REAL) = 0 '
-            f'AND TRIM("{column}") NOT GLOB \'0*\' AND TRIM("{column}") NOT GLOB \'.0*\' '
-            f'AND TRIM("{column}") NOT GLOB \'-0*\' THEN 1 ELSE 0 END) AS not_numeric, '
-            f'COUNT("{column}") AS total FROM "{table.group(1)}"')
+            f'SELECT SUM(CASE WHEN typeof("{col_escaped}") = \'text\' '
+            f'AND CAST("{col_escaped}" AS REAL) = 0 '
+            f'AND TRIM("{col_escaped}") NOT GLOB \'0*\' AND TRIM("{col_escaped}") NOT GLOB \'.0*\' '
+            f'AND TRIM("{col_escaped}") NOT GLOB \'-0*\' THEN 1 ELSE 0 END) AS not_numeric, '
+            f'COUNT("{col_escaped}") AS total FROM "{table_escaped}"')
         if not probe.ok or not probe.rows:
             continue
         not_numeric = probe.rows[0].get("not_numeric") or 0
@@ -920,9 +1590,6 @@ def _text_aggregates(gold_sql: str, executor: "Executor") -> list[str]:
     return text_columns
 
 _PLACEHOLDER_RE = re.compile(r"\b(TODO|FIXME|PLACEHOLDER|XXX)\b", re.IGNORECASE)
-
-# A single cell holding one of these reads as a non-answer, not real data.
-_TRIVIAL_CELLS = {normalize_value(None), normalize_value(0)}
 
 # Two runs disagreeing on rows means the gold is non-deterministic. EMPTY_BOTH
 # (consistently empty) and MATCH (consistently equal) are both stable.
@@ -963,14 +1630,35 @@ class GateFinding:
         return self.defects + self.warnings
 
 
+def _is_trivial_cell(value) -> bool:
+    """True only for NULL or exact numeric zero (never tiny non-zero floats)."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, Decimal):
+        return value == 0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False
+        try:
+            return Decimal(text) == 0
+        except InvalidOperation:
+            return False
+    return False
+
+
 def _is_degenerate(rows: list[dict]) -> bool:
-    """True if rows is a single 1-column cell holding NULL or 0."""
+    """True if rows is a single 1-column cell holding NULL or exact 0."""
     if len(rows) != 1:
         return False
     cells = list(rows[0].values())
     if len(cells) != 1:
         return False
-    return normalize_value(cells[0]) in _TRIVIAL_CELLS
+    return _is_trivial_cell(cells[0])
 
 
 def _failure_class(error: str | None) -> tuple[str, str]:
@@ -1042,12 +1730,12 @@ def gate_one(
     # line whose whole job is to say why the gold was dropped
     advice: list[str] = []
 
-    stripped = strip_comments(gold_sql).strip().rstrip(";").strip()
+    stripped = strip_comments_preserving_strings(gold_sql).strip().rstrip(";").strip()
     if not stripped:
         return GateFinding(
             gold_id, (PLACEHOLDER_COMMENT,), "empty after stripping comments"
         )
-    if _PLACEHOLDER_RE.search(gold_sql or ""):
+    if _PLACEHOLDER_RE.search(_mask_single_quoted_strings(gold_sql or "")):
         defects.append(PLACEHOLDER_COMMENT)
         notes.append("carries a placeholder marker (TODO/FIXME/...)")
 

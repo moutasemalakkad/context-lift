@@ -146,8 +146,11 @@ def test_which_projections_read_as_a_whole_row_and_which_do_not():
     assert selects_whole_row("SELECT * FROM sales.orders WHERE day = '2026-01-01'")
     assert selects_whole_row("select o.* from sales.orders o join sales.items i on o.id = i.id")
     assert selects_whole_row("SELECT DISTINCT * FROM sales.orders")
-    # a WITH hides the star from any check that reads the first word
-    assert selects_whole_row("WITH recent AS (SELECT id FROM orders) SELECT * FROM recent")
+    # a WITH does not hide a star over a real table or an unshaped CTE, while
+    # a CTE with explicit columns is shaped just like a derived subquery
+    assert selects_whole_row("WITH recent AS (SELECT id FROM orders) SELECT * FROM orders")
+    assert selects_whole_row("WITH recent AS (SELECT * FROM orders) SELECT * FROM recent")
+    assert not selects_whole_row("WITH recent AS (SELECT id FROM orders) SELECT * FROM recent")
     # the star is the argument of an aggregate, or belongs to a subquery
     assert not selects_whole_row("SELECT COUNT(*) FROM orders")
     assert not selects_whole_row("SELECT n FROM (SELECT COUNT(*) AS n FROM orders) counted")

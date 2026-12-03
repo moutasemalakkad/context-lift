@@ -159,10 +159,29 @@ def _already_refused(row: dict) -> dict:
             "source": f"{GATE_SOURCE}:{status.split('+')[0]}"}
 
 
+def prepare_paths(out: str | pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Resolve (sheet_path, doc_path) from --out.
+
+    A path ending in `.csv` writes the CSV directly to that file and places
+    REVIEW.md beside it in the parent directory, rather than creating a
+    directory named `sheet.csv/`. Any other path is treated as an output
+    directory holding `review.csv` and `REVIEW.md`.
+    """
+    target = pathlib.Path(out)
+    if target.suffix.lower() == ".csv":
+        if target.is_dir():
+            raise SystemExit(
+                f"{target} is an existing directory, not a CSV file; "
+                "pass a directory name or remove the directory first")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target, target.parent / "REVIEW.md"
+    target.mkdir(parents=True, exist_ok=True)
+    return target / "review.csv", target / "REVIEW.md"
+
+
 def prepare(candidates_path: str | pathlib.Path, out_dir: str | pathlib.Path) -> dict:
-    """Write review.csv and REVIEW.md into out_dir; return the funnel counts."""
-    out_dir = pathlib.Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Write the review sheet CSV and REVIEW.md; return the funnel counts."""
+    sheet, doc_path = prepare_paths(out_dir)
     with open(candidates_path, newline="") as handle:
         reader = csv.DictReader(handle)
         columns = list(reader.fieldnames or [])
@@ -171,7 +190,6 @@ def prepare(candidates_path: str | pathlib.Path, out_dir: str | pathlib.Path) ->
         if column not in columns:
             columns.append(column)
     columns = ordered_columns(columns)
-    sheet = out_dir / "review.csv"
     with sheet.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
@@ -185,9 +203,11 @@ def prepare(candidates_path: str | pathlib.Path, out_dir: str | pathlib.Path) ->
     counts = _funnel(rows)
     counts["pre_rejected"] = sum(1 for row in rows if _already_refused(row))
     _sanitize_review_sheet(sheet, columns)
+    counts["sheet_path"] = str(sheet)
+    counts["doc_path"] = str(doc_path)
     # Said out loud in the document, because deciding rows for a reviewer
     # without telling them is worse than asking about rows they cannot judge.
-    (out_dir / "REVIEW.md").write_text(_document(counts, sheet.name))
+    doc_path.write_text(_document(counts, sheet.name))
     return counts
 
 

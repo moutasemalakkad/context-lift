@@ -47,7 +47,8 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 
-from .mine import fingerprint, strip_comments
+from .gate import _is_parameter_column, _PARAMETER_VALUE, strip_comments_preserving_strings
+from .mine import fingerprint
 
 # How many DIFFERENT query shapes must contain a formula before it is a
 # convention rather than one analyst's arithmetic. Three is the lowest number
@@ -55,31 +56,146 @@ from .mine import fingerprint, strip_comments
 # kept 8 formulas of 27 distinct ones.
 MIN_TIMES = 3
 
-# `sum(x) - sum(y)`, `sum(x) + sum(y)`: an aggregate combined with another
-# aggregate over named columns. Bounded repetition and no nesting, so it
-# cannot backtrack: one estate's 401-million-row lesson was about unbounded
-# work, and a regex over 4,000 statements is the same class of risk.
-_FORMULA = re.compile(
-    r"\b(sum|count|avg|min|max)\s*\(\s*([A-Za-z_][\w.]{0,60})\s*\)"
-    r"\s*([-+*/])\s*"
-    r"(sum|count|avg|min|max)\s*\(\s*([A-Za-z_][\w.]{0,60})\s*\)", re.I)
+# Column identifier with optional table alias and backtick/double quotes.
+_COL_REF = r'(?:[`"]?[A-Za-z_][\w]{0,60}[`"]?\.)?[`"]?[A-Za-z_][\w]{0,60}[`"]?'
+_AGG_ARG = (
+    rf"(?:distinct\s+)?(?:coalesce\s*\(\s*(?:cast\s*\(\s*)?({_COL_REF})"
+    rf"(?:\s+as\s+[A-Za-z0-9_(),\s]{{1,30}}\))?(?:\s*::\s*[A-Za-z0-9_()]{{1,25}})?"
+    rf"\s*,\s*0(?:\.0+)?\s*\)"
+    rf"|cast\s*\(\s*({_COL_REF})\s+as\s+[A-Za-z0-9_(),\s]{{1,30}}\)"
+    rf"|({_COL_REF})(?:\s*::\s*[A-Za-z0-9_()]{{1,25}})?)"
+)
+_AGG_CALL = (
+    rf"(?:(?:coalesce|nullif)\s*\(\s*)?"
+    rf"\b(sum|count|avg|min|max)\s*\(\s*{_AGG_ARG}\s*\)"
+    rf"(?:\s*,\s*0(?:\.0+)?\s*\))?"
+)
 
-# `CASE col WHEN 'x' THEN 'y' WHEN ... END`: a code table written inline,
-# which is a vocabulary somebody never wrote down anywhere else.
-_MAPPING = re.compile(
-    r"\bcase\s+([A-Za-z_][\w.]{0,60})\s+"
-    r"((?:when\s+'[^']{1,30}'\s+then\s+'[^']{1,60}'\s*){2,12})", re.I)
-_WHEN_THEN = re.compile(r"when\s+'([^']{1,30})'\s+then\s+'([^']{1,60})'", re.I)
+# `sum(x) - sum(y)`, `coalesce(sum(x), 0) - coalesce(sum(y), 0)`,
+# `sum(x) / nullif(sum(y), 0)`.
+_FORMULA = re.compile(
+    rf"{_AGG_CALL}\s*([-+*/])\s*{_AGG_CALL}",
+    re.I,
+)
+# `safe_divide(sum(x), sum(y))`
+_SAFE_DIVIDE_FORMULA = re.compile(
+    rf"\bsafe_divide\s*\(\s*{_AGG_CALL}\s*,\s*{_AGG_CALL}\s*\)",
+    re.I,
+)
+# Row-level arithmetic inside one aggregate: `sum(l.debit_amt - l.credit_amt)`,
+# `sum(coalesce(a, 0) - coalesce(b, 0))`, `sum(qty * unit_price)`.
+_INNER_ARG = (
+    rf"(?:coalesce\s*\(\s*(?:cast\s*\(\s*)?({_COL_REF})"
+    rf"(?:\s+as\s+[A-Za-z0-9_(),\s]{{1,30}}\))?(?:\s*::\s*[A-Za-z0-9_()]{{1,25}})?"
+    rf"\s*,\s*0(?:\.0+)?\s*\)"
+    rf"|cast\s*\(\s*({_COL_REF})\s+as\s+[A-Za-z0-9_(),\s]{{1,30}}\)"
+    rf"|({_COL_REF})(?:\s*::\s*[A-Za-z0-9_()]{{1,25}})?)"
+)
+_INNER_FORMULA = re.compile(
+    rf"\b(sum|avg|min|max)\s*\(\s*{_INNER_ARG}\s*([-+*/])\s*{_INNER_ARG}\s*\)",
+    re.I,
+)
+
+# Simple CASE: `CASE col WHEN 'x' THEN 'y' ... END` (also numeric codes).
+_SIMPLE_CASE_HEAD = re.compile(rf"^\s*({_COL_REF})\s+(?=when\b)", re.I)
+_SIMPLE_WHEN = re.compile(
+    r"\bwhen\s+(?:'([^']{1,30})'|(\d{1,12}))\s+then\s+'([^']{1,60})'", re.I)
+
+# Searched CASE: `CASE WHEN col = 'P' THEN 'Posted' WHEN col = 'D' THEN 'Draft' END`
+_SEARCHED_WHEN_EQ = re.compile(
+    rf"\bwhen\s+({_COL_REF})\s*=\s*(?:'([^']{{1,30}})'|(\d{{1,12}}))\s+then\s+'([^']{{1,60}})'",
+    re.I,
+)
+_SEARCHED_WHEN_IN = re.compile(
+    rf"\bwhen\s+({_COL_REF})\s+in\s*\(([^()]{{1,160}})\)\s+then\s+'([^']{{1,60}})'",
+    re.I,
+)
+
+# WHERE / ON categorical code filters: `WHERE h.status = 'POSTED'`, `!= 'VOID'`, `IN (...)`
+_WHERE_CLAUSE_START = re.compile(r"\b(?:WHERE|HAVING|QUALIFY|ON)\b", re.I)
+_WHERE_CLAUSE_END = re.compile(
+    r"\b(?:JOIN|WHERE|HAVING|QUALIFY|GROUP\s+BY|ORDER\s+BY|LIMIT|OFFSET|"
+    r"WINDOW|UNION|EXCEPT|INTERSECT|SELECT)\b|;",
+    re.I,
+)
+
+
+def _iter_case_blocks(text: str) -> list[str]:
+    """Extract balanced `CASE ... END` inner bodies without crossing END boundaries."""
+    from .gate import _strip_comments_and_mask_strings
+    masked = _strip_comments_and_mask_strings(text)
+    stack: list[int] = []
+    blocks: list[str] = []
+    for match in re.finditer(r"\b(?:CASE|END)\b", masked, re.I):
+        word = match.group(0).upper()
+        if word == "CASE":
+            stack.append(match.end())
+        elif stack:
+            start = stack.pop()
+            blocks.append(text[start:match.start()])
+    return blocks
+_WHERE_EQ = re.compile(
+    rf"({_COL_REF})\s*(=|!=|<>)\s*'([^']{{1,40}})'",
+    re.I,
+)
+_WHERE_IN = re.compile(
+    rf"({_COL_REF})\s+(not\s+)?in\s*\(([^()]{{1,240}})\)",
+    re.I,
+)
+_DATE_LIKE = re.compile(r"^\d{4}[-/]\d{2}(?:[-/]\d{2})?$")
 
 
 def _bare(name: str) -> str:
     """`t.line_total_shipping_amt` -> `line_total_shipping_amt`.
 
-    The table alias is noise: the same formula written by two analysts with
-    different aliases is one convention, and counting them apart would hide
-    it below the threshold.
+    Strips table aliases, backticks, and double quotes so the same column
+    written in BigQuery, DuckDB, or ANSI SQL counts as one convention.
     """
-    return name.rsplit(".", 1)[-1].lower()
+    cleaned = (name or "").replace("`", "").replace('"', "").strip()
+    return cleaned.rsplit(".", 1)[-1].lower()
+
+
+def _first_nonempty(*values: str | None) -> str:
+    for v in values:
+        if v:
+            return v
+    return ""
+
+
+def _is_code_literal(value: str) -> bool:
+    text = (value or "").strip()
+    if not text or len(text) > 40:
+        return False
+    if "%" in text or "_" == text:
+        return False
+    if _DATE_LIKE.match(text) or _PARAMETER_VALUE.search(text):
+        return False
+    return True
+
+
+def _where_code_filters(text: str) -> list[tuple[str, str, str]]:
+    """Extract `(bare_column, code, meaning)` triples from WHERE/HAVING/ON filters."""
+    found: list[tuple[str, str, str]] = []
+    for start in _WHERE_CLAUSE_START.finditer(text):
+        end_match = _WHERE_CLAUSE_END.search(text, start.end())
+        span = text[start.end():end_match.start() if end_match else len(text)]
+        for col_raw, op, val in _WHERE_EQ.findall(span):
+            col = _bare(col_raw)
+            if not col or _is_parameter_column(col) or not _is_code_literal(val):
+                continue
+            meaning = ("excluded by default (WHERE filter)" if op in ("!=", "<>")
+                       else "included by default (WHERE filter)")
+            found.append((col, val.strip(), meaning))
+        for col_raw, negated, body in _WHERE_IN.findall(span):
+            col = _bare(col_raw)
+            if not col or _is_parameter_column(col):
+                continue
+            meaning = ("excluded by default (WHERE filter)" if negated
+                       else "included by default (WHERE filter)")
+            for val in re.findall(r"'([^']{1,40})'", body):
+                if _is_code_literal(val):
+                    found.append((col, val.strip(), meaning))
+    return found
 
 
 def metric_formulas(sqls: list[str], min_times: int = MIN_TIMES,
@@ -87,22 +203,42 @@ def metric_formulas(sqls: list[str], min_times: int = MIN_TIMES,
                     ) -> list[tuple[str, int]]:
     """Arithmetic over aggregates that many different queries agree on.
 
-    Returns (formula, how many query SHAPES contained it), most-repeated
-    first. Counting shapes and not statements matters: one nightly report run
-    400 times is one convention, not 400.
+    Handles aggregate-op-aggregate (`sum(a) - sum(b)`, wrapped in COALESCE /
+    NULLIF / CAST / `::type`), `safe_divide(sum(a), sum(b))`, and row-level
+    arithmetic inside an aggregate (`sum(a - b)`, `sum(a * b)`).
     """
     excluded = exclude_fingerprints or set()
     shapes: dict[str, set[str]] = defaultdict(set)
     for sql in sqls:
-        text = strip_comments(sql or "")
+        text = strip_comments_preserving_strings(sql or "")
         shape = fingerprint(text)
         if shape in excluded:
             continue
-        for f1, c1, op, f2, c2 in _FORMULA.findall(text):
-            a, b = _bare(c1), _bare(c2)
-            if a == b:
-                continue                    # sum(x) - sum(x) is not a formula
-            shapes[f"{f1.lower()}({a}) {op} {f2.lower()}({b})"].add(shape)
+        for m in _FORMULA.finditer(text):
+            f1 = m.group(1).lower()
+            c1 = _bare(_first_nonempty(m.group(2), m.group(3), m.group(4)))
+            op = m.group(5)
+            f2 = m.group(6).lower()
+            c2 = _bare(_first_nonempty(m.group(7), m.group(8), m.group(9)))
+            if not c1 or not c2 or c1 == c2:
+                continue
+            shapes[f"{f1}({c1}) {op} {f2}({c2})"].add(shape)
+        for m in _SAFE_DIVIDE_FORMULA.finditer(text):
+            f1 = m.group(1).lower()
+            c1 = _bare(_first_nonempty(m.group(2), m.group(3), m.group(4)))
+            f2 = m.group(5).lower()
+            c2 = _bare(_first_nonempty(m.group(6), m.group(7), m.group(8)))
+            if not c1 or not c2 or c1 == c2:
+                continue
+            shapes[f"{f1}({c1}) / {f2}({c2})"].add(shape)
+        for m in _INNER_FORMULA.finditer(text):
+            fn = m.group(1).lower()
+            c1 = _bare(_first_nonempty(m.group(2), m.group(3), m.group(4)))
+            op = m.group(5)
+            c2 = _bare(_first_nonempty(m.group(6), m.group(7), m.group(8)))
+            if not c1 or not c2 or c1 == c2:
+                continue
+            shapes[f"{fn}({c1} {op} {c2})"].add(shape)
     return sorted(((f, len(s)) for f, s in shapes.items() if len(s) >= min_times),
                   key=lambda pair: (-pair[1], pair[0]))
 
@@ -110,26 +246,72 @@ def metric_formulas(sqls: list[str], min_times: int = MIN_TIMES,
 def code_mappings(sqls: list[str], min_times: int = MIN_TIMES,
                   exclude_fingerprints: set[str] | None = None
                   ) -> list[tuple[str, tuple[tuple[str, str], ...], int]]:
-    """Inline code tables many different queries agree on.
+    """Inline code tables and repeated WHERE code filters that many queries agree on.
 
     Returns (column, ((code, meaning), ...), shapes) most-repeated first.
-    `company_code '1000' -> 'CL'` is a vocabulary entry the warehouse never
-    wrote down, and an agent cannot guess it.
+    Extracts simple CASE (`CASE col WHEN '1000' THEN 'CL' ...`), searched CASE
+    (`CASE WHEN col = 'P' THEN 'Posted' ...`), and repeated WHERE/ON code
+    filters (`WHERE status = 'POSTED'`, `WHERE status != 'VOID'`).
     """
     excluded = exclude_fingerprints or set()
-    shapes: dict[tuple, set[str]] = defaultdict(set)
+    case_shapes: dict[tuple, set[str]] = defaultdict(set)
+    where_shapes: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+
     for sql in sqls:
-        text = strip_comments(sql or "")
+        text = strip_comments_preserving_strings(sql or "")
         shape = fingerprint(text)
         if shape in excluded:
             continue
-        for column, body in _MAPPING.findall(text):
-            pairs = tuple(sorted((c.strip(), m.strip())
-                                 for c, m in _WHEN_THEN.findall(body)))
-            if len(pairs) >= 2:
-                shapes[(_bare(column), pairs)].add(shape)
-    out = [(col, pairs, len(s)) for (col, pairs), s in shapes.items()
-           if len(s) >= min_times]
+
+        # 1 & 2. Balanced CASE ... END blocks (both simple and searched CASE)
+        for body in _iter_case_blocks(text):
+            head = _SIMPLE_CASE_HEAD.match(body)
+            if head:
+                column = head.group(1)
+                pairs = tuple(sorted(set(
+                    ((c_str or c_num).strip(), m.strip())
+                    for c_str, c_num, m in _SIMPLE_WHEN.findall(body[head.end():])
+                )))
+                if len(pairs) >= 2:
+                    case_shapes[(_bare(column), pairs)].add(shape)
+                continue
+
+            by_col: dict[str, list[tuple[str, str]]] = defaultdict(list)
+            for col_raw, c_str, c_num, label in _SEARCHED_WHEN_EQ.findall(body):
+                by_col[_bare(col_raw)].append(((c_str or c_num).strip(), label.strip()))
+            for col_raw, in_body, label in _SEARCHED_WHEN_IN.findall(body):
+                col = _bare(col_raw)
+                for c_val in re.findall(r"'([^']{1,30})'|(\b\d{1,12}\b)", in_body):
+                    code = (c_val[0] or c_val[1]).strip()
+                    if code:
+                        by_col[col].append((code, label.strip()))
+            for col, raw_pairs in by_col.items():
+                pairs = tuple(sorted(set(raw_pairs)))
+                if col and len(pairs) >= 2:
+                    case_shapes[(col, pairs)].add(shape)
+
+        # 3. Repeated WHERE/ON code filters
+        for col, code, meaning in _where_code_filters(text):
+            where_shapes[(col, code, meaning)].add(shape)
+
+    out: list[tuple[str, tuple[tuple[str, str], ...], int]] = []
+    case_columns: set[str] = set()
+    for (col, pairs), seen in case_shapes.items():
+        if len(seen) >= min_times:
+            out.append((col, pairs, len(seen)))
+            case_columns.add(col)
+
+    # Group surviving WHERE code filters by column (skipping columns already
+    # covered by an explicit CASE vocabulary mapping).
+    where_by_col: dict[str, list[tuple[str, str, set[str]]]] = defaultdict(list)
+    for (col, code, meaning), seen in where_shapes.items():
+        if len(seen) >= min_times and col not in case_columns:
+            where_by_col[col].append((code, meaning, seen))
+    for col, entries in where_by_col.items():
+        pairs = tuple(sorted((code, meaning) for code, meaning, _s in entries))
+        count = max(len(seen) for _c, _m, seen in entries)
+        out.append((col, pairs, count))
+
     return sorted(out, key=lambda t: (-t[2], t[0]))
 
 
@@ -213,6 +395,7 @@ def render_vocabulary(mappings: list[tuple[str, tuple, int]]) -> str:
 # wrong so much as answering a different question than the one asked.
 _CALENDAR_GRAIN = re.compile(
     r"\b(?:extract\s*\(\s*(week|month|quarter|year)\b"
+    r"|date_trunc\s*\(\s*'(week|month|quarter|year)'"
     r"|date_trunc\s*\([^,]{1,60},\s*(week|month|quarter|year)\b)", re.I)
 
 
@@ -227,8 +410,8 @@ def golds_using_a_calendar_grain(golds: list[tuple[str, str, str]],
     """
     out = []
     for gid, question, sql in golds:
-        for match in _CALENDAR_GRAIN.finditer(strip_comments(sql or "")):
-            grain = (match.group(1) or match.group(2) or "").lower()
+        for match in _CALENDAR_GRAIN.finditer(strip_comments_preserving_strings(sql or "")):
+            grain = (match.group(1) or match.group(2) or match.group(3) or "").lower()
             column = f"fiscal_{grain}"
             if grain and column in fiscal_columns:
                 out.append((gid, grain, column))
@@ -238,8 +421,10 @@ def golds_using_a_calendar_grain(golds: list[tuple[str, str, str]],
 
 def fiscal_columns_in(sqls: list[str]) -> set[str]:
     """The fiscal grain columns this warehouse actually uses."""
+    from .gate import _strip_comments_and_mask_strings
+    cleaned = " ".join(_strip_comments_and_mask_strings(s or "") for s in sqls)
     found = set(re.findall(r"\bfiscal_(week|month|period|quarter|half|year)\b",
-                           " ".join(sqls), re.I))
+                           cleaned, re.I))
     return {f"fiscal_{g.lower()}" for g in found}
 
 
@@ -255,7 +440,7 @@ def golds_using_half_a_formula(golds: list[tuple[str, str, str]],
     convention scores wrong against that key.
 
     Only the FIRST operand is checked. `sum(b)` alone is usually a different
-    question -- "how much discount did we give" is a fair thing to ask -- and
+    question: "how much discount did we give" is a fair thing to ask, and
     flagging it would bury the real cases.
     """
     parsed = []
@@ -264,9 +449,13 @@ def golds_using_half_a_formula(golds: list[tuple[str, str, str]],
                              formula)
         if match:
             parsed.append((match.group(2), match.group(5), formula, times))
+            continue
+        inner = re.fullmatch(r"(\w+)\((\w+)\s*([-+*/])\s*(\w+)\)", formula)
+        if inner:
+            parsed.append((inner.group(2), inner.group(4), formula, times))
     out = []
     for gid, _question, sql in golds:
-        text = strip_comments(sql or "").lower()
+        text = strip_comments_preserving_strings(sql or "").lower()
         for first, second, formula, times in parsed:
             if re.search(rf"\b{re.escape(first)}\b", text) \
                     and not re.search(rf"\b{re.escape(second)}\b", text):

@@ -33,9 +33,11 @@ from typing import Callable
 from .executor import (BIGQUERY_PRICE_AS_OF, BIGQUERY_USD_PER_TIB, Executor,
                        comment_text, is_read_only, strip_comments)
 from .gate import (DEGENERATE, LIMIT_NO_ORDER, MISSING_LITERAL, NO_ACCESS, OVER_BUDGET,
-                   TABLE_GONE, WHOLE_ROW, ZERO_ROWS, GateFinding, gate_one,
+                   TABLE_GONE, WHOLE_ROW, ZERO_ROWS, GateFinding,
+                   _strip_comments_and_mask_strings, all_cte_names, gate_one,
                    literal_on_wrong_column, missing_literals, missing_projection,
-                   orders_rows, question_names_order)
+                   orders_rows, question_names_order,
+                   strip_comments_preserving_strings)
 
 # String and number literals differ between two runs of the same report, so
 # they are masked before fingerprinting: "WHERE region='EMEA'" and
@@ -179,11 +181,13 @@ def written_by_a_tool(sql: str) -> bool:
 # is no canonical answer to copy and this is new ground rather than a
 # reinvention.
 _COPY_TABLE = re.compile(
-    r"\b\w+_(?:backup|bkp|archv|archive|old|new\d*|copy|tmp|temp|v\d+)\b"
+    r"\b\w+_(?:backup|bkp|archv|archive|old|new\d*|copy|tmp|temp)\b"
     r"|\bbackup_\w+|\b\w+_stg\b|\bstg_\w+", re.I)
+_VERSIONED_TABLE = re.compile(r"^(.+)_v(\d+)$", re.I)
 _COMPARISON_VERDICT = re.compile(
     r"'(?:PASS|FAIL|MATCH|MISMATCH|OK|NOK)'"
-    r"|\bas\s+\w*(?:pass_fail|match_status|comparison|_diff|_delta)\b"
+    r"|\bas\s+\w*(?:pass_fail|match_status|comparison_status|reconcil\w*|"
+    r"(?:count|row|rows|row_count|record)_(?:diff|delta))\b"
     r"|\b(?:pass_fail|is_match|row_count_match)\b", re.I)
 _ROW_COUNT_CHECK = re.compile(
     r"\b(?:src|source|bkp|backup|old|new|stg|dm)_row_count\b"
@@ -191,24 +195,35 @@ _ROW_COUNT_CHECK = re.compile(
     r"|\bas\s+(?:src|source|bkp|backup|old|new|stg)_\w*count\b", re.I)
 
 
+def _has_paired_version_tables(sql: str) -> bool:
+    """True when a query joins two versioned copies of the same base table
+    (e.g. `erp_gl_hdr_v1` and `erp_gl_hdr_v2`), not a single production `_v2`."""
+    bases: dict[str, set[str]] = {}
+    for table in tables_named(sql):
+        bare = table.rsplit(".", 1)[-1].lower()
+        match = _VERSIONED_TABLE.match(bare)
+        if match:
+            bases.setdefault(match.group(1), set()).add(f"v{match.group(2)}")
+        else:
+            bases.setdefault(bare, set()).add("")
+    return any(len(versions) >= 2 and any(v.startswith("v") for v in versions)
+               for versions in bases.values())
+
+
 def compares_two_copies(sql: str) -> bool:
     """True when the SQL reconciles one copy of the data against another.
 
-    A migration check, not a question. See the comment above for what each
-    signal is and what it was measured at.
-
-    Deliberately requires TWO signals, not one. A single `_stg` table name is
-    common in a warehouse where staging is where the data lives, and dropping
-    every query that touches one would throw away real questions: on the
-    estate this was written from, one gold asking for size-code counts by
-    planning group reads a staging table and is a perfectly good business
-    question. Two signals together -- a copy-shaped table AND a comparison
-    verdict, say -- is what a reconciliation looks like and an analyst's
-    question does not.
+    A migration check, not a question. Requires TWO signals together so a
+    single staging table or a production versioned table with a business
+    variance column (`erp_gl_hdr_v2` with `AS budget_diff`) is never dropped.
     """
-    text = strip_comments(sql or "")
-    hits = sum(bool(pattern.search(text)) for pattern in
-               (_COPY_TABLE, _COMPARISON_VERDICT, _ROW_COUNT_CHECK))
+    text = strip_comments_preserving_strings(sql or "")
+    has_copy = bool(_COPY_TABLE.search(text)) or _has_paired_version_tables(text)
+    hits = (
+        int(has_copy)
+        + int(bool(_COMPARISON_VERDICT.search(text)))
+        + int(bool(_ROW_COUNT_CHECK.search(text)))
+    )
     return hits >= 2
 
 
@@ -230,7 +245,7 @@ def fingerprint(sql: str) -> str:
     Two queries with the same fingerprint are the same report run with
     different parameters.
     """
-    text = strip_comments(sql or "")
+    text = strip_comments_preserving_strings(sql or "")
     text = _STRING_LITERAL.sub("'?'", text)
     text = _NUMBER_LITERAL.sub("?", text)
     text = _WHITESPACE.sub(" ", text).strip().rstrip(";").strip().lower()
@@ -578,24 +593,135 @@ def is_noise(sql: str, require_analytical: bool = False) -> bool:
     return False
 
 
+_FUNC_FROM = re.compile(
+    r"\b(?:EXTRACT|TRIM|SUBSTRING|OVERLAY|POSITION)\s*\([^()]*\bFROM\b[^()]*\)",
+    re.I,
+)
+_TABLE_REF_AFTER_KW = re.compile(
+    r"\b(?:FROM|JOIN)\s+((?:[`\"][\w.\-]+[`\"]|[\w\-]+)(?:\s*\.\s*(?:[`\"][\w.\-]+[`\"]|[\w\-]+))*)",
+    re.I,
+)
+
+
 def qualified_tables_named(sql: str) -> list[str]:
     """The distinct tables the SQL text names, as written but lower-cased and
-    without backticks, first mention first: `project.dataset.table` keeps its
-    project.
+    without quotes or backticks, first mention first: `project.dataset.table`
+    keeps its project.
 
-    `tables_named` is the two-part view of the same list, which is what the
-    scope and `spread` work in. The project only matters when the question is
-    whether the run can reach the table at all.
+    CTE aliases defined in WITH clauses and `FROM` inside function calls
+    (`EXTRACT(YEAR FROM order_date)`) are excluded so they are never counted
+    as warehouse tables.
     """
-    # backticks go first: BigQuery lets each part carry its own pair,
-    # `project`.`dataset`.`table`, and a match that stopped at the first
-    # closing backtick captured the project on 60% of one real log's shapes
-    text = strip_comments(sql or "").replace("`", "")
+    cte_names = all_cte_names(sql or "")
+    text = _strip_comments_and_mask_strings(sql or "")
+    # Remove `EXTRACT(part FROM col)` and similar function-local FROM clauses.
+    while True:
+        cleaned = _FUNC_FROM.sub(" ", text)
+        if cleaned == text:
+            break
+        text = cleaned
     found: list[str] = []
-    for name in re.findall(r"\b(?:FROM|JOIN)\s+([\w.\-]+)", text, re.I):
-        if name.lower() not in found:
-            found.append(name.lower())
+    for match in _TABLE_REF_AFTER_KW.finditer(text):
+        # Skip table-valued functions like UNNEST(...) or GENERATE_SERIES(...)
+        if text[match.end():].lstrip().startswith("("):
+            continue
+        raw = match.group(1)
+        name = re.sub(r"\s*\.\s*", ".", raw.replace("`", "").replace('"', "")).lower()
+        if not name or ("." not in name and name in cte_names):
+            continue
+        if name not in found:
+            found.append(name)
     return found
+
+
+_DUCKDB_USER_SCHEMAS_SQL = (
+    "SELECT DISTINCT table_schema FROM information_schema.tables "
+    "WHERE table_schema NOT IN ('information_schema', 'pg_catalog') "
+    "AND table_catalog NOT IN ('system', 'temp')"
+)
+
+
+def _duckdb_user_schema_count(target) -> int | None:
+    """Count non-system user schemas in a DuckDB executor or file path."""
+    if hasattr(target, "execute"):
+        res = target.execute(_DUCKDB_USER_SCHEMAS_SQL)
+        if not res.ok:
+            return None
+        return len({row.get("table_schema") for row in res.rows if row.get("table_schema")})
+    raw = str(target or "").strip()
+    path = raw.removeprefix("duckdb://")
+    try:
+        import duckdb
+    except ImportError:
+        return None
+    con = None
+    try:
+        con = duckdb.connect(path, read_only=(path != ":memory:"))
+        rows = con.execute(_DUCKDB_USER_SCHEMAS_SQL).fetchall()
+        return len({row[0] for row in rows if row and row[0]})
+    except Exception:
+        return None
+    finally:
+        if con is not None:
+            con.close()
+
+
+def is_single_schema_database(target) -> bool:
+    """True for SQLite or a single-schema DuckDB database where `--datasets`
+    cannot meaningfully narrow scope and `--all-datasets` should apply
+    automatically.
+
+    Always False for BigQuery, multi-schema DuckDB, and unknown warehouses.
+    """
+    if target is None:
+        return False
+    if hasattr(target, "execute"):
+        kind = (getattr(target, "dialect", None)
+                or getattr(target, "kind", None) or "").strip().lower()
+        if kind == "sqlite":
+            return True
+        if kind == "duckdb":
+            count = _duckdb_user_schema_count(target)
+            return count is not None and count <= 1
+        return False
+    spec = str(target).strip()
+    low = spec.lower()
+    if not low or low.startswith(("bq://", "bigquery://", "postgres://", "postgresql://", "snowflake://")):
+        return False
+    if low.startswith("duckdb://") or low.endswith((".duckdb", ".ddb")):
+        count = _duckdb_user_schema_count(spec)
+        return count is not None and count <= 1
+    if low == ":memory:" or low.startswith("sqlite://") or low.endswith((".db", ".sqlite", ".sqlite3")):
+        return True
+    return False
+
+
+def resolve_scope(
+    target,
+    datasets=None,
+    all_datasets: bool = False,
+) -> tuple[set[str] | None, bool]:
+    """Resolve effective dataset scope and whether `--all-datasets` is enabled.
+
+    Returns `(effective_datasets, effective_all_datasets)`.
+    When neither `datasets` nor `all_datasets` is specified, SQLite and
+    single-schema DuckDB automatically enable `all_datasets=True`, while
+    multi-schema DuckDB and BigQuery keep `all_datasets=False` so callers can
+    refuse to guess scope.
+    """
+    if isinstance(datasets, str):
+        parsed = {d.strip().lower() for d in datasets.split(",") if d.strip()}
+    elif datasets is not None:
+        parsed = {str(d).strip().lower() for d in datasets if str(d).strip()}
+    else:
+        parsed = set()
+    if parsed:
+        return parsed, False
+    if all_datasets:
+        return None, True
+    if is_single_schema_database(target):
+        return None, True
+    return None, False
 
 
 def tables_named(sql: str) -> list[str]:
@@ -660,6 +786,7 @@ def mine_candidates(
     drop_migration_checks: bool = True,
     max_question_literals: int | None = 2,
     datasets: set[str] | None = None,
+    all_datasets: bool = False,
     default_dataset: str | None = None,
     project: str | None = None,
     spread: bool = True,
@@ -806,6 +933,12 @@ def mine_candidates(
     primary = {key: (tables_named(sql) or [""])[0] for key, sql in exemplar.items()}
     if counts_out is not None:
         counts_out["shapes"] = len(exemplar)
+    if datasets is None and not all_datasets and is_single_schema_database(executor):
+        all_datasets = True
+        if counts_out is not None:
+            counts_out["auto_all_datasets"] = True
+    if all_datasets and not datasets:
+        datasets = None
     if datasets is not None:
         # scope by the primary table's dataset: the log knows nothing about
         # the difference between the warehouse and the part of it the work
@@ -1218,8 +1351,12 @@ def summarize(candidates: list[Candidate], datasets: list[str] | None = None,
                      + (f" across {len(seen_datasets)} datasets" if seen_datasets else "")
                      + f"; largest: {largest}; an even sample would put "
                      f"{1 / len(by_table):.0%} on each")
-    lines.append("  scope: datasets " + ", ".join(datasets) if datasets
-                 else "  scope: the whole log; --datasets A,B narrows it to the part the work is about")
+    if datasets:
+        lines.append("  scope: datasets " + ", ".join(datasets))
+    elif (counts or {}).get("auto_all_datasets"):
+        lines.append("  scope: the whole log (automatic --all-datasets for single-schema local database)")
+    else:
+        lines.append("  scope: the whole log; --datasets A,B narrows it to the part the work is about")
     if unqualified:
         lines.append(unqualified)
     dropped_migration = (counts or {}).get("migration_checks") or 0
