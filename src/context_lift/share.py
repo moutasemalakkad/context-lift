@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 # Every key that may leave, and nothing else. Adding one is a deliberate act
@@ -80,7 +81,14 @@ ALLOWED_TABLE_KEYS = (
     "term_count",
 )
 
-_WORD = re.compile(r"[A-Za-z0-9_.\-]{3,}")
+_TOKEN = re.compile(r"[\w-]+", re.UNICODE)
+_SEGMENT_SPLIT = re.compile(r"[./:]+")
+_GENERIC_SEGMENTS = frozenset({
+    "main", "temp", "public", "default", "dbo", "table", "round", "gates",
+    "reason", "verdict", "passed", "name", "none", "true", "false",
+    "real", "gain", "loss", "safe", "mixed", "data", "view", "prod",
+    "test", "info",
+})
 
 
 @dataclass
@@ -112,7 +120,8 @@ class Pseudonyms:
 
     def save(self, path: str | pathlib.Path) -> None:
         pathlib.Path(path).write_text(
-            json.dumps(self.mapping, indent=1, sort_keys=True), encoding="utf-8")
+            json.dumps(self.mapping, indent=1, sort_keys=True, ensure_ascii=False),
+            encoding="utf-8")
 
     @classmethod
     def load(cls, path: str | pathlib.Path, prefix: str = "table") -> "Pseudonyms":
@@ -152,17 +161,62 @@ def build(round_report: dict, tables: dict[str, dict] | None = None,
     return payload
 
 
+def _norm(text: str) -> str:
+    """Unicode NFC + casefold normalization for leak matching."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
+def _iter_strings(obj) -> list[str]:
+    """Collect every string value inside a nested JSON-like structure."""
+    found: list[str] = []
+    if isinstance(obj, str):
+        found.append(obj)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            found.extend(_iter_strings(val))
+    elif isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            found.extend(_iter_strings(item))
+    return found
+
+
 def find_leaks(payload: dict, forbidden: list[str]) -> list[str]:
     """Every forbidden string that appears anywhere in the built payload.
 
     The second control. The first one is the allowlist above, and this exists
     because an allowlisted field can still carry a name: a table inside an
-    error string, a project id inside a reason. Matching is case-insensitive
-    and substring-based, so `ACME-PROD` is caught by `acme-prod`.
+    error string, a project id inside a reason. Serializes with
+    `ensure_ascii=False` and applies NFC case-folded substring and token
+    matching so non-ASCII names, embedded substrings, and leaked segments of
+    qualified table identifiers are caught.
     """
-    text = json.dumps(payload).lower()
-    return sorted({term for term in forbidden
-                   if term and term.lower() in text})
+    serialized = _norm(json.dumps(payload, ensure_ascii=False))
+    raw_values = [_norm(s) for s in _iter_strings(payload)]
+    value_tokens = {tok for val in raw_values for tok in _TOKEN.findall(val)}
+
+    hits: set[str] = set()
+    for term in forbidden:
+        if not term:
+            continue
+        needle = _norm(term)
+        if not needle:
+            continue
+        if needle in serialized or any(needle in val for val in raw_values):
+            hits.add(term)
+            continue
+        if any(sep in needle for sep in (".", "/", ":")):
+            for seg in _SEGMENT_SPLIT.split(needle):
+                if len(seg) < 4 or seg in _GENERIC_SEGMENTS or seg.isdigit():
+                    continue
+                if seg in value_tokens:
+                    hits.add(term)
+                    break
+                if (len(seg) >= 6 or "_" in seg or "-" in seg) and any(
+                    seg in tok for tok in value_tokens
+                ):
+                    hits.add(term)
+                    break
+    return sorted(hits)
 
 
 def export(round_report: dict, tables: dict[str, dict] | None = None,

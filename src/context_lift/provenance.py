@@ -97,6 +97,33 @@ class Provenance:
         return body
 
 
+def _check_value(path: str, value) -> None:
+    """Recursively refuse any string (or dict key) longer than MAX_STRING."""
+    if isinstance(value, str):
+        if len(value) > MAX_STRING:
+            raise SystemExit(
+                f"provenance aspect: {path} holds {len(value)} characters, "
+                f"over the {MAX_STRING} allowed. Anything over {MAX_STRING} "
+                "is prose, and prose is how a question or a SQL fragment "
+                "gets into a record any catalogViewer can read")
+        return
+    if isinstance(value, dict):
+        for inner_key, inner_value in value.items():
+            if isinstance(inner_key, str) and len(inner_key) > MAX_STRING:
+                raise SystemExit(
+                    f"provenance aspect: key under {path} holds "
+                    f"{len(inner_key)} characters, over the {MAX_STRING} "
+                    f"allowed. Anything over {MAX_STRING} is prose, and prose "
+                    "is how a question or a SQL fragment gets into a record "
+                    "any catalogViewer can read")
+            _check_value(f"{path}.{inner_key}", inner_value)
+        return
+    if isinstance(value, (list, tuple, set)):
+        for index, item in enumerate(value):
+            _check_value(f"{path}[{index}]", item)
+        return
+
+
 def check_payload(body: dict) -> None:
     """Refuse a payload that could carry a question or a SQL fragment.
 
@@ -105,29 +132,16 @@ def check_payload(body: dict) -> None:
     understand its own inputs, and the next one will be wrong in a way nobody
     notices.
     """
+    if not isinstance(body, dict):
+        raise SystemExit(
+            f"provenance aspect: payload must be a dict, got {type(body).__name__}")
     for key, value in body.items():
         if key not in ALLOWED_KEYS:
             raise SystemExit(
                 f"provenance aspect: {key!r} is not on the allowlist. Every "
                 "field is named deliberately because any catalogViewer can "
                 "read this aspect and an agent can read it through MCP")
-        if isinstance(value, str) and len(value) > MAX_STRING:
-            raise SystemExit(
-                f"provenance aspect: {key!r} holds {len(value)} characters. "
-                f"Anything over {MAX_STRING} is prose, and prose is how a "
-                "question or a SQL fragment gets into a record any "
-                "catalogViewer can read")
-        if isinstance(value, list):
-            for row in value:
-                if isinstance(row, dict):
-                    for inner, text in row.items():
-                        if isinstance(text, str) and len(text) > MAX_STRING:
-                            raise SystemExit(
-                                f"provenance aspect: {key}[].{inner} holds "
-                                f"{len(text)} characters, over the "
-                                f"{MAX_STRING} allowed. A gate's detail "
-                                "sentence quotes table and column names; send "
-                                "the name and the outcome, not the sentence")
+        _check_value(repr(key), value)
 
 
 def gate_rows(gates) -> list[dict]:
@@ -135,12 +149,22 @@ def gate_rows(gates) -> list[dict]:
 
     A detail is written for the person at the keyboard and quotes table
     names, column names and question text, which is exactly what may not go
-    into an aspect.
+    into an aspect. A gate name over MAX_STRING characters is refused rather
+    than silently truncated.
     """
     rows = []
     for gate in gates or []:
         name, passed = (gate[0], gate[1]) if isinstance(gate, tuple) else (gate.name, gate.passed)
-        rows.append({"name": name[:MAX_STRING], "passed": bool(passed)})
+        if not isinstance(name, str):
+            raise SystemExit(
+                f"provenance aspect: gate name must be a string, got {type(name).__name__}")
+        if len(name) > MAX_STRING:
+            raise SystemExit(
+                f"provenance aspect: gate name holds {len(name)} characters, "
+                f"over the {MAX_STRING} allowed. Refusing rather than "
+                "truncating because prose is how a question or a SQL fragment "
+                "gets into a record any catalogViewer can read")
+        rows.append({"name": name, "passed": bool(passed)})
     return rows
 
 

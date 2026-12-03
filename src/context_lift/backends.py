@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
-"""LLM backends for the judge and the generator — each is a Callable[[str], str].
+"""LLM backends for the judge and the generator: each is a Callable[[str], str].
 
 The judge and generator depend only on "give a prompt, get text back", so a
 backend is just a function. That dependency injection keeps them testable
@@ -12,17 +12,19 @@ can know what a run cost without a second seam: `usage`, a dict of
 calls / prompt_tokens / output_tokens / thought_tokens that grows with
 each call, and `count_tokens(text) -> int` for an estimate before any
 paid call. Setting `budget_usd` makes a backend stop answering (it returns
-"" and sets `usage["stopped_at_budget"]`) once its spend crosses the line.
+"" and sets `usage["stopped_at_budget"]`) once its spend would cross the line.
 """
 from __future__ import annotations
 
+import math
 import os
+import shlex
 import sys
 import threading
 import time
+from typing import Callable, Sequence
 
 from . import identity
-from typing import Callable
 
 # USD per million tokens on Vertex AI, prompts up to 200K tokens.
 # Source: https://cloud.google.com/vertex-ai/generative-ai/pricing
@@ -37,6 +39,9 @@ PRICES_USD_PER_MILLION = {
     "gemini-2.5-pro": {"input": 1.25, "output": 10.00},
 }
 PRICES_AS_OF = "2026-09-01"
+
+# Small float tolerance for binary-float sums such as 0.01 + 0.01 + 0.01 <= 0.03.
+_BUDGET_EPS = 1e-12
 
 
 def price_table(model: str, input_price: float | None = None,
@@ -55,15 +60,55 @@ def price_table(model: str, input_price: float | None = None,
             "output_per_million_usd": output_rate, "as_of": PRICES_AS_OF}
 
 
-def estimate_cost_usd(prices: dict | None, prompt_tokens: int,
-                      output_tokens: int, thought_tokens: int = 0) -> float | None:
+def _raw_cost_usd(prices: dict | None, prompt_tokens: int,
+                  output_tokens: int, thought_tokens: int = 0) -> float | None:
+    """Unrounded USD cost for internal budget accounting."""
     if prices is None:
         return None
-    return round(
+    return (
         prompt_tokens * prices["input_per_million_usd"] / 1e6
-        + (output_tokens + thought_tokens) * prices["output_per_million_usd"] / 1e6,
-        4,
+        + (output_tokens + thought_tokens) * prices["output_per_million_usd"] / 1e6
     )
+
+
+def estimate_cost_usd(prices: dict | None, prompt_tokens: int,
+                      output_tokens: int, thought_tokens: int = 0) -> float | None:
+    raw = _raw_cost_usd(prices, prompt_tokens, output_tokens, thought_tokens)
+    if raw is None:
+        return None
+    return round(raw, 4)
+
+
+def _valid_budget(budget: object) -> bool:
+    """True when `budget` is a finite, strictly positive number (not bool)."""
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)):
+        return False
+    return math.isfinite(budget) and budget > 0.0
+
+
+def _worst_case_call_usd(
+    prompt: str,
+    prices: dict | None,
+    max_output_tokens: int,
+    thinking_budget: int,
+) -> float:
+    """Conservative pre-call USD upper bound used to reserve budget before RPC.
+
+    Computed purely locally (no network count_tokens RPC under the lock):
+    every UTF-8 byte in the prompt is at most one token plus a small framing
+    margin, and output + thinking tokens are bounded by their configured caps.
+    """
+    if prices is None:
+        return 0.0
+    est_prompt_tokens = max(1, len(prompt.encode("utf-8"))) + 32
+    est_output_tokens = max(0, int(max_output_tokens))
+    if thinking_budget > 0:
+        est_thought_tokens = int(thinking_budget)
+    elif thinking_budget < 0:
+        est_thought_tokens = max(est_output_tokens, DEFAULT_THINKING_BUDGET)
+    else:
+        est_thought_tokens = 0
+    return _raw_cost_usd(prices, est_prompt_tokens, est_output_tokens, est_thought_tokens) or 0.0
 
 
 def _new_usage() -> dict:
@@ -83,7 +128,7 @@ def _new_usage() -> dict:
     #
     # It matters for what this project measures. Implicit caching needs 2,048
     # prompt tokens on Gemini 2.5 Flash, so a big shared context arm is above
-    # the floor and a small per-question arm is below it -- the cache
+    # the floor and a small per-question arm is below it: the cache
     # structurally favours the arm that sends more.
     return {"calls": 0, "prompt_tokens": 0, "output_tokens": 0,
             "thought_tokens": 0, "cached_tokens": 0, "stopped_at_budget": False,
@@ -131,9 +176,27 @@ def echo_backend(response: str) -> Callable[[str], str]:
 
     def _call(prompt: str) -> str:
         with lock:
+            if usage["stopped_at_budget"]:
+                return ""
+            in_tokens = _call.count_tokens(prompt)
+            out_tokens = _call.count_tokens(response)
+            budget = _call.budget_usd
+            prices = _call.prices
+            if budget is not None:
+                if not _valid_budget(budget) or prices is None:
+                    usage["stopped_at_budget"] = True
+                    return ""
+                spent_usd = _raw_cost_usd(
+                    prices, usage["prompt_tokens"],
+                    usage["output_tokens"], usage["thought_tokens"],
+                ) or 0.0
+                est_call_usd = _raw_cost_usd(prices, in_tokens, out_tokens, 0) or 0.0
+                if spent_usd + est_call_usd > budget + _BUDGET_EPS:
+                    usage["stopped_at_budget"] = True
+                    return ""
             usage["calls"] += 1
-            usage["prompt_tokens"] += _call.count_tokens(prompt)
-            usage["output_tokens"] += _call.count_tokens(response)
+            usage["prompt_tokens"] += in_tokens
+            usage["output_tokens"] += out_tokens
         return response
 
     _call.usage = usage
@@ -160,6 +223,7 @@ def gemini_backend(
     temperature: float = 0.0,
     request_timeout_ms: int = 120_000,
     api_key: str | None = None,
+    budget_usd: float | None = None,
 ) -> Callable[[str], str]:
     """Return a backend that sends the prompt to Gemini and returns its text.
 
@@ -168,7 +232,7 @@ def gemini_backend(
 
     thinking_budget is kept non-zero on purpose: judging SQL equivalence is
     open-ended reasoning, and Gemini 2.5 spends reasoning tokens *before* the
-    answer — a zero budget plus the short output cap would truncate the two-line
+    answer; a zero budget plus the short output cap would truncate the two-line
     verdict. temperature=0 makes the verdict reproducible. A model at least as
     strong as the one under test reduces self-preference bias (a judge favoring
     output shaped like its own).
@@ -183,7 +247,7 @@ def gemini_backend(
     refuse_forbidden_project(project or os.environ.get("GOOGLE_CLOUD_PROJECT"),
                              "model calls")
 
-    # An AI Studio developer key is a real convenience -- it needs no GCP
+    # An AI Studio developer key is a real convenience: it needs no GCP
     # project at all, which is the whole point for somebody trying this tool
     # for the first time. It is NOT a drop-in swap, and an environment
     # variable alone must not choose it.
@@ -238,56 +302,97 @@ def gemini_backend(
                                            headers=identity.headers()))
     usage = _new_usage()
     lock = threading.Lock()
+    cond = threading.Condition(lock)
+    state = {"reserved_usd": 0.0}
 
-    def _over_budget() -> bool:
-        if _call.budget_usd is None:
-            return False
-        spent = estimate_cost_usd(_call.prices, usage["prompt_tokens"],
-                                  usage["output_tokens"], usage["thought_tokens"])
-        return spent is not None and spent >= _call.budget_usd
+    def _spent_usd(prices: dict | None) -> float:
+        return _raw_cost_usd(
+            prices,
+            usage["prompt_tokens"],
+            usage["output_tokens"],
+            usage["thought_tokens"],
+        ) or 0.0
 
     def _call(prompt: str) -> str:
-        with lock:
-            if usage["stopped_at_budget"] or _over_budget():
-                usage["stopped_at_budget"] = True
-                return ""
-        config = types.GenerateContentConfig(
-            temperature=temperature,
-            max_output_tokens=max_output_tokens,
-            thinking_config=types.ThinkingConfig(thinking_budget=thinking_budget),
-        )
-        # a quota or overload answer (429, 503) is a wait, not a failure: the
-        # SDK's own retry gives up in seconds, and one 429 used to end a whole
-        # mine run with a traceback. Five waits of 2, 4, 8, 16, 32 seconds.
-        for attempt in range(RETRY_WAITS_SECONDS + 1):
-            try:
-                resp = client.models.generate_content(model=model, contents=prompt, config=config)
-                break
-            except errors.APIError as exc:
-                if exc.code not in (429, 500, 503) or attempt == RETRY_WAITS_SECONDS:
-                    raise
-                wait = 2 ** (attempt + 1)
-                # Counted before the sleep, so a caller reading `usage`
-                # from another thread sees the retry while it is happening
-                # rather than after it finishes.
-                with lock:
-                    usage["retries"] += 1
-                    usage["retry_seconds"] += wait
-                    usage["last_retry_code"] = exc.code
-                time.sleep(wait)
-        meta = resp.usage_metadata
-        with lock:
-            usage["calls"] += 1
-            usage["prompt_tokens"] += getattr(meta, "prompt_token_count", 0) or 0
-            usage["output_tokens"] += getattr(meta, "candidates_token_count", 0) or 0
-            usage["thought_tokens"] += getattr(meta, "thoughts_token_count", 0) or 0
-            # Two names for one number: `usage_metadata` calls it
-            # cached_content_token_count and newer SDK surfaces call it
-            # total_cached_tokens. Read both and take whichever answered, so
-            # an SDK upgrade does not silently zero this.
-            usage["cached_tokens"] += (
-                getattr(meta, "cached_content_token_count", 0)
-                or getattr(meta, "total_cached_tokens", 0) or 0)
+        reservation = 0.0
+        with cond:
+            while True:
+                if usage["stopped_at_budget"]:
+                    return ""
+                budget = _call.budget_usd
+                prices = _call.prices
+                if budget is None:
+                    break
+                if not _valid_budget(budget) or prices is None:
+                    usage["stopped_at_budget"] = True
+                    cond.notify_all()
+                    return ""
+                spent_usd = _spent_usd(prices)
+                est_call_usd = _worst_case_call_usd(
+                    prompt, prices, max_output_tokens, thinking_budget,
+                )
+                if spent_usd + est_call_usd > budget + _BUDGET_EPS:
+                    usage["stopped_at_budget"] = True
+                    cond.notify_all()
+                    return ""
+                if state["reserved_usd"] + spent_usd + est_call_usd <= budget + _BUDGET_EPS:
+                    state["reserved_usd"] += est_call_usd
+                    reservation = est_call_usd
+                    break
+                # In-flight calls hold reservations that may reconcile below
+                # worst-case; wait for one to finish before deciding.
+                cond.wait()
+
+        resp = None
+        try:
+            config = types.GenerateContentConfig(
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                thinking_config=types.ThinkingConfig(thinking_budget=thinking_budget),
+            )
+            # a quota or overload answer (429, 503) is a wait, not a failure: the
+            # SDK's own retry gives up in seconds, and one 429 used to end a whole
+            # mine run with a traceback. Five waits of 2, 4, 8, 16, 32 seconds.
+            for attempt in range(RETRY_WAITS_SECONDS + 1):
+                try:
+                    resp = client.models.generate_content(
+                        model=model, contents=prompt, config=config)
+                    break
+                except errors.APIError as exc:
+                    if exc.code not in (429, 500, 503) or attempt == RETRY_WAITS_SECONDS:
+                        raise
+                    wait = 2 ** (attempt + 1)
+                    # Counted before the sleep, so a caller reading `usage`
+                    # from another thread sees the retry while it is happening
+                    # rather than after it finishes.
+                    with lock:
+                        usage["retries"] += 1
+                        usage["retry_seconds"] += wait
+                        usage["last_retry_code"] = exc.code
+                    time.sleep(wait)
+        finally:
+            with cond:
+                state["reserved_usd"] = max(0.0, state["reserved_usd"] - reservation)
+                if resp is not None:
+                    meta = getattr(resp, "usage_metadata", None)
+                    usage["calls"] += 1
+                    usage["prompt_tokens"] += getattr(meta, "prompt_token_count", 0) or 0
+                    usage["output_tokens"] += getattr(meta, "candidates_token_count", 0) or 0
+                    usage["thought_tokens"] += getattr(meta, "thoughts_token_count", 0) or 0
+                    # Two names for one number: `usage_metadata` calls it
+                    # cached_content_token_count and newer SDK surfaces call it
+                    # total_cached_tokens. Read both and take whichever answered, so
+                    # an SDK upgrade does not silently zero this.
+                    usage["cached_tokens"] += (
+                        getattr(meta, "cached_content_token_count", 0)
+                        or getattr(meta, "total_cached_tokens", 0) or 0
+                    )
+                    budget = _call.budget_usd
+                    prices = _call.prices
+                    if budget is not None and _valid_budget(budget) and prices is not None:
+                        if _spent_usd(prices) >= budget - _BUDGET_EPS:
+                            usage["stopped_at_budget"] = True
+                cond.notify_all()
         return resp.text or ""
 
     def count_tokens(text: str) -> int:
@@ -304,7 +409,7 @@ def gemini_backend(
 
     _call.usage = usage
     _call.count_tokens = count_tokens
-    _call.budget_usd = None
+    _call.budget_usd = budget_usd
     _call.prices = price_table(model)
     return _call
 
@@ -313,7 +418,27 @@ class CredentialsMissing(RuntimeError):
     """Raised instead of a 40-line traceback when Vertex has no credentials."""
 
 
-def command_backend(command: str, timeout: float | None = None) -> Callable[[str], str]:
+def _parse_command(command: str | Sequence[str]) -> list[str]:
+    """Split a runner command into an argv list without invoking a shell."""
+    if isinstance(command, str):
+        try:
+            argv = shlex.split(command, posix=(os.name != "nt"))
+        except ValueError as exc:
+            raise ValueError(f"invalid runner command {command!r}: {exc}") from exc
+    elif isinstance(command, (list, tuple)):
+        argv = [str(part) for part in command]
+    else:
+        raise TypeError(
+            f"command must be a string or sequence of arguments, got {type(command).__name__}")
+    if not argv or not argv[0].strip():
+        raise ValueError("runner command must not be empty")
+    return argv
+
+
+def command_backend(
+    command: str | Sequence[str],
+    timeout: float | None = None,
+) -> Callable[[str], str]:
     """Any program as the generator: the agent under test, in any language.
 
     A prompt-to-text function cannot hold a router, a catalog lookup and a
@@ -324,6 +449,10 @@ def command_backend(command: str, timeout: float | None = None) -> Callable[[str
     plain text or as a JSON object with `sql` and optionally `table`, the
     routed table, so routing and writing are graded separately.
 
+    `command` is parsed with `shlex.split` and executed with `shell=False`
+    (never `shell=True`), so shell metacharacters are passed literally to the
+    program instead of being interpreted by `/bin/sh`.
+
     A non-zero exit or a timeout is an empty answer, counted in `usage` and
     with the stderr kept, not an exception: an agent that fails is a
     measurement, and retrying it three times would be three failures. The
@@ -332,22 +461,37 @@ def command_backend(command: str, timeout: float | None = None) -> Callable[[str
     not three samples, and a caller checks that with one question first.
     """
     import subprocess
-    import sys
 
+    argv = _parse_command(command)
     usage = _new_usage()
     usage.update({"failures": 0, "timeouts": 0})
+    lock = threading.Lock()
 
     def _call(payload: str) -> str:
-        usage["calls"] += 1
+        with lock:
+            usage["calls"] += 1
         try:
-            done = subprocess.run(command, shell=True, input=payload, capture_output=True,
-                                  text=True, timeout=timeout)
+            done = subprocess.run(
+                argv,
+                shell=False,
+                input=payload,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
         except subprocess.TimeoutExpired:
-            usage["timeouts"] += 1
+            with lock:
+                usage["timeouts"] += 1
             print(f"runner timed out after {timeout}s: {payload[:120]}", file=sys.stderr)
             return ""
+        except OSError as exc:
+            with lock:
+                usage["failures"] += 1
+            print(f"runner failed to start ({argv[0]!r}): {exc}", file=sys.stderr)
+            return ""
         if done.returncode != 0:
-            usage["failures"] += 1
+            with lock:
+                usage["failures"] += 1
             print(f"runner exit {done.returncode}: {(done.stderr or '').strip()[:400]}",
                   file=sys.stderr)
             return ""
