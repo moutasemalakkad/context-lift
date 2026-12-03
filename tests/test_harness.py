@@ -372,10 +372,10 @@ def test_a_row_cap_that_cut_a_result_excludes_the_question_instead_of_scoring_it
 
 
 def test_a_cut_prediction_is_named_as_the_cut_side():
-    """Which side was cut decides what a person does next: a cut answer key is
-    a gold to narrow, a cut prediction is a question the agent over-answered."""
+    """When only the prediction exceeds the row cap while the answer key is
+    complete, grade it as PRED_ROW_CAP_EXCEEDED (wrong), never excluded."""
     from context_lift.executor import ExecResult
-    from context_lift.harness import ROW_CAP_HIT, _Answers, _evaluate_one
+    from context_lift.harness import PRED_ROW_CAP_EXCEEDED, _Answers, _evaluate_one
 
     class CutsThePrediction:
         def execute(self, sql):
@@ -386,7 +386,9 @@ def test_a_cut_prediction_is_named_as_the_cut_side():
     result = _evaluate_one(answers, ("q1", "how many?", "SELECT 1", "SELECT 1 -- pred"),
                            None)
 
-    assert result.verdict == ROW_CAP_HIT
+    assert result.verdict == PRED_ROW_CAP_EXCEEDED
+    assert result.execution_correct is False
+    assert result.adjusted_correct is False
     assert "the prediction" in result.detail and "the answer key" not in result.detail
 
 

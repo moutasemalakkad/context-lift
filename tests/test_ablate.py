@@ -308,14 +308,17 @@ def test_pooled_reports_get_a_clustered_by_question_line():
     assert text.count("significant at 0.05") == 2      # both, never one
 
 
-def test_a_tied_question_abstains_from_the_clustered_test():
-    # q1 flips in exactly 1 of 2 reps: no majority either way, so it carries
-    # no clustered evidence - the pooled count books it, the clustered drops it.
+def test_a_half_rep_flip_is_preserved_not_discarded_in_clustered_test():
+    # q1 drops from 2/2 (1.0) to 1/2 (0.5): d_1 = -0.5. Cluster-level paired
+    # inference over d_i preserves this signal rather than discarding even-K
+    # ties as majority-vote abstentions.
     without = pool([_report([("q1", True)]), _report([("q1", True)])])
     with_ = pool([_report([("q1", False)]), _report([("q1", True)])])
     report = ablate(without, with_)
     assert report.mcnemar.b == 1          # pooled sees the flip
-    assert report.clustered.b == 0        # clustered sees a tie, abstains
+    assert report.clustered.b == 1        # clustered preserves d_1 = -0.5 < 0
+    assert report.clustered.p_value == 1.0
+    assert report.lift == pytest.approx(-0.5)
 
 
 def test_flips_summary_labels_a_both_lists_question_as_unstable():
@@ -389,27 +392,28 @@ def test_identical_repetitions_are_named_as_copies_in_the_verdict():
 
 
 def test_the_lift_line_carries_an_interval_on_the_paired_difference():
-    # 4 fixed, 0 broke, 16 pairs: the Wald interval pinned in test_metrics
+    # 4 fixed, 0 broke, 16 pairs: continuity-corrected Tango score CI pinned in
+    # test_metrics, including 0 consistently with exact McNemar p = 0.125.
     without = _report([(f"q{i}", False) for i in range(16)])
     with_ = _report([(f"q{i}", i < 4) for i in range(16)])
 
     report = ablate(without, with_)
 
-    assert report.lift_interval() == pytest.approx((0.0378, 0.4622), abs=5e-4)
-    assert "  lift            : +25.0%  [+3.8%, +46.2%]" in report.summary()
+    assert report.lift_interval() == pytest.approx((-0.0834, 0.5560), abs=5e-4)
+    assert "  lift            : +25.0%  [-8.3%, +55.6%]" in report.summary()
     assert "no interval of its own" not in report.summary()
 
 
 def test_the_lift_interval_is_per_question_when_repetitions_are_pooled():
     # q2 fixed in all three reps, q1 unchanged: per question that is 1 fixed
-    # of 2, not 3 fixed of 6, and the line says so
+    # of 2, not 3 fixed of 6, and identical copies give the same interval as K=1
     without = pool([_report([("q1", True), ("q2", False)])] * 3)
     with_ = pool([_report([("q1", True), ("q2", True)])] * 3)
 
     report = ablate(without, with_)
 
     assert report.n_defended == 2
-    assert report.lift_interval() == pytest.approx((-0.193, 1.0), abs=5e-4)
+    assert report.lift_interval() == pytest.approx((-0.7609, 1.0), abs=5e-4)
     assert "per question)" in report.summary()
 
 

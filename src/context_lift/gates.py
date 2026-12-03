@@ -29,8 +29,8 @@ from dataclasses import dataclass
 
 from .leakage import normalize_sql
 from .power import (DEFAULT_BREAK_RATE, DEFAULT_TARGET_POINTS,
-                    expected_disagreements, floor_on_disagreements, power,
-                    rates_for, smallest_resolvable)
+                    MIN_RESOLVABLE_POWER, can_resolve, expected_disagreements,
+                    floor_on_disagreements, smallest_resolvable)
 
 # A rules file is for meaning: what a column holds, which rows to exclude, what
 # a word means. Pasted SQL in it is an example bank in the wrong place, where
@@ -304,36 +304,21 @@ SHARED_GROUND_FLOOR = 0.50
 
 def resolvable_lift(n_holdout: int, target_points: float = DEFAULT_TARGET_POINTS,
                     break_rate: float = DEFAULT_BREAK_RATE,
-                    forced: bool = False) -> Gate:
+                    forced: bool = False,
+                    min_power: float = MIN_RESOLVABLE_POWER) -> Gate:
     """Can this reserved half resolve the effect being paid for?
 
-    The gate that was missing, and its absence cost five paid rounds on one
-    enterprise estate. Each reported NOT PROVEN honestly. None of them could
-    have reported anything else, and nothing said so.
+    Delegates resolvability to `power.can_resolve` (the single source of
+    truth for exact McNemar power), requiring both the best-case (zero-break)
+    ceiling and the exact power at `break_rate` to meet `min_power`.
 
-    A round is scored on the questions that DISAGREE between the two arms.
-    A question right in both arms carries no information and neither does one
-    wrong in both. With `d` disagreements all falling one way the exact
-    two-sided p is `2 * (1/2)^d`, so **six unanimous disagreements is the
-    cheapest significant result that exists** and five cannot reach 0.05 in
-    any arrangement.
-
-    That is what this refuses on: the EXPECTED number of questions that move
-    at all. It is arithmetic about the design rather than a guess about the
-    writing, which is why it can be checked before anything is bought. The
-    2026-09-12 round on that estate produced 1 fixed and 3 broke -- four
-    disagreements, p = 0.6250 -- against a reserved half of 29 whose expected
-    count at the target was 3.2.
+    Gating on exact power rather than raw `expected_disagreements` eliminates
+    the perverse break-rate inversion where higher `break_rate` inflated raw
+    disagreements and allowed an underpowered set to pass. Higher `break_rate`
+    can now only make this gate harder to pass, never easier.
 
     The power figure is printed whether the gate passes or fails, because
     "this set resolves a lift above 30 points" is evidence and "ok" is not.
-
-    `target_points` is the effect the operator is paying to see. Its default
-    is the largest deployable written-context effect this framework has
-    measured on an enterprise warehouse: the worked-example rung of
-    `docs/CASE_STUDY.md`. Declaring a bigger target is a commitment, not a
-    loophole -- a round that declares 50 points and finds 6 was wrong about
-    its context, not about its set.
     """
     name = "resolvable lift"
     if n_holdout <= 0:
@@ -341,21 +326,23 @@ def resolvable_lift(n_holdout: int, target_points: float = DEFAULT_TARGET_POINTS
     expected = expected_disagreements(n_holdout, target_points, break_rate)
     floor = floor_on_disagreements()
     smallest = smallest_resolvable(n_holdout, break_rate)
-    reached = power(n_holdout, *rates_for(target_points, break_rate))
+    resolvable, reached, _best_case = can_resolve(
+        n_holdout, target_points, break_rate, min_power=min_power
+    )
     resolves = (f"resolves a lift above {smallest:.0f} points"
                 if smallest else "resolves no lift at any size")
     detail = (f"{n_holdout} reserved questions, targeting +{target_points:g} "
               f"points: {expected:.1f} questions expected to move, "
               f"{reached:.0%} power; {resolves}")
-    if expected < floor and forced:
+    if not resolvable and forced:
         return Gate(name, True, detail + ". FORCED with --force: this round "
                     "cannot reach a verdict, and any p it prints is a "
                     "property of the set rather than of the context")
-    if expected < floor:
+    if not resolvable:
         return Gate(name, False,
-                    detail + f". Fewer than {floor} questions are expected to "
-                    "move, and " + str(floor) + " unanimous is the cheapest "
-                    "significant result that exists, so this round cannot "
+                    detail + f". Power ({reached:.0%}) is below the {min_power:.0%} "
+                    f"minimum (and {floor} unanimous disagreements is the cheapest "
+                    "significant result that exists), so this round cannot "
                     "reach a verdict however the context is written. This is "
                     "a property of the SET, not the writing: add questions, "
                     "or declare the larger effect you are actually targeting "

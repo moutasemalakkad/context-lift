@@ -402,8 +402,8 @@ def test_the_bundle_carries_the_slide_sections_and_the_holdout_reading(tmp_path)
     assert (funnel["gate"]["n"], funnel["gate"]["flagged"]) == (2, 0)
     assert funnel["split"]["curate"] + funnel["split"]["holdout"] == 3 and funnel["split"]["holdout"] == 2
     assert verdict["spend"]["total_usd"] == 0.0 and verdict["spend"]["runs_with_spend"] == 0
-    assert verdict["lift_interval_text"] == "[-92.4 pts, +92.4 pts]"      # 1 fixed, 1 broke, 3 pairs
-    assert "difference [-92.4 pts, +92.4 pts] at 95%" in page
+    assert verdict["lift_interval_text"] == "[-84.8 pts, +84.8 pts]"      # 1 fixed, 1 broke, 3 pairs
+    assert "difference [-84.8 pts, +84.8 pts] at 95%" in page
     for heading in ("The reserved questions", "Failures by shape", "Rounds", "Routing accuracy",
                     "The question funnel", "Spend"):
         assert f"<h2>{heading}" in page, heading

@@ -62,17 +62,17 @@ class Perturbation:
         """The spec with this defect injected. The input is untouched."""
         changed = copy.deepcopy(spec)
         rebuilt = []
-        hits = 0
+        matched: set[int] = set()
         for filename, body in spec.rules:
             text = body
-            for find, replace in self.replacements:
+            for idx, (find, replace) in enumerate(self.replacements):
                 if find in text:
                     text = text.replace(find, replace)
-                    hits += 1
+                    matched.add(idx)
             rebuilt.append((filename, text))
-        if hits < len(self.replacements):
+        if len(matched) < len(self.replacements):
             raise SystemExit(
-                f"perturbation {self.name!r} matched {hits} of "
+                f"perturbation {self.name!r} matched {len(matched)} of "
                 f"{len(self.replacements)} replacement(s). The spec has "
                 f"changed under it, so this arm would be scored as a defect "
                 f"that costs nothing when the defect was never injected.")
@@ -364,14 +364,17 @@ def _rename_a_column(text: str) -> str:
     """Point the evidence at a column no table carries.
 
     The most-mentioned snake_case identifier gains a `_code` suffix
-    everywhere. Every sentence still reads correctly to a person and no
-    sentence can be executed, which is dbt's data-platform validation case
-    in a place where its cost can be measured.
+    everywhere (ties broken lexicographically so the choice is deterministic
+    across PYTHONHASHSEED values). Every sentence still reads correctly to a
+    person and no sentence can be executed, which is dbt's data-platform
+    validation case in a place where its cost can be measured.
     """
+    from collections import Counter
     names = _re.findall(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b", text)
     if not names:
         return text
-    top = max(set(names), key=names.count)
+    counts = Counter(names)
+    top = min(counts, key=lambda name: (-counts[name], name))
     return _re.sub(rf"\b{_re.escape(top)}\b", f"{top}_code", text)
 
 

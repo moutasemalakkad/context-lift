@@ -14,15 +14,15 @@ with a Wilson confidence interval:
 
 Two outcomes are excluded from the denominator because they carry no signal
 about the prediction:
-- EMPTY_BOTH  — gold and prediction both empty. The gold should have been
+- EMPTY_BOTH  : gold and prediction both empty. The gold should have been
                 removed by the gate first; counting it either way is
                 misleading (a model that returns nothing would "match").
-- GOLD_ERROR  — the gold query itself failed to run; it can't grade anything.
-- ROW_CAP_HIT — a row cap cut one of the two results, so comparing them
-  would answer a question nobody asked. Excluded, not wrong: a cut result
-  is an unknown answer, and calling it wrong invents a failure.
-A failed PREDICTION, by contrast, is a real wrong answer and counts as
-incorrect.
+- GOLD_ERROR  : the gold query itself failed to run; it can't grade anything.
+- ROW_CAP_HIT : a row cap cut the gold result (an oracle defect), so the
+                answer key is incomplete and cannot grade the prediction.
+A failed PREDICTION, or a prediction that exceeds the row cap when the gold did
+not (PRED_ROW_CAP_EXCEEDED, e.g. a Cartesian join regression), is a real wrong
+answer and counts as incorrect rather than excluded.
 """
 from __future__ import annotations
 
@@ -44,6 +44,7 @@ from .metrics import Proportion, proportion
 GOLD_ERROR = "GOLD_ERROR"
 PRED_ERROR = "PRED_ERROR"
 ROW_CAP_HIT = "ROW_CAP_HIT"
+PRED_ROW_CAP_EXCEEDED = "PRED_ROW_CAP_EXCEEDED"
 
 # What each verdict means, in words a business analyst can read. A field
 # engineer sits beside one, and a column of MATCH / MISMATCH / EMPTY_ONE /
@@ -56,7 +57,8 @@ VERDICT_MEANINGS = {
     "EMPTY_BOTH": "both sides returned no rows, so nothing was measured",
     "PRED_ERROR": "the agent's query did not run",
     "GOLD_ERROR": "the answer key's own query did not run",
-    "ROW_CAP_HIT": "a row cap cut one of the results, so they cannot be compared",
+    "ROW_CAP_HIT": "a row cap cut the answer key, so it cannot be compared",
+    "PRED_ROW_CAP_EXCEEDED": "the prediction exceeded the row cap while the answer key did not",
 }
 
 # The verdicts the one-sided judge reviews: wrong by the exact comparator,
@@ -352,19 +354,28 @@ def _evaluate_one(
             f"prediction failed: {pred.error}",
         )
 
-    # Excluded, not wrong. Comparing a full result to a cut one, or two results
-    # cut at different points, answers a question nobody asked: the comparator
-    # would report MISMATCH and the score would look fine and be wrong. A cut
-    # result is an unknown answer, and calling it wrong invents a failure.
-    # Raise --row-cap, or narrow the question, and run it again.
-    if gold.truncated or pred.truncated:
-        which = " and ".join(
-            [name for name, result in (("the answer key", gold), ("the prediction", pred))
-             if result.truncated])
+    # Only exclude ROW_CAP_HIT when the answer key (gold) itself hit the row
+    # cap: that is an oracle defect, so we do not know the complete ground truth.
+    if gold.truncated:
+        which = ("the answer key and the prediction" if pred.truncated
+                 else "the answer key")
         return QuestionResult(
             id_, question, ROW_CAP_HIT, None, None, False, "",
             f"the row cap cut {which}, so the two cannot be compared. "
             "Raise --row-cap or narrow the question",
+        )
+
+    # When the gold returned a complete result within the cap and only the
+    # prediction blew past the cap (e.g., an unguarded Cartesian join or
+    # missing GROUP BY / filter), the two result sets cannot match. Excluding
+    # it creates informative missingness that lets Cartesian-join regressions
+    # vanish from `broke` and clear `safety` as SAFE. Grade it WRONG.
+    if pred.truncated:
+        return QuestionResult(
+            id_, question, PRED_ROW_CAP_EXCEEDED, False, False, False, "",
+            f"different row count: gold {len(gold.rows)}, "
+            f"prediction >{len(pred.rows)} (the prediction exceeded the row cap)",
+            rows_preview=_rows_preview(gold.rows, pred.rows),
         )
 
     verdict = compare(gold, pred, gold_sql, extra_columns=extra_columns)

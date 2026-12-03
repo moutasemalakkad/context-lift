@@ -1341,10 +1341,10 @@ def test_routing_commands_derive_the_gold_table_from_the_gold_sql(tmp_path, caps
                        [("q1", "?", "SELECT a FROM sales.orders o JOIN sales.items i ON 1=1"),
                         ("q2", "?", "SELECT b FROM `p`.`ops`.`jobs`")])
 
-    assert load_routing_golds(golds) == [("q1", "sales.orders"), ("q2", "ops.jobs")]
-    catalog = tmp_path / "catalog.txt"; catalog.write_text("sales.orders\nops.jobs\n")
+    assert load_routing_golds(golds) == [("q1", "sales.orders|sales.items"), ("q2", "ops.jobs")]
+    catalog = tmp_path / "catalog.txt"; catalog.write_text("sales.orders\nsales.items\nops.jobs\n")
     assert main(["routing-gate", "--golds", golds, "--catalog", str(catalog)]) == 0
-    assert "2 questions, 2 golds" in capsys.readouterr().out
+    assert "2 questions, 3 golds" in capsys.readouterr().out
     preds = _write_csv(tmp_path / "routed.csv", ["id", "question", "gold_sql", "pred_table"],
                        [("q1", "?", "SELECT a FROM sales.orders", "sales.orders")])
     assert main(["score-routing", "--predictions", preds]) == 0
@@ -2078,11 +2078,11 @@ def test_the_first_report_defines_its_own_jargon(tmp_path, capsys):
 def test_every_verdict_the_scorer_can_print_has_a_meaning():
     """A code with no meaning is the defect; a meaning with no code is dead
     text. Both directions checked, so neither drifts."""
-    from context_lift.harness import (GOLD_ERROR, PRED_ERROR, ROW_CAP_HIT,
-                                  VERDICT_MEANINGS)
+    from context_lift.harness import (GOLD_ERROR, PRED_ERROR, PRED_ROW_CAP_EXCEEDED,
+                                  ROW_CAP_HIT, VERDICT_MEANINGS)
 
     printable = {"MATCH", "MISMATCH", "EMPTY_ONE", "EMPTY_BOTH", PRED_ERROR,
-                 GOLD_ERROR, ROW_CAP_HIT}
+                 GOLD_ERROR, ROW_CAP_HIT, PRED_ROW_CAP_EXCEEDED}
 
     assert set(VERDICT_MEANINGS) == printable
     assert all(VERDICT_MEANINGS[name] for name in printable)

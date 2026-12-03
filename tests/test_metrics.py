@@ -91,14 +91,25 @@ def test_mcnemar_stays_exact_past_a_thousand_disagreements():
     assert mcnemar_exact(550, 550).p_value == 1.0
 
 
-def test_paired_difference_interval_is_the_wald_form_on_the_discordant_pairs():
-    # 4 fixed, 0 broke, 16 pairs: d = 0.25, se = sqrt(4 - 1) / 16, z = 1.96
+def test_paired_difference_interval_is_consistent_with_exact_mcnemar():
+    # 4 fixed, 0 broke, 16 pairs: exact McNemar p = 0.125 (not significant),
+    # so the continuity-corrected Tango score CI includes 0 (unlike unadjusted
+    # Wald which gave [0.038, 0.462] and contradicted McNemar).
     low, high = paired_difference_interval(0, 4, 16)
-    assert (round(low, 3), round(high, 3)) == (0.038, 0.462)
+    assert (round(low, 3), round(high, 3)) == (-0.083, 0.556)
+    assert low <= 0.0 <= high
+    # At 6 fixed, 0 broke, exact McNemar p = 0.03125 < 0.05 and CI excludes 0.
+    low6, high6 = paired_difference_interval(0, 6, 16)
+    assert low6 > 0.0 and high6 <= 1.0
 
 
-def test_paired_difference_interval_is_a_point_when_the_arms_never_disagreed():
-    assert paired_difference_interval(0, 0, 3) == (0.0, 0.0)
+def test_paired_difference_interval_carries_uncertainty_when_the_arms_never_disagreed():
+    # 0 disagreements on 3 questions does not rule out a nonzero true lift;
+    # the interval is symmetric around 0 with honest finite-sample width.
+    low, high = paired_difference_interval(0, 0, 3)
+    assert low < 0.0 < high
+    assert low == pytest.approx(-high, abs=1e-12)
+    assert (round(low, 3), round(high, 3)) == (-0.792, 0.792)
 
 
 def test_paired_difference_interval_stays_inside_minus_one_and_one():

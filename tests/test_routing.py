@@ -165,7 +165,9 @@ def test_multi_table_routing_scores_coverage_not_just_equality():
     assert report.coverage.k == 1 and report.coverage.n == 2
     assert report.exact.k == 0
     assert report.table_recall.k == 3 and report.table_recall.n == 4
-    assert "q2  missing USERS" in report.summary()
+    assert report.table_precision.k == 3 and report.table_precision.n == 4
+    assert report.table_f1 == pytest.approx(0.75)
+    assert "q2  missing users" in report.summary()
 
 
 def test_multi_table_routing_is_case_insensitive_and_order_free():

@@ -23,8 +23,10 @@ import math
 from dataclasses import dataclass
 
 from .harness import EvalReport, QuestionResult
-from .metrics import (McNemarResult, Proportion, mcnemar_exact,
+from .metrics import (McNemarResult, Proportion, cluster_paired_interval,
+                      cluster_sign_flip_p, holm_bonferroni, mcnemar_exact,
                       mcnemar_from_vectors, paired_difference_interval, proportion)
+from .power import min_questions_best_case, questions_to_prove_rates
 from .triage import triage as triage_failures
 
 # questions_to_prove stops looking here; a lift that needs more is one the
@@ -60,11 +62,7 @@ def questions_for_target(target_pp: float,
     actually saw. That answers "how much bigger would this same swing need to
     be"; this answers "what could this set ever have seen". Both are printed.
     """
-    if target_pp <= 0:
-        return None
-    needed = DISCORDANT_PAIRS_FOR_SIGNIFICANCE / (target_pp / 100.0)
-    size = int(math.ceil(needed))
-    return size if size <= cap else None
+    return min_questions_best_case(target_pp, cap=cap)
 
 
 @dataclass(frozen=True)
@@ -132,7 +130,8 @@ def verdict(holdout: AblationReport,
 
     holdout_test = holdout.clustered or holdout.mcnemar
     holdout_moved = (holdout.mcnemar.b + holdout.mcnemar.c > 0
-                     and holdout_test.p_value < 0.05)
+                     and holdout_test.p_value < 0.05
+                     and holdout.lift != 0.0)
     if holdout_moved:
         word = "REAL GAIN" if holdout.lift > 0 else "REAL LOSS"
         return Verdict(
@@ -453,9 +452,30 @@ class AblationReport:
             return self.n_questions or self.n_paired
         return self.n_paired
 
+    def _question_diffs(self) -> list[float]:
+        """Per-question paired pass-rate differences d_i = y_bar_{i,treat} - y_bar_{i,ctrl}."""
+        diffs: list[float] = []
+        for entry in self.per_question:
+            base = entry.get("base") or ()
+            ctx = entry.get("ctx") or ()
+            if base and ctx:
+                diffs.append(sum(ctx) / len(ctx) - sum(base) / len(base))
+        return diffs
+
     def lift_interval(self, confidence: float = 0.95) -> tuple[float, float]:
-        """The interval the lift line prints, from the defended test's
-        discordant counts: per question when repetitions were pooled."""
+        """The 95% confidence interval on the paired lift.
+
+        For K > 1 repetitions, computes the cluster-level paired CI directly
+        over the per-question differences d_i = y_bar_{i,treat} - y_bar_{i,ctrl}
+        so within-question variance is preserved and the interval can never
+        disagree in sign with the point estimate or clustered p-value.
+        For K = 1 (or reports without per_question rows), uses the
+        continuity-corrected Tango score paired CI.
+        """
+        if (self.n_reps or 1) > 1 and self.per_question:
+            diffs = self._question_diffs()
+            if diffs:
+                return cluster_paired_interval(diffs, confidence)
         test = self.defended
         return paired_difference_interval(test.b, test.c, self.n_defended, confidence)
 
@@ -491,10 +511,11 @@ class AblationReport:
             return [f"at {n} questions this set can only prove a change above about "
                     f"{floor * 100:.0f} points (1/sqrt({n})); the {self.lift:+.1%} seen here "
                     "is inside that"]
-        needed = questions_to_prove(test.b, test.c, n)
-        if test.b == test.c == 0:
+        needed = (None if (self.lift > 0 and test.b >= test.c)
+                  else questions_to_prove(test.b, test.c, n))
+        if test.b == test.c == 0 and self.lift == 0.0:
             tail = "the two arms never disagreed on a single question"
-        elif test.b == test.c:
+        elif test.b == test.c and self.lift == 0.0:
             tail = ("as many questions broke as were fixed, so no number of questions "
                     "would prove a lift of this shape")
         elif needed is None:
@@ -631,7 +652,7 @@ class AblationReport:
                              "run each arm again before quoting this"
                              + (" (per-question and per-answer readings cannot differ here)"
                                 if self.clustered is not None else ""))
-        if self.reps_identical:
+        if self.reps_identical and (self.n_reps or 1) > 1:
             lines.append("  repetitions are identical within each arm: copies, not samples; "
                          "the per-question test is the only reading and no interval widens for them")
         if self.churn is not None:
@@ -832,47 +853,57 @@ def _failure_shapes(without_context: EvalReport, with_context: EvalReport,
             "with": dict(triage_failures(with_context, adjusted=adjusted).counts)}
 
 
+def _max_reps(ids: list[str]) -> int:
+    """Maximum repetition count observed for any base question id."""
+    counts: dict[str, int] = {}
+    for qid in ids:
+        base = qid.split("#rep")[0]
+        counts[base] = counts.get(base, 0) + 1
+    return max(counts.values()) if counts else 0
+
+
 def _reps_correctness_stable(ids: list[str], correct_a: list,
                              correct_b: list) -> float | None:
     """The share of questions scored the same way in every repetition.
 
-    The honest repeat check for a model that rewrites its SQL every time.
-    `_reps_identical` asks whether the text came back the same, which against a
-    real agent it never does: 0 of 52 answers matched across two runs of
-    identical arms on 2026-09-09. Correctness did, 50 of 52.
-
-    So text sameness cannot say whether K=1 is enough, and this can. A question
-    that scores differently between repetitions is noise the paired test has to
-    carry; a set where every question scores the same way twice has none.
+    Returns None when max_reps <= 1 (including single-run CLI reports whose
+    ids carry `#rep0` from `pool([single])`), because one repetition cannot
+    demonstrate stability.
     """
-    if not any("#rep" in qid for qid in ids):
+    if not any("#rep" in qid for qid in ids) or _max_reps(ids) <= 1:
         return None
-    seen: dict[tuple[str, str], set] = {}
+    seen: dict[tuple[str, str], list] = {}
     for qid, a, b in zip(ids, correct_a, correct_b):
         base = qid.split("#rep")[0]
-        seen.setdefault((base, "a"), set()).add(a)
-        seen.setdefault((base, "b"), set()).add(b)
-    if not seen:
+        seen.setdefault((base, "a"), []).append(a)
+        seen.setdefault((base, "b"), []).append(b)
+    multi = [vals for vals in seen.values() if len(vals) > 1]
+    if not multi:
         return None
-    return sum(1 for v in seen.values() if len(v) == 1) / len(seen)
+    return sum(1 for vals in multi if len(set(vals)) == 1) / len(multi)
 
 
 def _reps_identical(ids: list[str], answers_a: list, answers_b: list) -> bool | None:
     """Every question answered with the same TEXT in every repetition.
 
-    Kept because an echo or a deterministic backend does repeat itself, and
-    there it means the repetitions are copies rather than samples. Against a
-    model it is always false and says nothing; `_reps_correctness_stable` is
-    the one to read then.
+    Returns None when max_reps <= 1 (including single-run CLI reports whose
+    ids carry `#rep0` from `pool([single])`) or when answers are absent, so
+    K=1 never prints "repetitions are identical within each arm: copies, not
+    samples".
     """
-    if not any("#rep" in qid for qid in ids) or all(a is None for a in answers_a + answers_b):
+    if (not any("#rep" in qid for qid in ids)
+            or _max_reps(ids) <= 1
+            or all(a is None for a in answers_a + answers_b)):
         return None
-    seen: dict[tuple[str, str], set[str]] = {}
+    seen: dict[tuple[str, str], list[str]] = {}
     for qid, a, b in zip(ids, answers_a, answers_b):
         base = qid.split("#rep")[0]
-        seen.setdefault((base, "a"), set()).add(" ".join((a or "").split()))
-        seen.setdefault((base, "b"), set()).add(" ".join((b or "").split()))
-    return all(len(v) == 1 for v in seen.values())
+        seen.setdefault((base, "a"), []).append(" ".join((a or "").split()))
+        seen.setdefault((base, "b"), []).append(" ".join((b or "").split()))
+    multi = [vals for vals in seen.values() if len(vals) > 1]
+    if not multi:
+        return None
+    return all(len(set(vals)) == 1 for vals in multi)
 
 
 def ablate(
@@ -996,34 +1027,43 @@ def ablate(
         for base in per_question_a
     )
 
+    # Per-question pass rates y_bar_{i,ctrl}, y_bar_{i,treat} in [0, 1] and
+    # paired cluster differences d_i = y_bar_{i,treat} - y_bar_{i,ctrl}.
+    # Question-level mean lift d_bar = (1/n) * sum(d_i) matches
+    # rate_b.point - rate_a.point whenever all questions have equal K reps,
+    # and keeps equal per-question weights when pair_common drops a rep.
+    diffs = [
+        sum(per_question_b[base]) / len(per_question_b[base])
+        - sum(per_question_a[base]) / len(per_question_a[base])
+        for base in per_question_a
+    ]
+    question_lift = (sum(diffs) / len(diffs)) if diffs else (rate_b.point - rate_a.point)
+
     n_questions = n_reps = None
     clustered = None
     if any("#rep" in qid for qid in ids_a):
         n_questions = len(per_question_a)
         n_reps = max(len(v) for v in per_question_a.values())
-
-        def majority(votes: list[bool]) -> bool | None:
-            yes = sum(votes)
-            if yes * 2 == len(votes):
-                return None  # tie: no majority, the question abstains
-            return yes * 2 > len(votes)
-
-        clustered_b = clustered_c = 0
-        for base in per_question_a:
-            majority_a = majority(per_question_a[base])
-            majority_b = majority(per_question_b[base])
-            if majority_a is None or majority_b is None:
-                continue
-            if majority_a and not majority_b:
-                clustered_b += 1
-            elif majority_b and not majority_a:
-                clustered_c += 1
-        clustered = mcnemar_exact(clustered_b, clustered_c)
+        # Cluster-level paired inference directly over d_i:
+        # - preserves variance across repetitions,
+        # - never discards even-K ties (e.g., 2/4 = 0.5 vs 0/4 = 0.0),
+        # - strictly increases statistical power with K,
+        # - reduces identically to exact McNemar when K=1 or all reps are copies,
+        # - shares the exact same d_bar as lift and lift_interval(), making
+        #   sign reversals between point estimate, CI, p-value, and verdict
+        #   impossible.
+        clustered_b = sum(1 for d in diffs if d < -1e-12)
+        clustered_c = sum(1 for d in diffs if d > 1e-12)
+        clustered = McNemarResult(
+            b=clustered_b,
+            c=clustered_c,
+            p_value=cluster_sign_flip_p(diffs),
+        )
 
     return AblationReport(
         without_context=rate_a,
         with_context=rate_b,
-        lift=rate_b.point - rate_a.point,
+        lift=question_lift,
         mcnemar=mcnemar_from_vectors(vector_a, vector_b),
         n_paired=len(vector_a),
         adjusted=adjusted,
@@ -1095,11 +1135,15 @@ class Round:
     unpaired_ids: tuple[str, ...] = ()
     # Set when the arms carry pooled repetitions. Reps of one question share
     # its difficulty, so pooled discordant counts overstate the independent
-    # evidence; the clustered test collapses each question to a majority vote
-    # (ties drop out) and is the conservative read.
+    # evidence; the clustered test runs cluster-level paired inference over
+    # per-question pass-rate differences d_i and is the defended reading.
     n_questions: int | None = None
     n_reps: int | None = None
     clustered: McNemarResult | None = None
+    # Holm-Bonferroni multiplicity-adjusted p-values across sequential climb
+    # rounds (defended p-values vs baseline and vs previous round).
+    p_vs_baseline_adjusted: float | None = None
+    p_vs_previous_adjusted: float | None = None
 
     @property
     def regressed(self) -> bool:
@@ -1125,6 +1169,9 @@ class ClimbReport:
     # about. Kept whole so the word and its sentence come from the same
     # function ablate uses.
     final_vs_baseline: AblationReport | None = None
+    # Holm-Bonferroni adjusted defended p-values vs baseline for each
+    # post-baseline round (rounds[1:]).
+    adjusted_p_values: tuple[float, ...] = ()
 
     @property
     def total_gain(self) -> float:
@@ -1193,13 +1240,41 @@ class ClimbReport:
                 "  the raw rate is above the ladder score: at least one round's\n"
                 "  gain was inside the noise this many questions can resolve."
             )
-        # the last round against the baseline, in the word ablate and bundle use
+        # the last round against the baseline, guarded by Holm-Bonferroni
+        # multiplicity adjustment whenever more than one candidate round was
+        # tested sequentially against the baseline.
         if self.final_vs_baseline is not None:
             lines.append("")
-            lines.append(f"  ruling ({self.rounds[-1].label} vs {self.rounds[0].label}): "
-                         f"{verdict_word(self.final_vs_baseline)[0]}")
-            for sentence in self.final_vs_baseline.verdict_sentences():
-                lines.append(f"  {sentence}")
+            word, _raw_p = verdict_word(self.final_vs_baseline)
+            n_tested = len(self.rounds) - 1
+            final_adj_p = self.rounds[-1].p_vs_baseline_adjusted
+            downgraded = (
+                n_tested > 1
+                and final_adj_p is not None
+                and word in ("REAL GAIN", "REAL LOSS")
+                and final_adj_p >= 0.05
+            )
+            if downgraded:
+                n_q = self.final_vs_baseline.n_questions or self.final_vs_baseline.n_paired
+                needed = questions_for_target(DEFAULT_TARGET_PP)
+                word = "UNDERPOWERED" if (needed and n_q < needed) else "NOT PROVEN"
+                lines.append(
+                    f"  ruling ({self.rounds[-1].label} vs {self.rounds[0].label}): {word}"
+                )
+                lines.append(
+                    f"  after Holm-Bonferroni adjustment across {n_tested} sequential "
+                    f"rounds, adjusted p = {final_adj_p:.4f} (not significant at 0.05)"
+                )
+            else:
+                lines.append(f"  ruling ({self.rounds[-1].label} vs {self.rounds[0].label}): "
+                             f"{word}")
+                for sentence in self.final_vs_baseline.verdict_sentences():
+                    lines.append(f"  {sentence}")
+                if n_tested > 1 and final_adj_p is not None:
+                    lines.append(
+                        f"  Holm-Bonferroni adjusted p across {n_tested} sequential "
+                        f"rounds: {final_adj_p:.4f}"
+                    )
         if not self.holdout_used:
             lines.append("")
             lines.append(
@@ -1241,28 +1316,11 @@ def questions_to_prove(b: int, c: int, n: int, cap: int = PROVE_CAP) -> int | No
     """How many questions the discordant rates seen here (b of n broke, c of
     n fixed) would need before McNemar's exact test drops below 0.05.
 
-    Both counts are scaled in proportion, so the answer is "a set this many
-    times larger, moving the same way". None when b == c (no size proves an
-    even swing) or when nothing up to `cap` does. A binary search, because
-    the p-value falls with the size and the exact test on thousands of pairs
-    is not free.
+    Delegates to `power.questions_to_prove_rates` (the single source of truth
+    for sample-size calculations), scanning sequentially so discrete rounding
+    sawtooths never fool a binary search into missing the smallest size.
     """
-    if n == 0 or b == c:
-        return None
-
-    def p_at(size: int) -> float:
-        return mcnemar_exact(round(b * size / n), round(c * size / n)).p_value
-
-    if p_at(cap) >= 0.05:
-        return None
-    low, high = n, cap
-    while low < high:
-        middle = (low + high) // 2
-        if p_at(middle) < 0.05:
-            high = middle
-        else:
-            low = middle + 1
-    return low
+    return questions_to_prove_rates(b, c, n, cap=cap)
 
 
 def climb(
@@ -1310,6 +1368,15 @@ def climb(
     # exact failure Blum & Hardt's step exists to prevent, and it is the same
     # per-answer-against-per-question mistake found in the OVERFIT check and
     # in the perturbation example's power floor on the same day.
+    baseline_ids = (_scored_ids_adjusted(baseline_report) if adjusted
+                    else _scored_ids(baseline_report))
+    per_question: dict[str, int] = {}
+    for observation_id in baseline_ids:
+        base = observation_id.split("#rep")[0]
+        per_question[base] = per_question.get(base, 0) + 1
+    n_questions_total = len(per_question) or None
+    n_reps_total = max(per_question.values()) if per_question else None
+
     step = ladder_step(_questions_in(baseline_report))
     best = baseline_rate.point
     entries = [
@@ -1321,10 +1388,16 @@ def climb(
             gain_vs_previous=0.0,
             gain_vs_baseline=0.0,
             ladder_rate=best,
+            n_questions=n_questions_total,
+            n_reps=n_reps_total,
+            clustered=None,
+            p_vs_baseline_adjusted=None,
+            p_vs_previous_adjusted=None,
         )
     ]
 
     previous_report = baseline_report
+    comparisons: list[tuple[str, AblationReport, AblationReport, float]] = []
     against_baseline = None
     for label, report in rounds[1:]:
         # ablate() carries the id-alignment check; calling it keeps one
@@ -1334,34 +1407,47 @@ def climb(
         rate = against_previous.with_context
         if rate.point > best + step:
             best = rate.point
+        comparisons.append((label, against_previous, against_baseline, best))
+        previous_report = report
+
+    # Apply Holm-Bonferroni multiplicity correction across all sequential
+    # post-baseline rounds (on the defended p-values).
+    adj_vs_baseline = holm_bonferroni(
+        [ab_base.defended.p_value for _, _, ab_base, _ in comparisons]
+    )
+    adj_vs_previous = holm_bonferroni(
+        [ab_prev.defended.p_value for _, ab_prev, _, _ in comparisons]
+    )
+
+    for idx, (label, against_previous, against_baseline, ladder_val) in enumerate(comparisons):
         entries.append(
             Round(
                 label=label,
-                rate=rate,
+                rate=against_previous.with_context,
                 vs_previous=against_previous.mcnemar,
                 vs_baseline=against_baseline.mcnemar,
                 gain_vs_previous=against_previous.lift,
                 gain_vs_baseline=against_baseline.lift,
-                ladder_rate=best,
+                ladder_rate=ladder_val,
                 broke_ids=against_previous.broke_ids,
                 fixed_ids=against_previous.fixed_ids,
+                unpaired_ids=against_previous.unpaired_ids,
+                n_questions=against_baseline.n_questions,
+                n_reps=against_baseline.n_reps,
+                clustered=against_baseline.clustered,
+                p_vs_baseline_adjusted=adj_vs_baseline[idx],
+                p_vs_previous_adjusted=adj_vs_previous[idx],
             )
         )
-        previous_report = report
 
-    baseline_ids = (_scored_ids_adjusted(baseline_report) if adjusted
-                    else _scored_ids(baseline_report))
-    per_question: dict[str, int] = {}
-    for observation_id in baseline_ids:
-        base = observation_id.split("#rep")[0]
-        per_question[base] = per_question.get(base, 0) + 1
     return ClimbReport(
         rounds=entries,
         n_paired=len(baseline_vector),
         adjusted=adjusted,
         holdout_used=holdout_used,
         ladder_step=step,
-        n_questions=len(per_question) or None,
-        n_reps=max(per_question.values()) if per_question else None,
+        n_questions=n_questions_total,
+        n_reps=n_reps_total,
         final_vs_baseline=against_baseline,
+        adjusted_p_values=tuple(adj_vs_baseline),
     )
