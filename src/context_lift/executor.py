@@ -3,33 +3,35 @@
 """Database backends behind one interface.
 
 The harness, gate, and judge only ever need "run this SQL, give me rows".
-Where the rows come from — SQLite for examples/tests, BigQuery in production —
-is hidden behind the Executor protocol, so the core stays pure stdlib and the
-cloud backend lives behind an optional extra.
+Where the rows come from (SQLite for examples/tests, DuckDB for local extracts,
+BigQuery in production) is hidden behind the Executor protocol, so the core
+stays pure stdlib and cloud/DuckDB backends live behind optional extras.
 
 Safety rail shared by every backend: predicted SQL is untrusted model output,
 so a statement that isn't read-only is rejected before it ever reaches the
-database. The same check rejects a call that leaves the engine (EXTERNAL_QUERY,
-the AI.* functions, ML.GENERATE_* and the other remote ML functions): a
-federated query or a model call can write elsewhere and bill elsewhere, and
-its argument is a string the rail does not read. A remote UDF call, or
-ML.PREDICT over a remote model, cannot be told from a native one by text; the
-control for those is IAM, an account without bigquery.connections.use. For
-BigQuery the guard rides along with a dry-run that enforces
-maximum_bytes_billed. `--db bq://...` picks this backend through
-`backends_db.make_executor`.
+database. The same check rejects calls that leave the engine (EXTERNAL_QUERY,
+EXTERNAL_OBJECT_TRANSFORM, AI.*, ML.*, OBJ.*) and DuckDB filesystem, network,
+or metadata functions. Local backends (SQLiteExecutor and DuckDBExecutor) also
+lock down connections fail-closed at the engine layer, and all executors enforce
+row, timeout, and result-byte ceilings.
 """
 from __future__ import annotations
 
+import pathlib
 import re
 import sqlite3
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Iterable, Iterator, Protocol, runtime_checkable
 
 from . import identity
+
+DEFAULT_ROW_CAP = 10_000
+DEFAULT_TIMEOUT_SECONDS = 60.0
+DEFAULT_MAX_RESULT_BYTES = 50_000_000  # 50 MB total/per-cell result ceiling
 
 
 @dataclass(frozen=True)
@@ -82,239 +84,1077 @@ class Executor(Protocol):
         ...
 
 
-# Statements that modify data or schema. A read-only query must not begin with
-# these, and (to block data-modifying CTEs like WITH t AS (DELETE ...)) must
-# not contain them anywhere. The trade-off: a SELECT with the literal word
-# DROP inside a string is conservatively rejected. For untrusted model output
-# that's the safe direction.
-#
-# REPLACE and TRUNCATE are also scalar functions: REPLACE(s, 'a', 'b') and
-# TRUNCATE(x, 2) read a value, TRUNCATE TABLE t and REPLACE INTO t write. The
-# opening parenthesis tells them apart, so the word followed by "(" is let
-# through and the bare word is not.
-_WRITE_KEYWORDS = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|MERGE|"
-    r"GRANT|REVOKE|ATTACH|DETACH|VACUUM|PRAGMA|"
-    r"(?:TRUNCATE|REPLACE)(?!\s*\())\b",
-    re.IGNORECASE,
-)
-# Calls that leave the engine. EXTERNAL_QUERY runs its string argument on
-# another database; AI.* and the remote ML functions send data to a model
-# and bill the model project. Matched on the masked text, so the name in a
-# string or a comment is inert and a column called external_query_count is
-# not a call (no "(" follows it).
-_OUTSIDE_CALL = re.compile(
-    r"\b(EXTERNAL_QUERY|AI\.[A-Z_]+|ML\.(?:GENERATE_[A-Z_]+|UNDERSTAND_TEXT|TRANSLATE|"
-    r"PROCESS_DOCUMENT|TRANSCRIBE|ANNOTATE_IMAGE))\s*\(",
-    re.IGNORECASE,
-)
-# A SELECT that reads the FILESYSTEM rather than the database. DuckDB ships
-# these as ordinary table functions, so `SELECT content FROM
-# read_text('/etc/passwd')` starts with SELECT, names no write keyword, and
-# passed every check here until 2026-09-14. Verified: with
-# `duckdb.connect(db, read_only=True)`, that query returns the file.
-#
-# WHY THIS MATTERS HERE SPECIFICALLY. This tool executes SQL a MODEL wrote,
-# from a prompt built out of business context that people author and that
-# `mine` also reads out of a query log. A sentence in that context is an
-# untrusted input with a path to the filesystem behind it, and the result
-# lands in a CSV of answers.
-#
-# `read_only=True` is not the control people assume: it protects the database
-# FILE from writes and says nothing about reads elsewhere on disk.
-_FILE_READ = re.compile(
-    r"\b(read_text|read_blob|read_csv|read_csv_auto|read_json|read_json_auto|"
-    r"read_json_objects|read_ndjson|read_ndjson_auto|read_parquet|read_xlsx|"
-    r"parquet_scan|csv_scan|sniff_csv|delta_scan|iceberg_scan)\s*\(",
-    re.IGNORECASE,
-)
-# NOT in that list, on purpose: `glob`. In DuckDB `glob('/etc/*')` lists the
-# filesystem, but in SQLite `glob(X, Y)` is the function form of the GLOB
-# pattern operator -- `SELECT glob('a*', name)` is ordinary string matching
-# and returns 1. This regex is shared by every backend, so blocking the name
-# here would refuse valid SQLite golds to close a DuckDB hole. DuckDB's own
-# `disabled_filesystems` setting in DuckDBExecutor._connect blocks it where it
-# is actually dangerous, which is the right layer for a backend-specific risk.
 NOT_READ_ONLY = "rejected: statement is not read-only"
-_LINE_COMMENT = re.compile(r"--[^\n]*")
-_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-# String literals: standard single-quoted (with '' escapes) and double-quoted,
-# which SQLite accepts as string fallback and real gold sets use.
-_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"")
+
+# Top-level read-only statement heads allowed across SQLite, DuckDB, BigQuery.
+_ALLOWED_READ_HEADS = frozenset({
+    "SELECT", "WITH", "VALUES", "FROM", "PIVOT", "UNPIVOT", "TABLE",
+    "DESCRIBE", "DESC", "SHOW", "SUMMARIZE",
+})
+
+# Subquery / CTE body statement heads.
+_ALLOWED_SUBQUERY_HEADS = frozenset({
+    "SELECT", "WITH", "VALUES", "FROM", "PIVOT", "UNPIVOT", "TABLE",
+})
+
+# Write, DDL, DCL, transaction, and session-mutating command keywords.
+_FORBIDDEN_COMMAND_KEYWORDS = frozenset({
+    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "MERGE",
+    "COPY", "EXPORT", "IMPORT", "INSTALL", "LOAD", "ATTACH", "DETACH",
+    "CALL", "SET", "PRAGMA", "VACUUM", "GRANT", "REVOKE", "BEGIN",
+    "DECLARE", "TRUNCATE", "REPLACE", "UPSERT", "EXECUTE", "PREPARE",
+    "DEALLOCATE", "CHECKPOINT", "USE", "RESET",
+    "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "REINDEX", "ANALYZE",
+    "EXPLAIN", "ABORT", "ASSERT", "RAISE", "TRANSACTION", "START", "FORCE",
+    "COMMENT", "RENAME", "LOCK", "UNLOCK", "CLUSTER", "REFRESH",
+})
+
+# Backward-compatible compiled pattern of forbidden command keywords (retained
+# for repo/security-doc audits; read_only_violation uses the state-machine lexer
+# and structural validator rather than regex matching).
+_WRITE_KEYWORDS = re.compile(
+    r"\b("
+    + "|".join(sorted(_FORBIDDEN_COMMAND_KEYWORDS - {"TRUNCATE", "REPLACE"}))
+    + r"|(?:TRUNCATE|REPLACE)(?!\s*\())\b",
+    re.IGNORECASE,
+)
+
+# Tokens that legitimately follow a column/table identifier inside parentheses
+# (e.g. `(update + 1)`, `(create IS NOT NULL)`, `(update JOIN other ON ...)`).
+_EXPR_CONTINUATION_PUNCT = frozenset({
+    ")", ",", ".", "=", "<", ">", "!", "+", "-", "*", "/", "%", "|", "&",
+    "^", "~", ":", "[",
+})
+_EXPR_CONTINUATION_WORDS = frozenset({
+    "AS", "IS", "IN", "NOT", "AND", "OR", "LIKE", "ILIKE", "GLOB", "REGEXP",
+    "RLIKE", "BETWEEN", "THEN", "ELSE", "END", "WHEN", "ASC", "DESC", "NULLS",
+    "COLLATE", "OVER", "FILTER", "ORDER", "JOIN", "INNER", "LEFT", "RIGHT",
+    "FULL", "CROSS", "NATURAL", "ON", "USING", "LIMIT", "OFFSET", "GROUP",
+    "HAVING", "WHERE",
+})
+_CONFLICT_ACTIONS = frozenset({"ABORT", "FAIL", "IGNORE", "REPLACE", "ROLLBACK"})
+_SUBQUERY_LEAD_WORDS = frozenset({
+    "FROM", "JOIN", "DESCRIBE", "DESC", "SUMMARIZE", "UNION", "INTERSECT",
+})
+
+# BigQuery string literal prefixes (case-insensitive) preceding quotes.
+_BQ_STRING_PREFIXES_2 = frozenset({"rb", "br"})
+_BQ_STRING_PREFIXES_1 = frozenset({"r", "b"})
+
+# DuckDB / local filesystem reader function names (exact matches beyond read_* / *_scan).
+_FILE_READ_EXACT = frozenset({
+    "sniff_csv", "readfile", "writefile", "st_read", "xlsx_read",
+    "parquet_metadata", "parquet_schema", "parquet_file_metadata",
+    "parquet_kv_metadata", "parquet_bloom_probe",
+})
+
+# DuckDB / engine introspection, network, and attach functions.
+_ENGINE_METADATA_EXACT = frozenset({
+    "duckdb_secrets", "duckdb_settings", "duckdb_databases",
+    "duckdb_extensions", "duckdb_functions", "duckdb_logs",
+    "duckdb_memory", "duckdb_temporary_files", "duckdb_variables",
+    "sqlite_attach", "postgres_attach", "mysql_attach",
+    "sqlite_query", "postgres_query", "mysql_query",
+    "load_aws_credentials", "which_secret", "load_extension",
+})
 
 
-def strip_comments(sql: str) -> str:
-    """Remove -- line and /* */ block comments, returning the bare SQL text.
-
-    Shared by the read-only guard and the gold gate: both need to reason about
-    the actual statement, not commented-out text (a DROP in a comment is inert,
-    a gold that is *only* a comment is an empty stub).
-    """
-    return _BLOCK_COMMENT.sub(" ", _LINE_COMMENT.sub(" ", sql or ""))
+class _LexError(Exception):
+    """Raised internally when SQL contains an unterminated literal, comment, or identifier."""
 
 
-def comment_text(sql: str) -> str:
-    """What `strip_comments` removes, joined into one line.
+@dataclass(frozen=True)
+class SqlToken:
+    """One lexical token produced by the state-machine SQL lexer."""
 
-    A commented-out WHERE line is invisible to every check that reads the
-    stripped SQL, and a model handed the raw text reads it as live: two
-    mined candidates had a disabled filter and their drafted questions
-    named it.
-    """
-    comments = _LINE_COMMENT.findall(sql or "") + _BLOCK_COMMENT.findall(sql or "")
-    return " ".join(" ".join(comments).split())
-
-
-def mask_string_literals(sql: str) -> str:
-    """Every string literal replaced by '?', so a keyword, a comma or a
-    semicolon inside quotes is inert text.
-
-    The read-only guard needs it (a gold filtering on "done; closed" read as
-    two statements), and so does any check that reads the shape of a
-    statement rather than its values.
-    """
-    return _STRING_LITERAL.sub("'?'", sql or "")
+    kind: str    # WORD, IDENT, DQUOTE, STRING, NUMBER, PUNCT, SEMI, COMMENT
+    value: str   # normalized text (unquoted for IDENT/DQUOTE)
+    raw: str     # original slice from the input SQL
+    start: int   # byte/char start offset in the input SQL
+    end: int     # end offset in the input SQL
 
 
-def strip_comments_and_mask_literals(sql: str) -> str:
-    """Comments removed and string literals masked, read in one pass.
+def _unescape_doubled(text: str, quote: str) -> str:
+    return text.replace(quote + quote, quote)
 
-    Calling `strip_comments` and `mask_string_literals` one after the other is
-    wrong in BOTH orders, because each is fooled by a character belonging to
-    the other's construct:
 
-        strip first, then mask
-            `WHERE note = 'Admin -- reviewed' AND op = 'INSERT'`
-            the comment rule eats from `--` to the end of the line, leaving an
-            open quote that swallows the next line and exposes INSERT
-
-        mask first, then strip
-            `SELECT * FROM t  -- don't` / `WHERE x = 'a' AND y = 1`
-            the apostrophe in `don't` opens a literal that closes on the real
-            quote below it, and removing that comment takes the WHERE with it,
-            leaving `SELECT * FROM t`
-
-    The second shape is the dangerous one: it drops everything after the
-    comment, which is exactly where a hidden write sits. So the rail reads the
-    statement once here instead of composing the two helpers.
-
-    An unterminated literal or identifier returns "", which every caller reads
-    as "refuse this". The text cannot be read reliably, and a rail that cannot
-    read a statement must not pass it.
-    """
-    text = sql or ""
-    end_of_text = len(text)
+def _unescape_backslash(text: str) -> str:
     out: list[str] = []
-    at = 0
-    while at < end_of_text:
-        char = text[at]
-        if text.startswith("--", at):
-            line_end = text.find("\n", at)
-            if line_end < 0:
-                break
-            out.append(" ")
-            at = line_end                       # the newline itself stays
-        elif text.startswith("/*", at):
-            close = text.find("*/", at + 2)
-            if close < 0:
-                break                           # never closed: comment to the end
-            out.append(" ")
-            at = close + 2
-        elif char == "'":
-            scan = at + 1
-            while scan < end_of_text:
-                if text[scan] != "'":
-                    scan += 1
-                elif text.startswith("''", scan):
-                    scan += 2                   # '' is one quote inside the literal
-                else:
-                    break
-            if scan >= end_of_text:
-                return ""
-            out.append("'?'")
-            at = scan + 1
-        elif char == '"':
-            close = text.find('"', at + 1)
-            if close < 0:
-                return ""
-            out.append("'?'")
-            at = close + 1
-        elif char == "`":
-            # a quoted identifier, not a value: keep it, a table name is what
-            # the caller wants to read
-            close = text.find("`", at + 1)
-            if close < 0:
-                return ""
-            out.append(text[at:close + 1])
-            at = close + 1
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
         else:
-            out.append(char)
-            at += 1
+            out.append(text[i])
+            i += 1
     return "".join(out)
 
 
-def read_only_violation(sql: str) -> str | None:
-    """Why `sql` must not run, or None when it is one read-only statement.
+def _scan_triple_quoted(text: str, start: int, quote: str) -> int:
+    """Scan a BigQuery triple-quoted string starting at `start` (pointing at first quote).
 
-    The reason is the error text an executor returns. A statement that does
-    not start with SELECT/WITH, holds a second statement, or names a write
-    keyword gets NOT_READ_ONLY; one that calls out of the engine gets
-    "rejected: reaches outside the warehouse (NAME)".
-
-    Comments are stripped first; a trailing semicolon is allowed but an
-    internal one (multiple statements) is rejected, so "SELECT 1; DROP TABLE t"
-    can't slip a write past the first-keyword check.
-
-    String literals are masked before every check: a real gold with
-    `WHERE outcome = "Investigation complete; no suspect identified"` was
-    flagged NON_SELECT because the semicolon inside the quotes read as a
-    second statement, and a DROP inside a string is inert text, not a write.
-    The same masking is why EXTERNAL_QUERY is refused by name: the DELETE in
-    `EXTERNAL_QUERY('conn', 'DELETE FROM t')` is a string here and a
-    statement on the other database.
+    Returns the index immediately after the closing triple quote, or raises _LexError.
     """
-    masked = strip_comments_and_mask_literals(sql).strip().rstrip(";").strip()
-    if not masked:
-        return NOT_READ_ONLY
-    if ";" in masked:
-        return NOT_READ_ONLY
-    first = masked.split(None, 1)[0].upper()
-    if first not in ("SELECT", "WITH"):
-        return NOT_READ_ONLY
-    outside = _OUTSIDE_CALL.search(masked)
-    if outside:
-        return f"rejected: reaches outside the warehouse ({outside.group(1).upper()})"
-    reads_disk = _FILE_READ.search(masked)
-    if reads_disk:
-        return (f"rejected: reads the filesystem, not the database "
-                f"({reads_disk.group(1).lower()}). A query that can open a "
-                f"file can return its contents as an answer.")
-    if _WRITE_KEYWORDS.search(masked):
-        return NOT_READ_ONLY
+    n = len(text)
+    delim = quote * 3
+    scan = start + 3
+    while scan < n:
+        if text[scan] == "\\":
+            if scan + 1 >= n:
+                raise _LexError("unterminated escape in triple-quoted string")
+            scan += 2
+        elif text.startswith(delim, scan):
+            return scan + 3
+        else:
+            scan += 1
+    raise _LexError("unterminated triple-quoted string")
+
+
+def _scan_bq_single_line_string(text: str, start: int, quote: str) -> int:
+    """Scan a BigQuery single-line quoted string ('...' or "..."), supporting \\ escapes."""
+    n = len(text)
+    scan = start + 1
+    while scan < n:
+        ch = text[scan]
+        if ch == "\\":
+            if scan + 1 >= n:
+                raise _LexError("unterminated escape in string")
+            scan += 2
+        elif ch == quote:
+            return scan + 1
+        elif ch in ("\n", "\r"):
+            raise _LexError("unterminated single-line string")
+        else:
+            scan += 1
+    raise _LexError("unterminated string")
+
+
+def _scan_standard_string(text: str, start: int, quote: str) -> int:
+    """Scan a standard SQL string ('...' or "...") where only doubled quotes escape."""
+    n = len(text)
+    doubled = quote + quote
+    scan = start + 1
+    while scan < n:
+        if text[scan] != quote:
+            scan += 1
+        elif text.startswith(doubled, scan):
+            scan += 2
+        else:
+            return scan + 1
+    raise _LexError("unterminated string")
+
+
+def _scan_escape_string(text: str, start: int) -> int:
+    """Scan a DuckDB/Postgres E'...' escape string (supports both \\ and '' escapes)."""
+    n = len(text)
+    scan = start + 2  # skip E'
+    while scan < n:
+        ch = text[scan]
+        if ch == "\\":
+            if scan + 1 >= n:
+                raise _LexError("unterminated escape in E-string")
+            scan += 2
+        elif ch == "'":
+            if text.startswith("''", scan):
+                scan += 2
+            else:
+                return scan + 1
+        else:
+            scan += 1
+    raise _LexError("unterminated E-string")
+
+
+def _scan_generic_quoted(text: str, start: int, quote: str) -> tuple[int, str]:
+    """Scan a quoted token in dialect-agnostic mode, honoring \\ escapes and doubled quotes."""
+    n = len(text)
+    doubled = quote + quote
+    scan = start + 1
+    chars: list[str] = []
+    while scan < n:
+        ch = text[scan]
+        if ch == "\\" and scan + 1 < n and text[scan + 1] in (quote, "\\"):
+            chars.append(text[scan + 1])
+            scan += 2
+        elif ch == quote:
+            if text.startswith(doubled, scan):
+                chars.append(quote)
+                scan += 2
+            else:
+                return scan + 1, "".join(chars)
+        else:
+            chars.append(ch)
+            scan += 1
+    raise _LexError("unterminated quoted token")
+
+
+def _match_dollar_tag(text: str, at: int) -> str | None:
+    """Return the opening $$ or $tag$ delimiter at `at`, or None."""
+    n = len(text)
+    if at >= n or text[at] != "$":
+        return None
+    scan = at + 1
+    if scan < n and text[scan] == "$":
+        return "$$"
+    if scan < n and (text[scan].isalpha() or text[scan] == "_"):
+        scan += 1
+        while scan < n and (text[scan].isalnum() or text[scan] == "_"):
+            scan += 1
+        if scan < n and text[scan] == "$":
+            return text[at : scan + 1]
     return None
 
 
-def is_read_only(sql: str) -> bool:
+def _iter_sql_tokens(
+    sql: str,
+    dialect: str | None = None,
+    include_comments: bool = False,
+) -> Iterator[SqlToken]:
+    """Yield SqlTokens from `sql` using a zero-dependency dialect-aware state machine.
+
+    Raises _LexError on any unterminated string, quoted identifier, dollar-quoted
+    string, bracket identifier, or block comment so security callers fail closed.
+    """
+    text = sql or ""
+    n = len(text)
+    d = (dialect or "").lower()
+    at = 0
+    last_non_comment: SqlToken | None = None
+
+    while at < n:
+        ch = text[at]
+
+        # Whitespace
+        if ch.isspace():
+            at += 1
+            continue
+
+        # Standard SQL -- line comment
+        if text.startswith("--", at):
+            line_end = text.find("\n", at + 2)
+            end = n if line_end < 0 else line_end
+            if include_comments:
+                yield SqlToken("COMMENT", text[at:end], text[at:end], at, end)
+            at = end
+            continue
+
+        # BigQuery # line comment
+        if ch == "#" and d in ("", "bigquery"):
+            line_end = text.find("\n", at + 1)
+            end = n if line_end < 0 else line_end
+            if include_comments:
+                yield SqlToken("COMMENT", text[at:end], text[at:end], at, end)
+            at = end
+            continue
+
+        # Block comment: nested in DuckDB/generic, non-nested in SQLite/BigQuery
+        if text.startswith("/*", at):
+            if d in ("", "duckdb"):
+                depth = 1
+                scan = at + 2
+                while scan < n and depth > 0:
+                    if text.startswith("/*", scan):
+                        depth += 1
+                        scan += 2
+                    elif text.startswith("*/", scan):
+                        depth -= 1
+                        scan += 2
+                    else:
+                        scan += 1
+                if depth != 0:
+                    raise _LexError("unterminated block comment")
+                end = scan
+            else:
+                close = text.find("*/", at + 2)
+                if close < 0:
+                    raise _LexError("unterminated block comment")
+                end = close + 2
+            if include_comments:
+                yield SqlToken("COMMENT", text[at:end], text[at:end], at, end)
+            at = end
+            continue
+
+        # DuckDB dollar-quoted strings: $$...$$ and $tag$...$tag$
+        if ch == "$" and d in ("", "duckdb"):
+            tag = _match_dollar_tag(text, at)
+            if tag is not None:
+                body_start = at + len(tag)
+                close = text.find(tag, body_start)
+                if close < 0:
+                    raise _LexError("unterminated dollar-quoted string")
+                end = close + len(tag)
+                tok = SqlToken("STRING", text[body_start:close], text[at:end], at, end)
+                last_non_comment = tok
+                yield tok
+                at = end
+                continue
+
+        # DuckDB escape strings: E'...' / e'...'
+        if ch in ("E", "e") and d in ("", "duckdb") and at + 1 < n and text[at + 1] == "'":
+            end = _scan_escape_string(text, at)
+            tok = SqlToken("STRING", text[at + 2 : end - 1], text[at:end], at, end)
+            last_non_comment = tok
+            yield tok
+            at = end
+            continue
+
+        # BigQuery raw / bytes prefixed strings: r'...', R'...', rb'...', br'...', b'...'
+        if d in ("", "bigquery") and ch.isalpha():
+            pref_len = 0
+            if at + 2 < n and text[at : at + 2].lower() in _BQ_STRING_PREFIXES_2 and text[at + 2] in ("'", '"'):
+                pref_len = 2
+            elif at + 1 < n and ch.lower() in _BQ_STRING_PREFIXES_1 and text[at + 1] in ("'", '"'):
+                pref_len = 1
+            if pref_len:
+                q_pos = at + pref_len
+                quote = text[q_pos]
+                if text.startswith(quote * 3, q_pos):
+                    end = _scan_triple_quoted(text, q_pos, quote)
+                    body = text[q_pos + 3 : end - 3]
+                else:
+                    end = _scan_bq_single_line_string(text, q_pos, quote)
+                    body = text[q_pos + 1 : end - 1]
+                tok = SqlToken("STRING", body, text[at:end], at, end)
+                last_non_comment = tok
+                yield tok
+                at = end
+                continue
+
+        # SQLite / standard SQL hex blob literal X'...' / x'...'
+        if ch in ("X", "x") and d in ("", "sqlite", "duckdb") and at + 1 < n and text[at + 1] == "'":
+            end = _scan_standard_string(text, at + 1, "'")
+            tok = SqlToken("STRING", text[at + 2 : end - 1], text[at:end], at, end)
+            last_non_comment = tok
+            yield tok
+            at = end
+            continue
+
+        # Single-quoted strings (and BigQuery triple-quoted '''...''')
+        if ch == "'":
+            if d == "bigquery" and text.startswith("'''", at):
+                end = _scan_triple_quoted(text, at, "'")
+                body = text[at + 3 : end - 3]
+            elif d == "" and text.startswith("'''", at) and not text.startswith("''''", at):
+                end = _scan_triple_quoted(text, at, "'")
+                body = text[at + 3 : end - 3]
+            elif d in ("sqlite", "duckdb"):
+                end = _scan_standard_string(text, at, "'")
+                body = _unescape_doubled(text[at + 1 : end - 1], "'")
+            elif d == "bigquery":
+                end = _scan_bq_single_line_string(text, at, "'")
+                body = _unescape_backslash(text[at + 1 : end - 1])
+            else:
+                end, body = _scan_generic_quoted(text, at, "'")
+            tok = SqlToken("STRING", body, text[at:end], at, end)
+            last_non_comment = tok
+            yield tok
+            at = end
+            continue
+
+        # Double-quoted literals (BigQuery) or identifiers/fallback strings (SQLite/DuckDB)
+        if ch == '"':
+            if d == "bigquery" and text.startswith('"""', at):
+                end = _scan_triple_quoted(text, at, '"')
+                tok = SqlToken("STRING", text[at + 3 : end - 3], text[at:end], at, end)
+            elif d == "" and text.startswith('"""', at) and not text.startswith('""""', at):
+                end = _scan_triple_quoted(text, at, '"')
+                tok = SqlToken("STRING", text[at + 3 : end - 3], text[at:end], at, end)
+            elif d == "bigquery":
+                end = _scan_bq_single_line_string(text, at, '"')
+                tok = SqlToken("STRING", _unescape_backslash(text[at + 1 : end - 1]), text[at:end], at, end)
+            elif d in ("sqlite", "duckdb"):
+                end = _scan_standard_string(text, at, '"')
+                body = _unescape_doubled(text[at + 1 : end - 1], '"')
+                tok = SqlToken("DQUOTE", body, text[at:end], at, end)
+            else:
+                end, body = _scan_generic_quoted(text, at, '"')
+                tok = SqlToken("DQUOTE", body, text[at:end], at, end)
+            last_non_comment = tok
+            yield tok
+            at = end
+            continue
+
+        # Backtick quoted identifiers
+        if ch == "`":
+            if d == "bigquery":
+                end = _scan_bq_single_line_string(text, at, "`")
+                body = _unescape_backslash(text[at + 1 : end - 1])
+            elif d in ("sqlite", "duckdb"):
+                end = _scan_standard_string(text, at, "`")
+                body = _unescape_doubled(text[at + 1 : end - 1], "`")
+            else:
+                end, body = _scan_generic_quoted(text, at, "`")
+            tok = SqlToken("IDENT", body, text[at:end], at, end)
+            last_non_comment = tok
+            yield tok
+            at = end
+            continue
+
+        # SQLite bracket identifiers [...] vs BigQuery/DuckDB array literals / subscripts
+        if ch == "[":
+            if d == "sqlite":
+                close = text.find("]", at + 1)
+                if close < 0:
+                    raise _LexError("unterminated bracket identifier")
+                tok = SqlToken("IDENT", text[at + 1 : close], text[at : close + 1], at, close + 1)
+                last_non_comment = tok
+                yield tok
+                at = close + 1
+                continue
+            if d in ("bigquery", "duckdb"):
+                tok = SqlToken("PUNCT", "[", "[", at, at + 1)
+                last_non_comment = tok
+                yield tok
+                at += 1
+                continue
+            # Generic mode: treat [...] as SQLite bracket identifier unless it is
+            # clearly an array literal or subscript expression.
+            is_subscript_or_array = (
+                last_non_comment is not None
+                and (
+                    (last_non_comment.kind == "PUNCT" and last_non_comment.value in (")", "]"))
+                    or (last_non_comment.kind == "WORD" and last_non_comment.value.upper() == "ARRAY")
+                )
+            )
+            if not is_subscript_or_array:
+                close = text.find("]", at + 1)
+                if close < 0:
+                    raise _LexError("unterminated bracket identifier")
+                inner = text[at + 1 : close]
+                if not any(c in inner for c in ("(", ")", "'", '"', "[", ",")):
+                    tok = SqlToken("IDENT", inner, text[at : close + 1], at, close + 1)
+                    last_non_comment = tok
+                    yield tok
+                    at = close + 1
+                    continue
+            tok = SqlToken("PUNCT", "[", "[", at, at + 1)
+            last_non_comment = tok
+            yield tok
+            at += 1
+            continue
+
+        # Semicolon statement separator
+        if ch == ";":
+            tok = SqlToken("SEMI", ";", ";", at, at + 1)
+            last_non_comment = tok
+            yield tok
+            at += 1
+            continue
+
+        # Numbers (integers, decimals, scientific notation, hex)
+        if ch.isdigit() or (ch == "." and at + 1 < n and text[at + 1].isdigit()):
+            scan = at
+            if text[scan : scan + 2].lower() == "0x":
+                scan += 2
+                while scan < n and text[scan] in "0123456789abcdefABCDEF":
+                    scan += 1
+            else:
+                while scan < n and text[scan].isdigit():
+                    scan += 1
+                if scan < n and text[scan] == ".":
+                    scan += 1
+                    while scan < n and text[scan].isdigit():
+                        scan += 1
+                if scan < n and text[scan] in ("e", "E"):
+                    exp = scan + 1
+                    if exp < n and text[exp] in ("+", "-"):
+                        exp += 1
+                    if exp < n and text[exp].isdigit():
+                        scan = exp + 1
+                        while scan < n and text[scan].isdigit():
+                            scan += 1
+            raw = text[at:scan]
+            tok = SqlToken("NUMBER", raw, raw, at, scan)
+            last_non_comment = tok
+            yield tok
+            at = scan
+            continue
+
+        # Unquoted keywords / identifiers
+        if ch.isalpha() or ch == "_" or ch == "$":
+            scan = at + 1
+            while scan < n and (text[scan].isalnum() or text[scan] in ("_", "$")):
+                scan += 1
+            raw = text[at:scan]
+            tok = SqlToken("WORD", raw, raw, at, scan)
+            last_non_comment = tok
+            yield tok
+            at = scan
+            continue
+
+        # Any other punctuation / operator character
+        tok = SqlToken("PUNCT", ch, ch, at, at + 1)
+        last_non_comment = tok
+        yield tok
+        at += 1
+
+
+def tokenize_sql(
+    sql: str,
+    dialect: str | None = None,
+    include_comments: bool = False,
+) -> list[SqlToken] | None:
+    """Tokenize `sql` with the dialect-aware lexer, returning None on lexical error."""
+    try:
+        return list(_iter_sql_tokens(sql, dialect=dialect, include_comments=include_comments))
+    except _LexError:
+        return None
+
+
+def first_statement_end(sql: str, dialect: str | None = None) -> int | None:
+    """Return the end offset (inclusive of `;`) of the first SQL statement, or None.
+
+    Scans lazily so trailing prose after `;` (even prose containing semicolons
+    or apostrophes) is never lexed and cannot corrupt a valid SQL statement.
+    """
+    try:
+        for tok in _iter_sql_tokens(sql, dialect=dialect, include_comments=False):
+            if tok.kind == "SEMI":
+                return tok.end
+    except _LexError:
+        return None
+    return None
+
+
+def _reconstruct_sql(
+    sql: str,
+    tokens: list[SqlToken],
+    *,
+    drop_comments: bool,
+    mask_literals: bool,
+) -> str:
+    text = sql or ""
+    out: list[str] = []
+    pos = 0
+    for tok in tokens:
+        if tok.start > pos:
+            out.append(text[pos : tok.start])
+        if drop_comments and tok.kind == "COMMENT":
+            out.append(" ")
+        elif mask_literals and tok.kind in ("STRING", "DQUOTE"):
+            out.append("'?'")
+        else:
+            out.append(tok.raw)
+        pos = tok.end
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def _tolerant_tokens(sql: str, dialect: str | None = None) -> list[SqlToken]:
+    """Collect tokens up to any lexical error (for non-security helpers like mine/gate)."""
+    collected: list[SqlToken] = []
+    try:
+        for tok in _iter_sql_tokens(sql, dialect=dialect, include_comments=True):
+            collected.append(tok)
+    except _LexError:
+        pass
+    return collected
+
+
+def strip_comments(sql: str, dialect: str | None = None) -> str:
+    """Remove line (-- and #) and block (/* */) comments outside string literals."""
+    text = sql or ""
+    tokens = _tolerant_tokens(text, dialect=dialect)
+    return _reconstruct_sql(text, tokens, drop_comments=True, mask_literals=False)
+
+
+def comment_text(sql: str, dialect: str | None = None) -> str:
+    """What `strip_comments` removes, joined into one line."""
+    tokens = _tolerant_tokens(sql or "", dialect=dialect)
+    comments = [tok.raw for tok in tokens if tok.kind == "COMMENT"]
+    return " ".join(" ".join(comments).split())
+
+
+def mask_string_literals(sql: str, dialect: str | None = None) -> str:
+    """Replace string literals with '?' while preserving comments and identifiers."""
+    text = sql or ""
+    tokens = _tolerant_tokens(text, dialect=dialect)
+    return _reconstruct_sql(text, tokens, drop_comments=False, mask_literals=True)
+
+
+def strip_comments_and_mask_literals(sql: str, dialect: str | None = None) -> str:
+    """Comments removed and string literals masked in one state-machine pass.
+
+    An unterminated literal, comment, or identifier returns "", which every
+    caller reads as "refuse this" (fail-closed).
+    """
+    text = sql or ""
+    tokens = tokenize_sql(text, dialect=dialect, include_comments=True)
+    if tokens is None:
+        return ""
+    return _reconstruct_sql(text, tokens, drop_comments=True, mask_literals=True)
+
+
+def _find_matching_paren(tokens: list[SqlToken], open_idx: int, end: int) -> int | None:
+    depth = 0
+    for i in range(open_idx, end):
+        tok = tokens[i]
+        if tok.kind == "PUNCT":
+            if tok.value == "(":
+                depth += 1
+            elif tok.value == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+    return None
+
+
+def _count_call_args(tokens: list[SqlToken], open_idx: int) -> int:
+    """Count top-level comma-separated arguments inside the `(...)` starting at `open_idx`."""
+    close_idx = _find_matching_paren(tokens, open_idx, len(tokens))
+    if close_idx is None:
+        return 0
+    if close_idx == open_idx + 1:
+        return 0
+    args = 1
+    depth = 0
+    for i in range(open_idx + 1, close_idx):
+        tok = tokens[i]
+        if tok.kind == "PUNCT":
+            if tok.value in ("(", "["):
+                depth += 1
+            elif tok.value in (")", "]"):
+                depth = max(0, depth - 1)
+            elif tok.value == "," and depth == 0:
+                args += 1
+    return args
+
+
+def _check_with_clause(tokens: list[SqlToken], with_idx: int, end: int) -> str | None:
+    """Validate WITH [RECURSIVE] cte_name [(cols)] AS [[NOT] MATERIALIZED] (<query>) ... <main>."""
+    pos = with_idx + 1
+    if pos < end and tokens[pos].kind == "WORD" and tokens[pos].value.upper() == "RECURSIVE":
+        pos += 1
+    saw_cte = False
+    while pos < end:
+        # CTE name
+        if tokens[pos].kind not in ("WORD", "IDENT", "DQUOTE"):
+            return NOT_READ_ONLY
+        pos += 1
+        # Optional column list (col1, col2, ...)
+        if pos < end and tokens[pos].kind == "PUNCT" and tokens[pos].value == "(":
+            close = _find_matching_paren(tokens, pos, end)
+            if close is None:
+                return NOT_READ_ONLY
+            pos = close + 1
+        # Expect AS
+        if pos >= end or tokens[pos].kind != "WORD" or tokens[pos].value.upper() != "AS":
+            return NOT_READ_ONLY
+        pos += 1
+        # Optional [NOT] MATERIALIZED
+        if pos < end and tokens[pos].kind == "WORD" and tokens[pos].value.upper() == "NOT":
+            pos += 1
+            if pos >= end or tokens[pos].kind != "WORD" or tokens[pos].value.upper() != "MATERIALIZED":
+                return NOT_READ_ONLY
+            pos += 1
+        elif pos < end and tokens[pos].kind == "WORD" and tokens[pos].value.upper() == "MATERIALIZED":
+            pos += 1
+        # Expect '(' opening CTE body
+        if pos >= end or tokens[pos].kind != "PUNCT" or tokens[pos].value != "(":
+            return NOT_READ_ONLY
+        close = _find_matching_paren(tokens, pos, end)
+        if close is None:
+            return NOT_READ_ONLY
+        # CTE body MUST start with an allowed read subquery head
+        err = _check_statement_slice(tokens, pos + 1, close, allowed_heads=_ALLOWED_SUBQUERY_HEADS)
+        if err:
+            return err
+        saw_cte = True
+        pos = close + 1
+        if pos < end and tokens[pos].kind == "PUNCT" and tokens[pos].value == ",":
+            pos += 1
+            continue
+        break
+    if not saw_cte or pos >= end:
+        return NOT_READ_ONLY
+    # Main statement after WITH ... must itself be a read-only statement head
+    return _check_statement_slice(tokens, pos, end, allowed_heads=_ALLOWED_READ_HEADS)
+
+
+def _looks_like_paren_command(tokens: list[SqlToken], open_idx: int, end: int) -> bool:
+    """True when `(<WORD> ...)` at `open_idx` is a forbidden command rather than an expression."""
+    kw_idx = open_idx + 1
+    if kw_idx >= end:
+        return False
+    tok0 = tokens[kw_idx]
+    if tok0.kind != "WORD":
+        return False
+    kw = tok0.value.upper()
+    if kw not in _FORBIDDEN_COMMAND_KEYWORDS:
+        return False
+    prev = tokens[open_idx - 1] if open_idx > 0 else None
+    tok1 = tokens[kw_idx + 1] if kw_idx + 1 < end else None
+    if tok1 is None:
+        return True
+    # Scalar functions REPLACE(...) and TRUNCATE(...)
+    if kw in ("REPLACE", "TRUNCATE") and tok1.kind == "PUNCT" and tok1.value == "(":
+        return False
+    # Single-word parenthesized command vs column reference `(update)`
+    if tok1.kind == "PUNCT" and tok1.value == ")":
+        return (
+            prev is not None
+            and prev.kind == "WORD"
+            and prev.value.upper() in _SUBQUERY_LEAD_WORDS
+        )
+    if tok1.kind == "PUNCT" and tok1.value in _EXPR_CONTINUATION_PUNCT:
+        return False
+    if tok1.kind == "WORD":
+        t1 = tok1.value.upper()
+        if kw in ("INSERT", "UPDATE") and t1 == "OR":
+            tok2 = tokens[kw_idx + 2] if kw_idx + 2 < end else None
+            if tok2 is not None and tok2.kind == "WORD" and tok2.value.upper() in _CONFLICT_ACTIONS:
+                return True
+            return False
+        if kw == "DELETE" and t1 in ("FROM", "WHERE", "USING"):
+            return True
+        if t1 in _EXPR_CONTINUATION_WORDS:
+            return False
+    return True
+
+
+def _check_statement_slice(
+    tokens: list[SqlToken],
+    start: int,
+    end: int,
+    *,
+    allowed_heads: frozenset[str] = _ALLOWED_READ_HEADS,
+) -> str | None:
+    """Validate structural read-only semantics on `tokens[start:end]`."""
+    # Skip leading '(' wrappers like `(SELECT 1) UNION (SELECT 2)`
+    head_idx = start
+    while head_idx < end and tokens[head_idx].kind == "PUNCT" and tokens[head_idx].value == "(":
+        head_idx += 1
+    if head_idx >= end:
+        return NOT_READ_ONLY
+    head = tokens[head_idx]
+    if head.kind != "WORD":
+        return NOT_READ_ONLY
+    head_upper = head.value.upper()
+    if head_upper not in allowed_heads:
+        return NOT_READ_ONLY
+
+    if head_upper == "WITH":
+        return _check_with_clause(tokens, head_idx, end)
+
+    if head_upper in ("DESCRIBE", "DESC", "SHOW", "SUMMARIZE"):
+        sub = head_idx + 1
+        while sub < end and tokens[sub].kind == "PUNCT" and tokens[sub].value == "(":
+            sub += 1
+        if sub < end and tokens[sub].kind == "WORD":
+            sub_upper = tokens[sub].value.upper()
+            if sub_upper in _FORBIDDEN_COMMAND_KEYWORDS:
+                return NOT_READ_ONLY
+            if sub_upper == "WITH":
+                err = _check_with_clause(tokens, sub, end)
+                if err:
+                    return err
+
+    # Scan nested parenthesized groups and set-operation branches inside [start, end)
+    i = start
+    while i < end:
+        tok = tokens[i]
+        if tok.kind == "PUNCT" and tok.value == "(":
+            if i + 1 < end and tokens[i + 1].kind == "WORD":
+                next_upper = tokens[i + 1].value.upper()
+                if next_upper == "WITH":
+                    close = _find_matching_paren(tokens, i, end)
+                    if close is None:
+                        return NOT_READ_ONLY
+                    err = _check_with_clause(tokens, i + 1, close)
+                    if err:
+                        return err
+                elif _looks_like_paren_command(tokens, i, end):
+                    return NOT_READ_ONLY
+        elif tok.kind == "WORD" and tok.value.upper() in ("UNION", "INTERSECT", "EXCEPT"):
+            kw = tok.value.upper()
+            j = i + 1
+            # BigQuery / DuckDB `SELECT * EXCEPT (col1, col2)` is a column exclusion list
+            if kw == "EXCEPT" and j < end and tokens[j].kind == "PUNCT" and tokens[j].value == "(":
+                if not _looks_like_paren_command(tokens, j, end):
+                    i += 1
+                    continue
+            # Skip optional ALL / DISTINCT / BY NAME
+            if j < end and tokens[j].kind == "WORD" and tokens[j].value.upper() in ("ALL", "DISTINCT"):
+                j += 1
+            if (
+                j + 1 < end
+                and tokens[j].kind == "WORD"
+                and tokens[j].value.upper() == "BY"
+                and tokens[j + 1].kind == "WORD"
+                and tokens[j + 1].value.upper() == "NAME"
+            ):
+                j += 2
+            while j < end and tokens[j].kind == "PUNCT" and tokens[j].value == "(":
+                j += 1
+            if j < end and tokens[j].kind == "WORD" and tokens[j].value.upper() in _FORBIDDEN_COMMAND_KEYWORDS:
+                return NOT_READ_ONLY
+        i += 1
+    return None
+
+
+def _normalized_call_parts(tokens: list[SqlToken], open_paren_idx: int) -> tuple[list[str], int]:
+    """Extract normalized identifier parts immediately before `(` at `open_paren_idx`.
+
+    Returns `(parts, chain_start_idx)`. Handles quoted identifiers (`AI`.`GENERATE`,
+    "AI"."GENERATE", [AI].[GENERATE]), dotted backticks (`AI.GENERATE`), whitespace,
+    and schema-qualified names (main.read_csv).
+    """
+    idx = open_paren_idx - 1
+    raw_parts: list[str] = []
+    chain_start = open_paren_idx
+    while idx >= 0 and tokens[idx].kind in ("WORD", "IDENT", "DQUOTE"):
+        raw_parts.append(tokens[idx].value)
+        chain_start = idx
+        if idx >= 2 and tokens[idx - 1].kind == "PUNCT" and tokens[idx - 1].value == ".":
+            idx -= 2
+        else:
+            break
+    if not raw_parts:
+        return [], open_paren_idx
+    raw_parts.reverse()
+    parts: list[str] = []
+    for part in raw_parts:
+        for piece in part.split("."):
+            cleaned = piece.strip()
+            if cleaned:
+                parts.append(cleaned)
+    return parts, chain_start
+
+
+def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -> str | None:
+    """Reject remote/external calls and DuckDB file/network/metadata functions."""
+    d = (dialect or "").lower()
+    n = len(tokens)
+    for idx, tok in enumerate(tokens):
+        # Function call: <ident_chain> (
+        if tok.kind == "PUNCT" and tok.value == "(":
+            parts, chain_start = _normalized_call_parts(tokens, idx)
+            if not parts:
+                continue
+            # Two-part namespace calls: AI.*, ML.*, OBJ.*
+            if len(parts) >= 2:
+                ns = parts[-2].upper()
+                fn_upper = parts[-1].upper()
+                if ns in ("AI", "ML", "OBJ"):
+                    return f"rejected: reaches outside the warehouse ({ns}.{fn_upper})"
+            fn_upper = parts[-1].upper()
+            fn_lower = parts[-1].lower()
+            if fn_upper in ("EXTERNAL_QUERY", "EXTERNAL_OBJECT_TRANSFORM"):
+                return f"rejected: reaches outside the warehouse ({fn_upper})"
+            if fn_lower == "glob":
+                if d == "duckdb":
+                    return (
+                        "rejected: reads the filesystem, not the database "
+                        "(glob). A query that can open a file can return its contents as an answer."
+                    )
+                if d != "sqlite":
+                    prev_tok = tokens[chain_start - 1] if chain_start > 0 else None
+                    in_table_pos = (
+                        prev_tok is not None
+                        and prev_tok.kind == "WORD"
+                        and prev_tok.value.upper() in ("FROM", "JOIN")
+                    )
+                    if in_table_pos or _count_call_args(tokens, idx) <= 1:
+                        return (
+                            "rejected: reads the filesystem, not the database "
+                            "(glob). A query that can open a file can return its contents as an answer."
+                        )
+                continue
+            if (
+                fn_lower.startswith("read_")
+                or fn_lower.endswith("_scan")
+                or fn_lower.startswith("iceberg_")
+                or fn_lower.startswith("delta_")
+                or fn_lower in _FILE_READ_EXACT
+            ):
+                return (
+                    f"rejected: reads the filesystem, not the database "
+                    f"({fn_lower}). A query that can open a file can return its contents as an answer."
+                )
+            if (
+                fn_lower in _ENGINE_METADATA_EXACT
+                or fn_lower.startswith("duckdb_tables_")
+                or fn_lower.endswith("_attach")
+                or fn_lower.startswith("http_")
+            ):
+                return f"rejected: blocked engine or network function ({fn_lower})"
+            if fn_lower.startswith("pragma_"):
+                if d == "duckdb" or fn_lower != "pragma_table_info":
+                    return f"rejected: blocked engine or network function ({fn_lower})"
+
+        # Bare table-valued pragma_* without parentheses (e.g. SELECT * FROM pragma_database_list)
+        if tok.kind == "WORD" and tok.value.upper() in ("FROM", "JOIN") and idx + 1 < n:
+            nxt = tokens[idx + 1]
+            if nxt.kind in ("WORD", "IDENT", "DQUOTE"):
+                name = nxt.value.split(".")[-1].strip().lower()
+                if name.startswith("pragma_") and (d == "duckdb" or name != "pragma_table_info"):
+                    return f"rejected: blocked engine or network function ({name})"
+    return None
+
+
+def read_only_violation(sql: str, dialect: str | None = None) -> str | None:
+    """Why `sql` must not run, or None when it is one safe read-only statement.
+
+    Lexes with a dialect-aware state machine (SQLite, DuckDB, BigQuery), rejects
+    unterminated constructs and multi-statement semicolons, enforces read-only
+    statement and CTE/sub-statement command heads structurally (so columns or
+    aliases named `update`, `create`, or `replace` remain valid), and blocks
+    normalized remote/external calls and local filesystem/network/metadata
+    functions.
+    """
+    tokens = tokenize_sql(sql, dialect=dialect, include_comments=False)
+    if not tokens:
+        return NOT_READ_ONLY
+    if tokens[-1].kind == "SEMI":
+        tokens = tokens[:-1]
+    if not tokens:
+        return NOT_READ_ONLY
+    if any(tok.kind == "SEMI" for tok in tokens):
+        return NOT_READ_ONLY
+
+    struct_err = _check_statement_slice(tokens, 0, len(tokens))
+    if struct_err:
+        return struct_err
+
+    call_err = _check_blocked_function_calls(tokens, dialect)
+    if call_err:
+        return call_err
+
+    return None
+
+
+def is_read_only(sql: str, dialect: str | None = None) -> bool:
     """True if `sql` is a single read-only statement (see read_only_violation)."""
-    return read_only_violation(sql) is None
+    return read_only_violation(sql, dialect=dialect) is None
+
+
+def _estimate_value_bytes(value, ceiling: int | None = None) -> int:
+    """Fast approximate byte size of one result cell value."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return 8
+    if isinstance(value, str):
+        if value.isascii():
+            return len(value)
+        if ceiling is not None and len(value) > ceiling:
+            return len(value)
+        return len(value.encode("utf-8"))
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return len(value)
+    if isinstance(value, dict):
+        total = 16
+        for k, v in value.items():
+            total += _estimate_value_bytes(k, ceiling) + _estimate_value_bytes(v, ceiling)
+            if ceiling is not None and total > ceiling:
+                return total
+        return total
+    if isinstance(value, (list, tuple)):
+        total = 16
+        for item in value:
+            total += _estimate_value_bytes(item, ceiling)
+            if ceiling is not None and total > ceiling:
+                return total
+        return total
+    return len(str(value).encode("utf-8"))
+
+
+def _collect_bounded_rows(
+    row_iter: Iterable[dict],
+    row_cap: int | None,
+    max_result_bytes: int | None,
+) -> ExecResult:
+    """Stream rows while enforcing both `row_cap` and `max_result_bytes` without OOMing."""
+    rows: list[dict] = []
+    truncated = False
+    total_bytes = 0
+    for row in row_iter:
+        if row_cap is not None and len(rows) >= row_cap:
+            truncated = True
+            break
+        if max_result_bytes is not None:
+            row_bytes = 0
+            for key, val in row.items():
+                key_bytes = _estimate_value_bytes(key, max_result_bytes)
+                val_bytes = _estimate_value_bytes(val, max_result_bytes)
+                if val_bytes > max_result_bytes:
+                    return ExecResult(
+                        error=f"rejected: result exceeded {max_result_bytes:,} byte ceiling"
+                    )
+                row_bytes += key_bytes + val_bytes
+                if total_bytes + row_bytes > max_result_bytes:
+                    return ExecResult(
+                        error=f"rejected: result exceeded {max_result_bytes:,} byte ceiling"
+                    )
+            total_bytes += row_bytes
+        rows.append(row)
+    return ExecResult(rows=rows, truncated=truncated)
+
+
+def _iter_cursor_dicts(cursor, names: list[str] | None, batch_size: int = 64) -> Iterator[dict]:
+    """Incrementally fetch rows from a DB-API cursor in bounded batches."""
+    while True:
+        batch = cursor.fetchmany(batch_size)
+        if not batch:
+            break
+        if names is None:
+            for row in batch:
+                yield dict(row)
+        else:
+            for row in batch:
+                yield dict(zip(names, row))
+
+
+def _make_sqlite_authorizer():
+    """Build a strict read-only SQLite authorizer callback for one connection."""
+    saw_pragma_table_info = False
+
+    def _authorizer(action, arg1, arg2, dbname, source):
+        nonlocal saw_pragma_table_info
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            if (arg1 or "").lower() == "pragma_table_info":
+                saw_pragma_table_info = True
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION:
+            if (arg2 or "").lower() in ("load_extension", "readfile", "writefile", "edit"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA:
+            # Allow only the internal table-valued pragma_table_info('t') SELECT
+            # used by schema/profile/drift introspection; deny direct PRAGMA and
+            # all other pragma functions (database_list, query_only, etc.).
+            if saw_pragma_table_info and (arg1 or "").lower() == "table_info":
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_DENY
+
+    return _authorizer
+
+
+def _validate_local_db_path(database: str, *, kind: str, enforce_read_only: bool) -> None:
+    """Validate a local database path without creating missing files."""
+    if database == ":memory:":
+        return
+    if not database or not str(database).strip():
+        raise ValueError(f"invalid {kind} database path: {database!r}")
+    if kind == "SQLite" and str(database).startswith("file:"):
+        raise ValueError(f"URI database paths are not allowed for SQLiteExecutor: {database!r}")
+    if enforce_read_only:
+        path = pathlib.Path(database)
+        if not path.is_file():
+            raise FileNotFoundError(f"{kind} database file not found: {database!r}")
 
 
 class SQLiteExecutor:
-    """Executor over a stdlib sqlite3 database — the core/example/test backend.
+    """Executor over a stdlib sqlite3 database (the core/example/test backend).
 
-    Connects per call (stateless, idempotent) and returns rows as dicts. Set
-    row_cap to bound a result set; the executor fetches one extra row to tell
-    whether the cap actually truncated. enforce_read_only rejects non-SELECT
-    statements before touching the DB.
-
-    timeout_seconds bounds how long one statement may RUN, which row_cap
-    cannot do: row_cap limits how many rows are fetched, but a query whose
-    ORDER BY forces a full sort does all its work before the first row exists.
-    Predicted SQL is untrusted model output, and a read-only query that never
-    finishes is the second way untrusted SQL hurts (the rail stops the first).
-    Measured case: a valid, index-using, read-only join over a 649k-row table
-    ran 20+ minutes; under a 60s timeout it scores PRED_ERROR and the run
-    moves on.
+    Connects per call (stateless, idempotent) and returns rows as dicts.
+    Enforces read-only access at two layers: the SQL lexer/validator and the
+    SQLite engine itself (`uri=True` with `mode=ro`, `PRAGMA query_only = ON`,
+    and a strict read-only `set_authorizer`). Rejects missing database files
+    fail-closed without creating empty files on disk.
     """
 
     kind = "sqlite"
@@ -322,14 +1162,44 @@ class SQLiteExecutor:
     def __init__(
         self,
         database: str,
-        row_cap: int | None = None,
+        row_cap: int | None = DEFAULT_ROW_CAP,
         enforce_read_only: bool = True,
-        timeout_seconds: float | None = None,
+        timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
+        max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
     ):
+        if max_result_bytes is not None and max_result_bytes <= 0:
+            raise ValueError("max_result_bytes must be positive")
         self.database = database
         self.row_cap = row_cap
         self.enforce_read_only = enforce_read_only
         self.timeout_seconds = timeout_seconds
+        self.max_result_bytes = max_result_bytes
+
+    def _connect(self) -> sqlite3.Connection:
+        _validate_local_db_path(
+            self.database, kind="SQLite", enforce_read_only=self.enforce_read_only
+        )
+        if self.database == ":memory:":
+            con = sqlite3.connect(":memory:")
+        elif self.enforce_read_only:
+            resolved = pathlib.Path(self.database).resolve()
+            uri = f"file:{urllib.parse.quote(str(resolved), safe='/')}?mode=ro"
+            con = sqlite3.connect(uri, uri=True)
+        else:
+            con = sqlite3.connect(self.database)
+        if self.enforce_read_only:
+            try:
+                con.execute("PRAGMA query_only = ON")
+                con.set_authorizer(_make_sqlite_authorizer())
+            except Exception as exc:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"SQLite sandbox initialization failed (fail-closed): {type(exc).__name__}: {exc}"
+                ) from exc
+        return con
 
     def check(self, sql: str) -> str | None:
         """The error a run would raise, from the planner alone, or None.
@@ -338,10 +1208,13 @@ class SQLiteExecutor:
         equivalent of a warehouse dry run. A draft that fails here never runs.
         """
         if self.enforce_read_only:
-            reason = read_only_violation(sql)
+            reason = read_only_violation(sql, dialect="sqlite")
             if reason:
                 return reason
-        con = sqlite3.connect(self.database)
+        try:
+            con = self._connect()
+        except Exception as e:  # noqa: BLE001 - fail closed
+            return f"{type(e).__name__}: {e}"
         try:
             con.execute(f"EXPLAIN QUERY PLAN {sql}")
         except sqlite3.Error as e:
@@ -352,10 +1225,13 @@ class SQLiteExecutor:
 
     def execute(self, sql: str) -> ExecResult:
         if self.enforce_read_only:
-            reason = read_only_violation(sql)
+            reason = read_only_violation(sql, dialect="sqlite")
             if reason:
                 return ExecResult(error=reason)
-        con = sqlite3.connect(self.database)
+        try:
+            con = self._connect()
+        except Exception as e:  # noqa: BLE001 - fail closed
+            return ExecResult(error=f"{type(e).__name__}: {e}")
         con.row_factory = sqlite3.Row
         deadline = None
         if self.timeout_seconds is not None:
@@ -367,10 +1243,11 @@ class SQLiteExecutor:
             )
         try:
             cur = con.execute(sql)
-            fetched = (cur.fetchall() if self.row_cap is None
-                       else cur.fetchmany(self.row_cap + 1))
-            rows, truncated = apply_row_cap([dict(r) for r in fetched], self.row_cap)
-            return ExecResult(rows=rows, truncated=truncated)
+            return _collect_bounded_rows(
+                _iter_cursor_dicts(cur, names=None),
+                self.row_cap,
+                self.max_result_bytes,
+            )
         except sqlite3.Error as e:
             if deadline is not None and time.monotonic() > deadline:
                 return ExecResult(
@@ -384,25 +1261,12 @@ class SQLiteExecutor:
 
 
 class DuckDBExecutor:
-    """Executor over DuckDB, the third backend and the cheapest to try.
+    """Executor over DuckDB with fail-closed sandboxing and resource ceilings.
 
-    Why this one and not PostgreSQL first: DuckDB installs with pip in
-    milliseconds, needs no server, and reads Parquet and CSV files directly,
-    so a person with a folder of extracts can run a round without standing
-    anything up. A PostgreSQL backend needs a running server to test against,
-    which is a different cost.
-
-    Deliberately the same shape as `SQLiteExecutor`: same read-only check,
-    same row cap, same `ExecResult`. The two backends drifting apart is how a
-    rule ends up written twice and one copy goes stale, which is how a
-    truncated result was once compared as if it were whole.
-
-    The timeout is the one real difference. SQLite aborts from a progress
-    handler called on its own thread; DuckDB has `interrupt()`, which must be
-    called from ANOTHER thread while the query runs. So a watchdog timer does
-    it, and the timer is always cancelled in a finally: a timer left running
-    would interrupt the NEXT query on that connection, which is a failure
-    that looks like a flaky warehouse and is not.
+    Locks down connections with read_only=True (for file-backed databases),
+    enable_external_access=false, disabled extension auto-install/autoload/community,
+    memory_limit, disabled_filesystems='LocalFileSystem', and lock_configuration=true.
+    Any failure while applying sandbox settings closes the connection and fails closed.
     """
 
     kind = "duckdb"
@@ -410,14 +1274,20 @@ class DuckDBExecutor:
     def __init__(
         self,
         database: str,
-        row_cap: int | None = None,
+        row_cap: int | None = DEFAULT_ROW_CAP,
         enforce_read_only: bool = True,
-        timeout_seconds: float | None = None,
+        timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
+        memory_limit: str = "2GB",
+        max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
     ):
+        if max_result_bytes is not None and max_result_bytes <= 0:
+            raise ValueError("max_result_bytes must be positive")
         self.database = database
         self.row_cap = row_cap
         self.enforce_read_only = enforce_read_only
         self.timeout_seconds = timeout_seconds
+        self.memory_limit = memory_limit
+        self.max_result_bytes = max_result_bytes
 
     def _connect(self):
         try:
@@ -427,21 +1297,38 @@ class DuckDBExecutor:
                 "DuckDB is not installed. `pip install contextlift[duckdb]`, or "
                 "`uv pip install duckdb`. It is an optional extra so the core "
                 "stays dependency-free") from missing
-        con = duckdb.connect(self.database, read_only=self.enforce_read_only)
+        _validate_local_db_path(
+            self.database, kind="DuckDB", enforce_read_only=self.enforce_read_only
+        )
+        is_memory = self.database == ":memory:"
         if self.enforce_read_only:
-            # THE SECOND LAYER, and the one that is authoritative. The regex in
-            # read_only_violation will always miss a function name; this makes
-            # the engine refuse regardless of how the query is spelled.
-            # Measured: normal queries against attached tables still work, and
-            # read_text/read_csv raise PermissionException.
+            config = {
+                "enable_external_access": "false",
+                "autoinstall_known_extensions": "false",
+                "autoload_known_extensions": "false",
+                "allow_community_extensions": "false",
+                "memory_limit": self.memory_limit,
+            }
+            # DuckDB cannot open a fresh :memory: database with read_only=True;
+            # file-backed paths ALWAYS pass read_only=True.
+            con = duckdb.connect(self.database, read_only=not is_memory, config=config)
             try:
-                con.execute("SET disabled_filesystems='LocalFileSystem'")
-            except Exception:        # pragma: no cover - older DuckDB
-                # An engine too old for the setting still has the regex above.
-                # Failing the connection here would break a working install
-                # over a defence in depth measure, so it degrades instead.
-                pass
-        return con
+                con.execute("SET disabled_filesystems = 'LocalFileSystem'")
+                con.execute("SET lock_configuration = true")
+            except Exception as exc:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"DuckDB sandbox initialization failed (fail-closed): {type(exc).__name__}: {exc}"
+                ) from exc
+            return con
+        return duckdb.connect(
+            self.database,
+            read_only=False,
+            config={"memory_limit": self.memory_limit},
+        )
 
     def check(self, sql: str) -> str | None:
         """The error a run would raise, from the planner alone, or None.
@@ -450,10 +1337,13 @@ class DuckDBExecutor:
         equivalent of a warehouse dry run.
         """
         if self.enforce_read_only:
-            reason = read_only_violation(sql)
+            reason = read_only_violation(sql, dialect="duckdb")
             if reason:
                 return reason
-        connection = self._connect()
+        try:
+            connection = self._connect()
+        except Exception as error:  # noqa: BLE001 - fail closed
+            return f"{type(error).__name__}: {error}"
         try:
             connection.execute(f"EXPLAIN {sql}")
         except Exception as error:  # noqa: BLE001 - any driver error is the answer
@@ -464,16 +1354,17 @@ class DuckDBExecutor:
 
     def execute(self, sql: str) -> ExecResult:
         if self.enforce_read_only:
-            reason = read_only_violation(sql)
+            reason = read_only_violation(sql, dialect="duckdb")
             if reason:
                 return ExecResult(error=reason)
-        connection = self._connect()
+        try:
+            connection = self._connect()
+        except Exception as error:  # noqa: BLE001 - fail closed
+            return ExecResult(error=f"{type(error).__name__}: {error}")
         watchdog = None
         timed_out = False
 
         if self.timeout_seconds is not None:
-            import threading
-
             def interrupt():
                 nonlocal timed_out
                 timed_out = True
@@ -484,11 +1375,11 @@ class DuckDBExecutor:
         try:
             cursor = connection.execute(sql)
             names = [column[0] for column in cursor.description or []]
-            fetched = (cursor.fetchall() if self.row_cap is None
-                       else cursor.fetchmany(self.row_cap + 1))
-            rows, truncated = apply_row_cap(
-                [dict(zip(names, row)) for row in fetched], self.row_cap)
-            return ExecResult(rows=rows, truncated=truncated)
+            return _collect_bounded_rows(
+                _iter_cursor_dicts(cursor, names=names),
+                self.row_cap,
+                self.max_result_bytes,
+            )
         except Exception as error:  # noqa: BLE001 - a bad query is a result, not a crash
             if timed_out:
                 return ExecResult(
@@ -716,11 +1607,14 @@ class BigQueryExecutor:
         dataset: str | None = None,
         location: str | None = None,
         maximum_bytes_billed: int = 1_000_000_000,  # 1 GB ceiling by default
-        row_cap: int | None = None,
-        timeout_seconds: float | None = None,
+        row_cap: int | None = DEFAULT_ROW_CAP,
+        timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
         use_query_cache: bool = True,
         refuse_on_dry_run: bool = True,
+        max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
     ):
+        if max_result_bytes is not None and max_result_bytes <= 0:
+            raise ValueError("max_result_bytes must be positive")
         self._bq = _load_bigquery()
         self.project = project
         self.dataset = dataset
@@ -730,6 +1624,7 @@ class BigQueryExecutor:
         self.row_cap = row_cap
         self.timeout_seconds = timeout_seconds
         self.use_query_cache = use_query_cache
+        self.max_result_bytes = max_result_bytes
         # what the executed jobs reported; the CLI writes this into the run
         # manifest as telemetry. elapsed_seconds is wall-clock time from the
         # first call to the end of the last one, dry-runs included: the time
@@ -858,7 +1753,7 @@ class BigQueryExecutor:
         exactly once.
         """
         distinct = list(dict.fromkeys(sqls))
-        to_dry_run = [sql for sql in distinct if is_read_only(sql)]
+        to_dry_run = [sql for sql in distinct if is_read_only(sql, dialect="bigquery")]
 
         def scanned_or_error(sql: str) -> int | Exception:
             try:
@@ -918,7 +1813,7 @@ class BigQueryExecutor:
         """The error a run would raise, from a dry run (free), or None. The
         byte ceiling counts as an error, as it does in execute. On one estate
         7 of 8 drafts that did not run were caught here for zero bytes."""
-        reason = read_only_violation(sql)
+        reason = read_only_violation(sql, dialect="bigquery")
         if reason:
             return reason
         try:
@@ -930,7 +1825,7 @@ class BigQueryExecutor:
         return None
 
     def execute(self, sql: str) -> ExecResult:
-        reason = read_only_violation(sql)
+        reason = read_only_violation(sql, dialect="bigquery")
         if reason:
             return ExecResult(error=reason)
         try:
@@ -952,7 +1847,11 @@ class BigQueryExecutor:
                 timeout=self.timeout_seconds,
                 max_results=None if self.row_cap is None else self.row_cap + 1,
             )
-            rows = [dict(r) for r in fetched]
+            bounded = _collect_bounded_rows(
+                (dict(r) for r in fetched),
+                self.row_cap,
+                self.max_result_bytes,
+            )
         except Exception as e:  # noqa: BLE001
             message = str(e)
             if "already been used to create a Connection" in message:
@@ -967,7 +1866,8 @@ class BigQueryExecutor:
                     except Exception:  # noqa: BLE001 - best effort
                         pass
                 # same prefix as SQLite, so gate and triage file it as TIMEOUT
-                return ExecResult(error=f"timeout: exceeded {self.timeout_seconds:g}s")
+                bound = f"{self.timeout_seconds:g}s" if self.timeout_seconds is not None else "limit"
+                return ExecResult(error=f"timeout: exceeded {bound}")
             if "bytes billed" in message:
                 # the killed job reports what it read; without it the reject
                 # named the ceiling and nothing else
@@ -987,5 +1887,4 @@ class BigQueryExecutor:
             self.usage["queries"] += 1
             self.usage["bytes_processed"] += int(job.total_bytes_processed or 0)
             self.usage["bytes_billed"] += int(job.total_bytes_billed or 0)
-        rows, truncated = apply_row_cap(rows, self.row_cap)
-        return ExecResult(rows=rows, truncated=truncated)
+        return bounded

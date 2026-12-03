@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from .backends import CredentialsMissing
-from .executor import Executor
+from .executor import Executor, first_statement_end
 
 PROMPT_TEMPLATE = """You write SQL for the {dialect} dialect against this database.
 
@@ -62,15 +62,18 @@ def clean_sql(text: str) -> str:
     """Pull the SQL statement out of a model reply, verbatim.
 
     Handles the reply shapes hosted models actually produce: fenced with any
-    language tag, bare, or followed by prose (cut at the last semicolon).
+    language tag, bare, multi-line with quoted or commented semicolons, or
+    followed by prose (cut at the first real statement-terminating semicolon
+    outside strings, identifiers, and comments).
     """
     text = (text or "").strip()
     match = _FENCE.search(text)
     if match:
         text = match.group(1)
     text = text.strip()
-    if ";" in text:
-        text = text[: text.rindex(";") + 1]
+    end = first_statement_end(text)
+    if end is not None:
+        text = text[:end]
     return text.strip()
 
 

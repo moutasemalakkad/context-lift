@@ -22,9 +22,60 @@ import re
 from dataclasses import dataclass
 
 from .backends import refuse_forbidden_project
-from .executor import BigQueryExecutor, Executor, SQLiteExecutor
+from .executor import (
+    DEFAULT_MAX_RESULT_BYTES,
+    DEFAULT_ROW_CAP,
+    DEFAULT_TIMEOUT_SECONDS,
+    BigQueryExecutor,
+    Executor,
+    SQLiteExecutor,
+)
 
 DEFAULT_MAX_BYTES = 1_000_000_000  # per query, on BigQuery; 1 GB is $0.006
+
+
+def quote_sqlite_ident(name: str) -> str:
+    """Quote a SQLite/DuckDB identifier with double quotes, escaping embedded quotes."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def quote_sqlite_literal(value: str) -> str:
+    """Quote a SQLite/DuckDB string literal with single quotes, escaping embedded quotes."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def quote_bq_ident(name: str) -> str:
+    """Quote a BigQuery identifier with backticks, escaping backslashes, backticks, and newlines."""
+    escaped = (
+        str(name)
+        .replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    return f"`{escaped}`"
+
+
+def quote_bq_literal(value: str) -> str:
+    """Quote a BigQuery single-quoted string literal, escaping backslashes, quotes, and newlines."""
+    escaped = (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    return f"'{escaped}'"
+
+
+def _escape_bq_raw_regex(value: str) -> str:
+    """Escape a literal string for embedding inside a BigQuery raw regex `r'...'`."""
+    return (
+        re.escape(str(value))
+        .replace("'", r"\x27")
+        .replace("\n", r"\x0a")
+        .replace("\r", r"\x0d")
+    )
 
 
 @dataclass(frozen=True)
@@ -72,31 +123,36 @@ def is_bigquery(spec: str | None) -> bool:
     return bool(spec) and spec.startswith("bq://")
 
 
-def make_executor(spec: str, timeout_seconds: float | None = None,
-                  row_cap: int | None = None,
+def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
+                  row_cap: int | None = DEFAULT_ROW_CAP,
                   maximum_bytes_billed: int = DEFAULT_MAX_BYTES,
                   location: str | None = None,
                   use_query_cache: bool = True,
-                  refuse_on_dry_run: bool = True) -> Executor:
-    """SQLiteExecutor for a path, BigQueryExecutor for a bq:// spec.
-    `use_query_cache` is BigQuery's result cache; SQLite has none.
+                  refuse_on_dry_run: bool = True,
+                  max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
+                  memory_limit: str = "2GB") -> Executor:
+    """SQLiteExecutor for a path, DuckDBExecutor for duckdb://, BigQueryExecutor for bq://.
+    `use_query_cache` is BigQuery's result cache; SQLite/DuckDB have none.
     `refuse_on_dry_run` off leaves the byte cap to BigQuery alone (see
-    BigQueryExecutor); SQLite has no cap."""
+    BigQueryExecutor)."""
     parsed = parse_db_spec(spec)
     if parsed.kind == "duckdb":
         from .executor import DuckDBExecutor
         # `spec` stays the value as typed, which is what the field means,
         # so the prefix comes off here rather than being lost at parse time.
         return DuckDBExecutor(parsed.spec[len("duckdb://"):], row_cap=row_cap,
-                              timeout_seconds=timeout_seconds)
+                              timeout_seconds=timeout_seconds,
+                              memory_limit=memory_limit,
+                              max_result_bytes=max_result_bytes)
     if parsed.kind == "sqlite":
-        return SQLiteExecutor(spec, row_cap=row_cap, timeout_seconds=timeout_seconds)
+        return SQLiteExecutor(parsed.spec, row_cap=row_cap, timeout_seconds=timeout_seconds,
+                              max_result_bytes=max_result_bytes)
     return BigQueryExecutor(
         project=refuse_forbidden_project(parsed.project, "BigQuery jobs"),
         dataset=parsed.dataset, location=location,
         maximum_bytes_billed=maximum_bytes_billed, row_cap=row_cap,
         timeout_seconds=timeout_seconds, use_query_cache=use_query_cache,
-        refuse_on_dry_run=refuse_on_dry_run,
+        refuse_on_dry_run=refuse_on_dry_run, max_result_bytes=max_result_bytes,
     )
 
 
@@ -159,9 +215,9 @@ def _sqlite_tables(executor, wanted: set[str]) -> list[TableInfo]:
         if wanted and row["name"] not in wanted:
             continue
         # pragma_table_info is a SELECT, so it passes the read-only rail
-        quoted = row["name"].replace("'", "''")
+        quoted = quote_sqlite_literal(row["name"])
         columns = executor.execute(
-            f"SELECT name, type FROM pragma_table_info('{quoted}') ORDER BY cid")
+            f"SELECT name, type FROM pragma_table_info({quoted}) ORDER BY cid")
         if not columns.ok:
             raise RuntimeError(f"could not read the columns of {row['name']}: {columns.error}")
         found.append(TableInfo(
@@ -230,17 +286,20 @@ def _bigquery_tables(executor, wanted: set[str], dataset: str) -> list[TableInfo
     `wanted` is bare table names, empty for all of them."""
     only = ""
     if wanted:
-        names = ", ".join("'" + t.replace("'", "\\'") + "'" for t in sorted(wanted))
+        names = ", ".join(quote_bq_literal(t) for t in sorted(wanted))
         only = f" WHERE table_name IN ({names})"
+    cols_view = quote_bq_ident(f"{dataset}.INFORMATION_SCHEMA.COLUMNS")
+    paths_view = quote_bq_ident(f"{dataset}.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS")
+    opts_view = quote_bq_ident(f"{dataset}.INFORMATION_SCHEMA.TABLE_OPTIONS")
     columns = executor.execute(
         f"SELECT table_name, column_name, data_type "
-        f"FROM `{dataset}.INFORMATION_SCHEMA.COLUMNS`{only} "
+        f"FROM {cols_view}{only} "
         f"ORDER BY table_name, ordinal_position")
     if not columns.ok:
         raise RuntimeError(f"could not read INFORMATION_SCHEMA.COLUMNS: {columns.error}")
     described = executor.execute(
         f"SELECT table_name, column_name, description "
-        f"FROM `{dataset}.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS` "
+        f"FROM {paths_view} "
         f"WHERE field_path = column_name AND description IS NOT NULL"
         + (only.replace(" WHERE ", " AND ") if only else ""))
     descriptions = {(r["table_name"], r["column_name"]): " ".join(str(r["description"]).split())
@@ -249,7 +308,7 @@ def _bigquery_tables(executor, wanted: set[str], dataset: str) -> list[TableInfo
     # literal: "..." or a triple-quoted one when it spans lines
     options = executor.execute(
         f"SELECT table_name, option_value "
-        f"FROM `{dataset}.INFORMATION_SCHEMA.TABLE_OPTIONS` "
+        f"FROM {opts_view} "
         f"WHERE option_name = 'description'"
         + (only.replace(" WHERE ", " AND ") if only else ""))
     table_descriptions = {r["table_name"]: _unquote_option(r["option_value"])
@@ -258,7 +317,7 @@ def _bigquery_tables(executor, wanted: set[str], dataset: str) -> list[TableInfo
     # project owns must be named in full or the model's SQL points at the
     # wrong project
     data_project, _, dataset_id = dataset.partition(".")
-    prefix = dataset_id if data_project == executor.project else f"`{dataset}"
+    same_project = data_project == executor.project
     by_table: dict[str, list[ColumnInfo]] = {}
     for row in columns.rows:
         by_table.setdefault(row["table_name"], []).append(ColumnInfo(
@@ -266,7 +325,8 @@ def _bigquery_tables(executor, wanted: set[str], dataset: str) -> list[TableInfo
             descriptions.get((row["table_name"], row["column_name"]))))
     return [
         TableInfo(name=table,
-                  qualified=f"{prefix}.{table}`" if prefix.startswith("`") else f"{prefix}.{table}",
+                  qualified=(f"{dataset_id}.{table}" if same_project
+                             else quote_bq_ident(f"{dataset}.{table}")),
                   columns=tuple(cols), dataset=dataset_id,
                   description=table_descriptions.get(table))
         for table, cols in by_table.items()
@@ -347,7 +407,7 @@ SERVICE_ACCOUNT = "ENDS_WITH(LOWER(user_email), 'gserviceaccount.com')"
 def _quoted_list(values: list[str]) -> str:
     """A SQL IN list from lower-cased, deduped, escaped strings."""
     seen = list(dict.fromkeys(v.strip().lower() for v in values if v.strip()))
-    return ", ".join("'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'" for v in seen)
+    return ", ".join(quote_bq_literal(v) for v in seen)
 
 
 def _label_pairs(labels: list[str] | None) -> list[tuple[str, str]]:
@@ -409,15 +469,15 @@ def _jobs_source(project: str, region: str, days: int,
     # select it here without naming a single person. A bare key matches the
     # label whatever its value.
     for key, value in _label_pairs(labels):
-        safe_key = key.replace("\\", "\\\\").replace("'", "\\'")
-        test = f"l.key = '{safe_key}'"
+        test = f"l.key = {quote_bq_literal(key)}"
         if value:
-            safe_value = value.replace("\\", "\\\\").replace("'", "\\'")
-            test += f" AND LOWER(l.value) = '{safe_value}'"
+            test += f" AND LOWER(l.value) = {quote_bq_literal(value)}"
         account_filter += ("  AND EXISTS (SELECT 1 FROM UNNEST(labels) AS l "
                            f"WHERE {test})\n")
+    project_ident = quote_bq_ident(project)
+    region_ident = quote_bq_ident(f"region-{region}")
     return (
-        f"FROM `{project}`.`region-{region}`.INFORMATION_SCHEMA.JOBS_BY_PROJECT\n"
+        f"FROM {project_ident}.{region_ident}.INFORMATION_SCHEMA.JOBS_BY_PROJECT\n"
         f"WHERE creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {int(days)} DAY)\n"
         "  AND job_type = 'QUERY' AND state = 'DONE' AND error_result IS NULL\n"
         "  AND LENGTH(query) < 3000\n"
@@ -506,8 +566,8 @@ def query_log_sql(project: str, days: int, region: str, limit: int,
     dataset_filter = ""
     names = dataset_names(datasets)
     if names:
-        quoted = ", ".join(f"'{n}'" for n in names)
-        alternation = "|".join(re.escape(n) for n in names)
+        quoted = ", ".join(quote_bq_literal(n) for n in names)
+        alternation = "|".join(_escape_bq_raw_regex(n) for n in names)
         dataset_filter = (
             "  AND (EXISTS (SELECT 1 FROM UNNEST(referenced_tables) AS t "
             f"WHERE t.dataset_id IN ({quoted}))\n"
@@ -587,7 +647,7 @@ def demand_sql(project: str, days: int, region: str, datasets: list[str] | None 
     names = dataset_names(datasets)
     dataset_filter = ""
     if names:
-        quoted = ", ".join(f"'{n}'" for n in names)
+        quoted = ", ".join(quote_bq_literal(n) for n in names)
         dataset_filter = f"  WHERE t.dataset_id IN ({quoted})\n"
     # the window is read once with service accounts in it, so they can be
     # counted even when the rows leave them out

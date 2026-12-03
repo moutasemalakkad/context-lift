@@ -21,7 +21,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from .backends_db import _wanted_in, datasets_to_read
+from .backends_db import (
+    _wanted_in,
+    datasets_to_read,
+    quote_bq_ident,
+    quote_sqlite_ident,
+    quote_sqlite_literal,
+)
 from .executor import Executor
 
 
@@ -65,15 +71,18 @@ def profile_values(
         if wanted and table not in wanted:
             continue
         # the table-valued form: executors accept SELECT only (read-only rail)
-        info = executor.execute(f"SELECT name FROM pragma_table_info('{table}')")
+        table_lit = quote_sqlite_literal(table)
+        table_ident = quote_sqlite_ident(table)
+        info = executor.execute(f"SELECT name FROM pragma_table_info({table_lit})")
         if not info.ok:
             continue
         for column_row in info.rows:
             column = column_row["name"]
+            col_ident = quote_sqlite_ident(column)
             stats = executor.execute(
-                f'SELECT COUNT(DISTINCT "{column}") AS distinct_values, '
-                f'COUNT("{column}") AS rows_with_value FROM "{table}" '
-                f'WHERE typeof("{column}") = \'text\'')
+                f"SELECT COUNT(DISTINCT {col_ident}) AS distinct_values, "
+                f"COUNT({col_ident}) AS rows_with_value FROM {table_ident} "
+                f"WHERE typeof({col_ident}) = 'text'")
             if not stats.ok or not stats.rows:
                 continue
             distinct = stats.rows[0]["distinct_values"] or 0
@@ -81,9 +90,9 @@ def profile_values(
             if rows < min_rows or distinct == 0 or distinct > max_values:
                 continue
             values = executor.execute(
-                f'SELECT "{column}" AS v, COUNT(*) AS n FROM "{table}" '
-                f'WHERE "{column}" IS NOT NULL AND typeof("{column}") = \'text\' '
-                f'GROUP BY "{column}" ORDER BY n DESC, v')
+                f"SELECT {col_ident} AS v, COUNT(*) AS n FROM {table_ident} "
+                f"WHERE {col_ident} IS NOT NULL AND typeof({col_ident}) = 'text' "
+                f"GROUP BY {col_ident} ORDER BY n DESC, v")
             if not values.ok:
                 continue
             found.append(ColumnValues(
@@ -112,8 +121,9 @@ def _profile_bigquery(executor, max_values: int, min_rows: int,
 def _profile_dataset(executor, dataset: str, wanted: set[str], max_values: int,
                      min_rows: int, report: Callable[[str], None]) -> list[ColumnValues]:
     dataset_id = dataset.rpartition(".")[2]
+    cols_view = quote_bq_ident(f"{dataset}.INFORMATION_SCHEMA.COLUMNS")
     columns = executor.execute(
-        f"SELECT table_name, column_name FROM `{dataset}.INFORMATION_SCHEMA.COLUMNS` "
+        f"SELECT table_name, column_name FROM {cols_view} "
         f"WHERE data_type = 'STRING' ORDER BY table_name, ordinal_position")
     if not columns.ok:
         raise RuntimeError(f"could not list columns: {columns.error}")
@@ -124,10 +134,11 @@ def _profile_dataset(executor, dataset: str, wanted: set[str], max_values: int,
         by_table.setdefault(row["table_name"], []).append(row["column_name"])
     found: list[ColumnValues] = []
     for table, names in by_table.items():
-        full = f"`{dataset}.{table}`"
+        full = quote_bq_ident(f"{dataset}.{table}")
         shown = f"{dataset_id}.{table}"
         counts = ", ".join(
-            f"APPROX_COUNT_DISTINCT(`{c}`) AS d_{i}, COUNT(`{c}`) AS r_{i}"
+            f"APPROX_COUNT_DISTINCT({quote_bq_ident(c)}) AS d_{i}, "
+            f"COUNT({quote_bq_ident(c)}) AS r_{i}"
             for i, c in enumerate(names))
         stats = executor.execute(f"SELECT {counts} FROM {full}")
         if not stats.ok or not stats.rows:
@@ -138,9 +149,10 @@ def _profile_dataset(executor, dataset: str, wanted: set[str], max_values: int,
             rows = stats.rows[0].get(f"r_{i}") or 0
             if rows < min_rows or distinct == 0 or distinct > max_values:
                 continue
+            col_ident = quote_bq_ident(column)
             values = executor.execute(
-                f"SELECT `{column}` AS v, COUNT(*) AS n FROM {full} "
-                f"WHERE `{column}` IS NOT NULL GROUP BY v ORDER BY n DESC, v")
+                f"SELECT {col_ident} AS v, COUNT(*) AS n FROM {full} "
+                f"WHERE {col_ident} IS NOT NULL GROUP BY v ORDER BY n DESC, v")
             if not values.ok:
                 report(f"  {shown}.{column}: skipped ({values.error})")
                 continue

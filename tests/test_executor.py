@@ -62,16 +62,15 @@ def test_a_federated_query_is_rejected_by_name_while_the_literal_alone_is_inert(
     assert read_only_violation("SELECT 'DELETE FROM t' AS note") is None
 
 
-def test_remote_model_calls_are_rejected_by_name_and_ml_predict_stays_allowed():
+def test_remote_model_calls_including_ml_predict_are_rejected_by_name():
     assert (read_only_violation("SELECT * FROM ML.GENERATE_TEXT(MODEL `p.d.m`, TABLE t)")
             == "rejected: reaches outside the warehouse (ML.GENERATE_TEXT)")
     assert (read_only_violation("SELECT AI.GENERATE_BOOL(('is this spam?', body)) FROM mail")
             == "rejected: reaches outside the warehouse (AI.GENERATE_BOOL)")
-    # ML.PREDICT over a model trained in the warehouse never leaves it, and
-    # ML.PREDICT over a remote model reads the same by text; the rail cannot
-    # tell them apart, so it allows the call and IAM (no
-    # bigquery.connections.use) is the control for the remote case.
-    assert read_only_violation("SELECT * FROM ML.PREDICT(MODEL `p.d.m`, TABLE t)") is None
+    # ML.PREDICT over a remote model cannot be distinguished from a local model
+    # by SQL text alone, so the rail fails closed and rejects ML.PREDICT too.
+    assert (read_only_violation("SELECT * FROM ML.PREDICT(MODEL `p.d.m`, TABLE t)")
+            == "rejected: reaches outside the warehouse (ML.PREDICT)")
 
 
 def test_outside_call_names_in_strings_comments_and_column_names_are_ignored():
