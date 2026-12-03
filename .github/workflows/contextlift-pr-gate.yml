@@ -1,0 +1,177 @@
+name: contextlift-pr-gate
+
+# Reusable pull-request evaluation gate for business context repositories.
+# Runs static context linting (with optional domain scoping and conflict radar),
+# runs optional offline/seeded evaluation checks, and posts an idempotent
+# Markdown summary comment on the pull request.
+on:
+  workflow_call:
+    inputs:
+      spec-dir:
+        description: "Path to the context spec repository directory"
+        required: false
+        type: string
+        default: "examples/thelook/spec"
+      domain:
+        description: "Optional enterprise domain scope under spec/domains/<domain>"
+        required: false
+        type: string
+        default: ""
+      golds-csv:
+        description: "Optional gold set CSV for offline gate and lint reach checks"
+        required: false
+        type: string
+        default: ""
+      db-path:
+        description: "Optional SQLite or DuckDB path for offline gate and enum checks"
+        required: false
+        type: string
+        default: ""
+      strict-report:
+        description: "Optional path to a precomputed strict-mode ablate/round JSON report"
+        required: false
+        type: string
+        default: ""
+      tolerate-report:
+        description: "Optional path to a precomputed --extra-columns tolerate JSON report"
+        required: false
+        type: string
+        default: ""
+      python-version:
+        description: "Python version for the gate runner"
+        required: false
+        type: string
+        default: "3.12"
+      post-comment:
+        description: "Post or update the PR summary comment"
+        required: false
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - "examples/**/spec/**"
+      - "spec/**"
+      - "context/**"
+      - ".github/workflows/contextlift-pr-gate.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version || '3.12' }}
+
+      - name: Install contextlift
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install '.[yaml,duckdb]'
+
+      - name: Run context lint and Conflict Radar
+        id: lint
+        env:
+          SPEC_DIR: ${{ inputs.spec-dir || 'examples/thelook/spec' }}
+          GOLDS_CSV: ${{ inputs.golds-csv || '' }}
+          DOMAIN: ${{ inputs.domain || '' }}
+          DB_PATH: ${{ inputs.db-path || '' }}
+        run: |
+          mkdir -p .contextlift-ci
+          LINT_ARGS=(--spec "$SPEC_DIR" --json)
+          if [ -n "$GOLDS_CSV" ] && [ -f "$GOLDS_CSV" ]; then
+            LINT_ARGS+=(--golds "$GOLDS_CSV")
+          fi
+          if [ -n "$DOMAIN" ]; then
+            LINT_ARGS+=(--domain "$DOMAIN")
+          fi
+          if [ -n "$DB_PATH" ] && [ -f "$DB_PATH" ]; then
+            LINT_ARGS+=(--db "$DB_PATH")
+          fi
+          set +e
+          contextlift lint "${LINT_ARGS[@]}" > .contextlift-ci/lint.json
+          LINT_EXIT=$?
+          set -e
+          echo "lint_exit=$LINT_EXIT" >> "$GITHUB_OUTPUT"
+          cat .contextlift-ci/lint.json
+
+      - name: Run offline seeded answer-key gate (when golds and db are provided)
+        id: offline_eval
+        env:
+          GOLDS_CSV: ${{ inputs.golds-csv || '' }}
+          DB_PATH: ${{ inputs.db-path || '' }}
+        run: |
+          mkdir -p .contextlift-ci
+          GATE_EXIT=0
+          if [ -n "$GOLDS_CSV" ] && [ -f "$GOLDS_CSV" ] && [ -n "$DB_PATH" ] && [ -f "$DB_PATH" ]; then
+            set +e
+            contextlift gate --db "$DB_PATH" --golds "$GOLDS_CSV" --timeout 60 --json > .contextlift-ci/gate.json
+            GATE_EXIT=$?
+            set -e
+          fi
+          echo "gate_exit=$GATE_EXIT" >> "$GITHUB_OUTPUT"
+
+      - name: Render PR summary markdown
+        env:
+          STRICT_REPORT: ${{ inputs.strict-report || '' }}
+          TOLERATE_REPORT: ${{ inputs.tolerate-report || '' }}
+          DOMAIN: ${{ inputs.domain || '' }}
+        run: |
+          SUMMARY_ARGS=(--lint .contextlift-ci/lint.json --out .contextlift-ci/pr_summary.md)
+          if [ -n "$STRICT_REPORT" ] && [ -f "$STRICT_REPORT" ]; then
+            SUMMARY_ARGS+=(--report "$STRICT_REPORT")
+          fi
+          if [ -n "$TOLERATE_REPORT" ] && [ -f "$TOLERATE_REPORT" ]; then
+            SUMMARY_ARGS+=(--tolerate-report "$TOLERATE_REPORT")
+          fi
+          if [ -n "$DOMAIN" ]; then
+            SUMMARY_ARGS+=(--domain "$DOMAIN")
+          fi
+          contextlift pr-summary --format markdown "${SUMMARY_ARGS[@]}"
+          cat .contextlift-ci/pr_summary.md
+
+      - name: Post or update PR summary comment
+        if: ${{ github.event_name == 'pull_request' && inputs.post-comment != false }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('.contextlift-ci/pr_summary.md', 'utf8');
+            const marker = '<!-- contextlift-pr-summary -->';
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+      - name: Enforce lint gate
+        if: ${{ steps.lint.outputs.lint_exit != '0' }}
+        run: |
+          echo "contextlift lint refused this context change (exit ${{ steps.lint.outputs.lint_exit }})." >&2
+          exit "${{ steps.lint.outputs.lint_exit }}"

@@ -225,3 +225,23 @@ def retrieved_fingerprint(retrieved: dict[str, str]) -> str | None:
         digest.update(retrieved[question_id].encode())
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+class DomainContextSource:
+    """Domain-scoped context loaded from a spec repo (`spec/domains/<domain>`).
+
+    Inherits org-level rules from `spec/rules/` while isolating sibling domains
+    so peer teams (for example `finance` and `sales`) never silently clobber
+    each other's definitions by alphabetical filename order.
+    """
+
+    def __init__(self, root: str | pathlib.Path, domain: str | None = None):
+        from .lint import load_domain_spec
+
+        self.root = pathlib.Path(root)
+        self.domain = domain
+        self.spec = load_domain_spec(self.root, domain=domain)
+        self.text = self.spec.system_instruction()
+
+    def for_question(self, question_id: str, question: str) -> str:
+        return self.text

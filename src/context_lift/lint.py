@@ -16,14 +16,14 @@ knowable by measurement, which is what the rest of this tool is for. The
 linter's job is narrower: stop you paying for a round whose context has a
 defect you could have seen. Passing is not a certificate.
 
-BORROWED, not invented. dbt's Semantic Layer ships three validation layers --
-parsing, semantic, and data platform -- and its data-platform layer is this
+BORROWED, not invented. dbt's Semantic Layer ships three validation layers
+(parsing, semantic, and data platform), and its data-platform layer is this
 module's `unknown_column` check almost exactly: "whether the semantic
 definitions in your semantic graph exist in the underlying physical table"
 (docs.getdbt.com/docs/build/validation). A published agentic data-quality
 framework describes a Feasibility Validator that "evaluates rules before
 execution, acting as a gating mechanism", verifying referenced attributes
-exist, and is "constrained to assessment only -- not allowed to invent or
+exist, and is "constrained to assessment only, not allowed to invent or
 modify rules" (arXiv 2606.13692). Both shapes are adopted here, including
 that last constraint: this module reports and never edits.
 
@@ -46,9 +46,11 @@ from dataclasses import dataclass, field
 REFUSE = "REFUSE"
 WARN = "WARN"
 
+DOMAINS_DIR = "domains"
+
 # Printed on every pass, refusals or not. It used to print only on a
-# completely empty report, which almost never happens -- nearly every real
-# rules file raises at least one warning -- so the one sentence that stops
+# completely empty report, which almost never happens because nearly every real
+# rules file raises at least one warning, so the one sentence that stops
 # this being read as a clean bill of health was the one nobody saw.
 NOT_A_CERTIFICATE = (
     "  Passing is not a certificate: a file with no visible defect can still "
@@ -138,10 +140,20 @@ class LintReport:
 _BULLET = re.compile(r"^\s*[-*]\s+(?P<text>\S.*)$")
 
 # An identifier a rule names. Backticked first, because that is an author
-# saying "this is a column" out loud, then bare snake_case, which is the
-# warehouse convention and carries almost no false positives in English.
+# saying "this is a column" out loud, then qualified table.column references,
+# then bare snake_case, which is the warehouse convention and carries almost
+# no false positives in English.
 _BACKTICKED = re.compile(r"`([A-Za-z_][\w.]*)`")
+_DOTTED_BARE = re.compile(
+    r"(?<![A-Za-z0-9_/.-])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(?![A-Za-z0-9_/.-])"
+)
 _SNAKE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
+
+# Common file extensions and TLDs that must not be parsed as table.column refs.
+_NON_COLUMN_SUFFIXES = frozenset({
+    "md", "yaml", "yml", "json", "jsonl", "csv", "tsv", "sql", "py", "txt",
+    "sh", "parquet", "com", "org", "net", "io", "gov", "edu",
+})
 
 # A rule with no subject. The fault is not the verb, it is the OBJECT: an
 # imperative whose object is a pronoun with nothing to refer to.
@@ -149,29 +161,133 @@ _SNAKE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
 #   BAD    Compute it as `sum(count_of_eligible_days) - sum(count_of_oos_days)`.
 #   GOOD   Exclude cancelled orders from any revenue number.
 #   GOOD   Compute revenue as the sum of `sale_price`.
-#
-# An earlier draft matched on the imperative opening and asked whether the
-# sentence named "a thing" anywhere. It was wrong in both directions: it went
-# quiet on the line above, because "as sum(" matched its own
-# thing-naming pattern, and it fired on "Exclude cancelled orders", which is
-# a perfectly good rule. Matching the pronoun is narrower and it names the
-# real defect, which is that a reader cannot tell what the sentence is about.
 _SUBJECTLESS = re.compile(
     r"^(?:compute|calculate|use|take|apply|filter|exclude|include|derive|set)"
     r"\s+(?:it|this|that|these|those|them|the\s+value|the\s+result)\b",
     re.IGNORECASE)
 
+# SQL and prose literal patterns used by live DB enum validation and conflict detection.
+_EQ_LITERAL = re.compile(
+    r"(?:`([A-Za-z_][\w.]*)`|\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*))"
+    r"\s*(=|!=|<>)\s*'([^']+)'"
+)
+_IN_LITERAL = re.compile(
+    r"(?:`([A-Za-z_][\w.]*)`|\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*))"
+    r"\s+(NOT\s+)?IN\s*\(([^)]+)\)",
+    re.IGNORECASE,
+)
+_PROSE_LITERAL = re.compile(
+    r"(?:`([A-Za-z_][\w.]*)`|\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*))"
+    r"\s+(?:is|equals|exactly)\s+'([^']+)'",
+    re.IGNORECASE,
+)
+_SINGLE_QUOTED = re.compile(r"'([^']+)'")
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?)?$")
+_PURE_NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
+_SAFE_IDENT_PART = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_TABLE_PART = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+_LITERAL_STOP_REFS = frozenset({
+    "where", "and", "or", "when", "then", "else", "not", "in", "is", "as",
+    "like", "value", "values", "string", "text", "it", "this", "that",
+    "equals", "exactly", "with", "from", "to", "by", "of",
+})
+
+# Patterns for parsing business term definitions in rule bullets.
+_DEF_ARROW = re.compile(r'^"?(?P<term>[^"]+?)"?\s*->\s*(?P<defn>.+)$')
+_DEF_QUOTED = re.compile(
+    r'^"(?P<term>[^"]+)"\s*(?:means|refers\s+to|is\s+defined\s+as|maps\s+to|is|:)\s+(?P<defn>.+)$',
+    re.IGNORECASE,
+)
+_DEF_BARE_EXPLICIT = re.compile(
+    r"^(?P<term>[A-Za-z][A-Za-z0-9 _/-]{1,40}?)\s*(?:means|refers\s+to|is\s+defined\s+as|:)\s+(?P<defn>.+)$",
+    re.IGNORECASE,
+)
+_DEF_BARE_IS = re.compile(
+    r"^(?P<term>[A-Za-z][A-Za-z0-9 _/-]{1,35}?)\s+is\s+(?P<defn>.+)$",
+    re.IGNORECASE,
+)
+_DEF_STOP_TERMS = frozenset({
+    "note", "notes", "warning", "caution", "important", "tip", "hint",
+    "example", "examples", "caveat", "reminder", "summary", "todo", "nb",
+    "rule", "rules", "general", "this", "that", "it", "there", "here",
+    "what", "which", "when", "if", "a question", "an order",
+})
+_INCLUDE_EXCLUDE = re.compile(
+    r"^(?P<subject>[A-Za-z0-9 _\"'-]{2,40}?)\s+"
+    r"(?P<verb>include|includes|require|requires|exclude|excludes)\s+"
+    r"(?P<target>[A-Za-z0-9 _'-]{2,60}?)(?:[.,;]|$)",
+    re.IGNORECASE,
+)
+_DEF_CONTENT_STOP = frozenset({
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by",
+    "from", "is", "are", "was", "were", "be", "that", "which", "who",
+    "and", "or", "as", "into", "over", "per",
+})
+
+
+def references_in(text: str) -> tuple[list[tuple[str, str]], set[str]]:
+    """Extract qualified (table_qualifier, column) pairs and unqualified column names.
+
+    Qualified references such as `order_items.sale_price`, `orders.country_code`,
+    or `proj.sales.order_items.sale_price` keep their table qualifier attached
+    and are masked out before scanning for bare snake_case tokens, so the table
+    prefix is never misclassified as an unknown column.
+    """
+    qualified: list[tuple[str, str]] = []
+    seen_qualified: set[tuple[str, str]] = set()
+    unqualified: set[str] = set()
+    chars = list(text)
+
+    def _mask(start: int, end: int) -> None:
+        for idx in range(start, end):
+            chars[idx] = " "
+
+    for match in _BACKTICKED.finditer(text):
+        raw = match.group(1)
+        if "." in raw:
+            qual, col = raw.rsplit(".", 1)
+            if col.lower() not in _NON_COLUMN_SUFFIXES:
+                pair = (qual.lower(), col.lower())
+                if pair not in seen_qualified:
+                    seen_qualified.add(pair)
+                    qualified.append(pair)
+            _mask(match.start(), match.end())
+        else:
+            unqualified.add(raw.lower())
+            _mask(match.start(), match.end())
+
+    remainder = "".join(chars)
+    for match in _DOTTED_BARE.finditer(remainder):
+        raw = match.group(1)
+        qual, col = raw.rsplit(".", 1)
+        if col.lower() in _NON_COLUMN_SUFFIXES:
+            _mask(match.start(), match.end())
+            continue
+        pair = (qual.lower(), col.lower())
+        if pair not in seen_qualified:
+            seen_qualified.add(pair)
+            qualified.append(pair)
+        _mask(match.start(), match.end())
+
+    remainder = "".join(chars)
+    for name in _SNAKE.findall(remainder):
+        unqualified.add(name.lower())
+
+    return qualified, unqualified
+
 
 def identifiers_in(text: str) -> set[str]:
     """Every column-ish name a rule line mentions.
 
-    Backticked names and bare snake_case. A bare single word like "status" is
-    NOT taken: it is as often the English word as the column, and a check
-    that fires on English is a check people switch off.
+    Backticked names, column portions of qualified `table.column` references,
+    and bare snake_case tokens. A bare single word like "status" is NOT taken:
+    it is as often the English word as the column, and a check that fires on
+    English is a check people switch off. Table prefixes of qualified
+    `table.column` references are excluded.
     """
-    found = {name.split(".")[-1].lower() for name in _BACKTICKED.findall(text)}
-    found |= {name.lower() for name in _SNAKE.findall(text)}
-    return found
+    qualified, unqualified = references_in(text)
+    return unqualified | {col for _qual, col in qualified}
 
 
 def no_subject(text: str) -> bool:
@@ -213,6 +329,23 @@ def _columns_in_arm(spec) -> dict[str, set[str]]:
             name = getattr(column, "name", column)
             owners.setdefault(str(name).lower(), set()).add(table)
     return owners
+
+
+def _tables_in_arm(spec) -> dict[str, list[tuple[str, set[str]]]]:
+    """Map full table name, dataset.table suffix, and bare table name to (full_name, columns)."""
+    index: dict[str, list[tuple[str, set[str]]]] = {}
+    for table, schema in spec.schemas.items():
+        cols = {str(getattr(c, "name", c)).lower() for c in schema.columns}
+        parts = table.lower().split(".")
+        keys = {table.lower(), parts[-1]}
+        if len(parts) >= 2:
+            keys.add(".".join(parts[-2:]))
+        entry = (table, cols)
+        for key in keys:
+            bucket = index.setdefault(key, [])
+            if all(existing_tbl != table for existing_tbl, _ in bucket):
+                bucket.append(entry)
+    return index
 
 
 def untiered_rule_files(spec) -> list[str]:
@@ -270,6 +403,737 @@ def golds_a_rule_could_change(named: list[str], gold_sql: list[str]) -> int:
                if any(n in (sql or "").lower() for n in wanted))
 
 
+# ---------------------------------------------------------------------------
+# Multi-domain enterprise scoping
+# ---------------------------------------------------------------------------
+
+def list_domains(root: str | pathlib.Path) -> list[str]:
+    """Return sorted domain directory names under `<root>/domains/`."""
+    domains_dir = pathlib.Path(root) / DOMAINS_DIR
+    if not domains_dir.is_dir():
+        return []
+    return sorted(
+        entry.name for entry in domains_dir.iterdir()
+        if entry.is_dir() and not entry.name.startswith(".")
+    )
+
+
+def _read_domain_dir(domain_dir: pathlib.Path, domain_name: str):
+    """Read rules, vocabulary, authored descriptions, and examples for one domain."""
+    from .export import (
+        AUTHORED_DIR,
+        EXAMPLES_DIR,
+        RULES_DIR,
+        VOCABULARY_DIR,
+        Spec,
+        _read_examples,
+        _read_schema,
+        _read_vocabulary,
+        _structured_files,
+    )
+    from .runners import Term
+
+    sub = Spec(root=domain_dir)
+    rules_dir = domain_dir / RULES_DIR
+    if rules_dir.is_dir():
+        for path in sorted(rules_dir.glob("*.md")):
+            sub.rules.append((f"{DOMAINS_DIR}/{domain_name}/{path.stem}",
+                              path.read_text(encoding="utf-8")))
+    for path in _structured_files(domain_dir / AUTHORED_DIR):
+        _read_schema(path, sub, sub.authored)
+    for path in _structured_files(domain_dir / VOCABULARY_DIR):
+        _read_vocabulary(path, sub)
+    tagged_terms = []
+    for term in sub.terms:
+        tier = domain_name if (not term.tier or term.tier == "org") else term.tier
+        tagged_terms.append(Term(
+            name=term.name,
+            definition=term.definition,
+            tier=tier,
+            synonyms=term.synonyms,
+            related=term.related,
+        ))
+    sub.terms = tagged_terms
+    examples_dir = domain_dir / EXAMPLES_DIR
+    if examples_dir.is_dir():
+        for path in sorted(examples_dir.glob("*.jsonl")):
+            _read_examples(path, sub)
+    return sub
+
+
+def load_domain_spec(
+    root: str | pathlib.Path,
+    domain: str | list[str] | tuple[str, ...] | None = None,
+):
+    """Load a spec repo scoped to one (or more) enterprise domains.
+
+    Inherits root org-level rules (`spec/rules/00-org*.md` and any shared root
+    rules), schemas, and relationships while isolating peer domains under
+    `spec/domains/<domain>/`. Passing a single domain prevents alphabetical
+    clobbering (such as `20-sales.md` silently overriding `20-finance.md`).
+    Passing multiple domains loads them together and records `_loaded_domains`
+    so `lint()` refuses colliding peer-domain term definitions.
+    """
+    from .export import read_spec
+
+    root_path = pathlib.Path(root)
+    spec = read_spec(root_path)
+    if domain is None:
+        spec._loaded_domains = ()
+        return spec
+
+    requested = [domain] if isinstance(domain, str) else list(domain)
+    available = list_domains(root_path)
+    for name in requested:
+        domain_dir = root_path / DOMAINS_DIR / name
+        if not domain_dir.is_dir():
+            avail_text = ", ".join(available) if available else "(none)"
+            raise ValueError(
+                f"unknown domain {name!r} under {root_path / DOMAINS_DIR}; "
+                f"available domains: {avail_text}"
+            )
+
+    single_domain = len(requested) == 1
+    overridden_org_terms = []
+    for name in requested:
+        sub = _read_domain_dir(root_path / DOMAINS_DIR / name, name)
+        spec.rules.extend(sub.rules)
+        if single_domain:
+            domain_term_names = {t.name.strip().lower() for t in sub.terms}
+            kept_terms = []
+            for t in spec.terms:
+                if (
+                    (not t.tier or t.tier == "org")
+                    and t.name.strip().lower() in domain_term_names
+                ):
+                    overridden_org_terms.append(t)
+                else:
+                    kept_terms.append(t)
+            spec.terms = kept_terms
+        spec.terms.extend(sub.terms)
+        spec.authored.update(sub.authored)
+        spec.examples.extend(sub.examples)
+
+    spec._loaded_domains = tuple(requested)
+    spec._overridden_org_terms = tuple(overridden_org_terms)
+    return spec
+
+
+def load_domain_rules(
+    root: str | pathlib.Path,
+    domain: str | list[str] | tuple[str, ...] | None = None,
+) -> list[tuple[str, str]]:
+    """Load ordered (name, body) rule files for an optional domain scope."""
+    return load_domain_spec(root, domain=domain).rules
+
+
+# ---------------------------------------------------------------------------
+# Cross-domain and same-domain conflict detection
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _TermDef:
+    term_norm: str
+    term_display: str
+    defn_raw: str
+    scope: str
+    where: str
+
+
+@dataclass(frozen=True)
+class _FilterAssertion:
+    col_key: str
+    col_display: str
+    literal: str
+    polarity: int  # +1 required/included, -1 excluded/negated
+    scope: str
+    where: str
+
+
+def _scope_of_rule(rule_name: str) -> str:
+    prefix = f"{DOMAINS_DIR}/"
+    if rule_name.startswith(prefix):
+        parts = rule_name.split("/", 2)
+        if len(parts) >= 2 and parts[1]:
+            return parts[1]
+    return "org"
+
+
+def _strip_term_suffixes(definition: str) -> str:
+    text = re.sub(r"\s*Also called:.*$", "", definition or "", flags=re.IGNORECASE)
+    text = re.sub(r"\s*Related:.*$", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
+def _normalize_term_name(raw: str) -> str:
+    cleaned = raw.strip().strip('"\'`').strip()
+    return re.sub(r"\s+", " ", cleaned).lower()
+
+
+def _definition_signature(defn: str) -> tuple[str, set[str], set[str]]:
+    clean = _strip_term_suffixes(defn)
+    norm = re.sub(r"[^a-z0-9_]+", " ", clean.lower()).strip()
+    tokens = {
+        tok for tok in norm.split()
+        if tok not in _DEF_CONTENT_STOP and len(tok) > 1
+    }
+    numbers = set(re.findall(r"\b\d+(?:\.\d+)?\b", clean))
+    quoted = {m.lower() for m in _SINGLE_QUOTED.findall(clean)}
+    return norm, tokens, numbers | quoted
+
+
+def _definitions_agree(defn_a: str, defn_b: str) -> bool:
+    norm_a, tokens_a, anchors_a = _definition_signature(defn_a)
+    norm_b, tokens_b, anchors_b = _definition_signature(defn_b)
+    if norm_a == norm_b:
+        return True
+    if anchors_a != anchors_b:
+        return False
+    if not tokens_a or not tokens_b:
+        return norm_a == norm_b
+    overlap = len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+    return overlap >= 0.75
+
+
+def _extract_term_def_from_bullet(
+    text: str, scope: str, where: str
+) -> _TermDef | None:
+    stripped = text.strip()
+    for pattern in (_DEF_ARROW, _DEF_QUOTED, _DEF_BARE_EXPLICIT, _DEF_BARE_IS):
+        match = pattern.match(stripped)
+        if not match:
+            continue
+        raw_term = match.group("term").strip().strip('"\'`').strip()
+        term_norm = _normalize_term_name(raw_term)
+        if not term_norm or term_norm in _DEF_STOP_TERMS:
+            return None
+        if pattern in (_DEF_BARE_EXPLICIT, _DEF_BARE_IS) and len(term_norm.split()) > 4:
+            return None
+        defn = match.group("defn").strip().rstrip(".")
+        if not defn:
+            return None
+        return _TermDef(
+            term_norm=term_norm,
+            term_display=raw_term,
+            defn_raw=defn,
+            scope=scope,
+            where=where,
+        )
+    return None
+
+
+def _extract_filter_assertions(
+    text: str, scope: str, where: str
+) -> list[_FilterAssertion]:
+    found: list[_FilterAssertion] = []
+    for match in _EQ_LITERAL.finditer(text):
+        ref = (match.group(1) or match.group(2) or "").strip()
+        op = match.group(3)
+        lit = match.group(4)
+        if not ref or ref.lower() in _LITERAL_STOP_REFS:
+            continue
+        polarity = 1 if op == "=" else -1
+        found.append(_FilterAssertion(
+            col_key=ref.lower(),
+            col_display=ref,
+            literal=lit,
+            polarity=polarity,
+            scope=scope,
+            where=where,
+        ))
+    for match in _IN_LITERAL.finditer(text):
+        ref = (match.group(1) or match.group(2) or "").strip()
+        negated = bool(match.group(3))
+        body = match.group(4)
+        if not ref or ref.lower() in _LITERAL_STOP_REFS:
+            continue
+        for lit in _SINGLE_QUOTED.findall(body):
+            found.append(_FilterAssertion(
+                col_key=ref.lower(),
+                col_display=ref,
+                literal=lit,
+                polarity=-1 if negated else 1,
+                scope=scope,
+                where=where,
+            ))
+    ie = _INCLUDE_EXCLUDE.match(text.strip())
+    if ie:
+        subj = _normalize_term_name(ie.group("subject"))
+        verb = ie.group("verb").lower()
+        target = _normalize_term_name(ie.group("target"))
+        if subj and target and subj not in _DEF_STOP_TERMS:
+            polarity = -1 if verb.startswith("exclude") else 1
+            found.append(_FilterAssertion(
+                col_key=f"rule:{subj}",
+                col_display=ie.group("subject").strip(),
+                literal=target,
+                polarity=polarity,
+                scope=scope,
+                where=where,
+            ))
+    return found
+
+
+def _collect_spec_definitions(spec) -> tuple[list[_TermDef], list[_FilterAssertion]]:
+    defs: list[_TermDef] = []
+    filters: list[_FilterAssertion] = []
+    for rule_name, line_no, text in _bullets(spec):
+        scope = _scope_of_rule(rule_name)
+        where = f"{rule_name}:{line_no}"
+        term_def = _extract_term_def_from_bullet(text, scope, where)
+        if term_def is not None:
+            defs.append(term_def)
+        filters.extend(_extract_filter_assertions(text, scope, where))
+    for term in getattr(spec, "terms", []) or []:
+        name = getattr(term, "name", "").strip()
+        defn = getattr(term, "definition", "").strip()
+        tier = (getattr(term, "tier", "") or "org").strip() or "org"
+        if name and defn:
+            defs.append(_TermDef(
+                term_norm=_normalize_term_name(name),
+                term_display=name,
+                defn_raw=defn,
+                scope=tier,
+                where=f"vocabulary:{tier}/{name}",
+            ))
+    return defs, filters
+
+
+def detect_conflicts(spec) -> list[Finding]:
+    """Detect same-domain contradictions and cross-domain term collisions.
+
+    Severity rules:
+    - Same-scope term definition conflict or opposite filter polarity -> REFUSE
+    - Two peer domains loaded together defining the same term differently -> REFUSE
+    - Sibling domains on disk defining the same term differently (when not
+      simultaneously loaded in the same arm) -> WARN for Conflict Radar visibility
+    """
+    findings: list[Finding] = []
+    defs, filters = _collect_spec_definitions(spec)
+
+    # 1. Same-scope term contradictions (hard REFUSE)
+    by_scope_term: dict[tuple[str, str], list[_TermDef]] = {}
+    for item in defs:
+        by_scope_term.setdefault((item.scope, item.term_norm), []).append(item)
+
+    for (scope, _term_norm), group in sorted(by_scope_term.items()):
+        if len(group) < 2:
+            continue
+        first = group[0]
+        for other in group[1:]:
+            if not _definitions_agree(first.defn_raw, other.defn_raw):
+                findings.append(Finding(
+                    "conflicting rule",
+                    REFUSE,
+                    f"{first.where} vs {other.where}",
+                    f"in scope '{scope}', term '{first.term_display}' has conflicting "
+                    f"definitions: {first.defn_raw!r} vs {other.defn_raw!r}.",
+                    basis="2 conflicting definitions for the same term in one prompt; "
+                          "contradictory rules cause non-deterministic SQL across repetitions",
+                ))
+                break
+
+    # 2. Same-scope filter polarity contradictions (hard REFUSE)
+    by_scope_pred: dict[tuple[str, str, str], list[_FilterAssertion]] = {}
+    for assertion in filters:
+        key = (assertion.scope, assertion.col_key, assertion.literal)
+        by_scope_pred.setdefault(key, []).append(assertion)
+
+    for (scope, _col_key, literal), group in sorted(by_scope_pred.items()):
+        positives = [a for a in group if a.polarity > 0]
+        negatives = [a for a in group if a.polarity < 0]
+        if positives and negatives:
+            pos, neg = positives[0], negatives[0]
+            findings.append(Finding(
+                "conflicting rule",
+                REFUSE,
+                f"{pos.where} vs {neg.where}",
+                f"in scope '{scope}', contradictory filter on {pos.col_display} for "
+                f"'{literal}': {pos.where} requires it while {neg.where} excludes it.",
+                basis="2 contradictory constraints in the same scope produce 0-row "
+                      "queries or unpredictable arm behavior",
+            ))
+
+    # 3. Unscoped multi-domain collisions among actively loaded peer domains (hard REFUSE)
+    loaded_domains = set(getattr(spec, "_loaded_domains", ()) or ())
+    loaded_domains |= {d.scope for d in defs if d.scope != "org"}
+    refused_domain_terms: set[tuple[str, frozenset[str]]] = set()
+
+    if len(loaded_domains) >= 2:
+        by_term_domain: dict[str, dict[str, _TermDef]] = {}
+        for item in defs:
+            if item.scope in loaded_domains:
+                by_term_domain.setdefault(item.term_norm, {}).setdefault(item.scope, item)
+        for term_norm, domain_map in sorted(by_term_domain.items()):
+            domains_sorted = sorted(domain_map)
+            if len(domains_sorted) < 2:
+                continue
+            first_dom = domains_sorted[0]
+            first_def = domain_map[first_dom]
+            disagreeing = [
+                dom for dom in domains_sorted[1:]
+                if not _definitions_agree(first_def.defn_raw, domain_map[dom].defn_raw)
+            ]
+            if disagreeing:
+                all_doms = [first_dom] + disagreeing
+                refused_domain_terms.add((term_norm, frozenset(all_doms)))
+                parts = [f"{dom} ({domain_map[dom].where}): {domain_map[dom].defn_raw!r}"
+                         for dom in all_doms]
+                findings.append(Finding(
+                    "cross-domain conflict",
+                    REFUSE,
+                    f"{first_def.term_display} ({' vs '.join(all_doms)})",
+                    f"peer domains {', '.join(all_doms)} are loaded in the same arm "
+                    f"and define '{first_def.term_display}' differently ({'; '.join(parts)}). "
+                    "Scope the run to a single domain with --domain <name>.",
+                    basis="2 peer domains loaded together define the same term differently; "
+                          "unscoped loading lets alphabetical filename order silently "
+                          "clobber 1 domain's definition",
+                ))
+
+    # 4. Org vs domain overrides (WARN advisory so org vs domain collisions stay visible)
+    org_defs_by_term: dict[str, _TermDef] = {}
+    for item in defs:
+        if item.scope == "org":
+            org_defs_by_term.setdefault(item.term_norm, item)
+    for term in getattr(spec, "_overridden_org_terms", ()) or ():
+        name = getattr(term, "name", "").strip()
+        defn = getattr(term, "definition", "").strip()
+        if name and defn:
+            org_defs_by_term.setdefault(
+                _normalize_term_name(name),
+                _TermDef(
+                    term_norm=_normalize_term_name(name),
+                    term_display=name,
+                    defn_raw=defn,
+                    scope="org",
+                    where=f"vocabulary:org/{name}",
+                ),
+            )
+    if org_defs_by_term and loaded_domains:
+        seen_org_override: set[tuple[str, str]] = set()
+        for item in defs:
+            if item.scope == "org":
+                continue
+            org_def = org_defs_by_term.get(item.term_norm)
+            if org_def is None:
+                continue
+            pair_key = (item.term_norm, item.scope)
+            if pair_key in seen_org_override:
+                continue
+            if not _definitions_agree(org_def.defn_raw, item.defn_raw):
+                seen_org_override.add(pair_key)
+                findings.append(Finding(
+                    "cross-domain divergence",
+                    WARN,
+                    f"{item.term_display} (org vs {item.scope})",
+                    f"domain '{item.scope}' ({item.where}) overrides org definition "
+                    f"({org_def.where}) for '{item.term_display}': "
+                    f"org={org_def.defn_raw!r} vs {item.scope}={item.defn_raw!r}.",
+                    basis="domain override of an org-level term is allowed when scoped, "
+                          "and reported here so org vs domain collisions stay visible",
+                ))
+
+    # 5. Sibling domains on disk defining the same term differently (WARN advisory)
+    root = getattr(spec, "root", None)
+    if root and pathlib.Path(root).is_dir():
+        root_path = pathlib.Path(root)
+        disk_domains = list_domains(root_path)
+        if len(disk_domains) >= 2:
+            disk_by_term: dict[str, dict[str, _TermDef]] = {}
+            for dom in disk_domains:
+                sub = _read_domain_dir(root_path / DOMAINS_DIR / dom, dom)
+                sub_defs, _ = _collect_spec_definitions(sub)
+                for item in sub_defs:
+                    disk_by_term.setdefault(item.term_norm, {}).setdefault(dom, item)
+            for term_norm, domain_map in sorted(disk_by_term.items()):
+                domains_sorted = sorted(domain_map)
+                if len(domains_sorted) < 2:
+                    continue
+                first_dom = domains_sorted[0]
+                first_def = domain_map[first_dom]
+                disagreeing = [
+                    dom for dom in domains_sorted[1:]
+                    if not _definitions_agree(first_def.defn_raw, domain_map[dom].defn_raw)
+                ]
+                if not disagreeing:
+                    continue
+                all_doms = [first_dom] + disagreeing
+                if (term_norm, frozenset(all_doms)) in refused_domain_terms:
+                    continue
+                # Also skip if every disagreeing pair was already refused above
+                if any(
+                    t == term_norm and set(all_doms).issubset(dset)
+                    for t, dset in refused_domain_terms
+                ):
+                    continue
+                parts = [f"{dom}: {domain_map[dom].defn_raw!r}" for dom in all_doms]
+                findings.append(Finding(
+                    "cross-domain divergence",
+                    WARN,
+                    f"{first_def.term_display} ({' vs '.join(all_doms)})",
+                    f"peer domains define '{first_def.term_display}' differently "
+                    f"({'; '.join(parts)}). Keep runs scoped with --domain <name>.",
+                    basis="peer domains on disk define the same business term differently; "
+                          "always run with --domain <name> so sibling domains stay isolated",
+                ))
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Live database literal / enum validation (--db)
+# ---------------------------------------------------------------------------
+
+def _extract_literal_checks(spec) -> list[tuple[str, str, str]]:
+    """Extract (where, ref, literal) triples from rule bullets and vocabulary terms."""
+    checks: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(where: str, ref: str, literal: str) -> None:
+        ref = ref.strip()
+        if not ref or ref.lower() in _LITERAL_STOP_REFS:
+            return
+        if not literal or "%" in literal or _ISO_DATE.match(literal) or _PURE_NUMBER.match(literal):
+            return
+        key = (where, ref.lower(), literal)
+        if key not in seen:
+            seen.add(key)
+            checks.append((where, ref, literal))
+
+    sources: list[tuple[str, str]] = [
+        (f"{rule_name}:{line_no}", text)
+        for rule_name, line_no, text in _bullets(spec)
+    ]
+    for term in getattr(spec, "terms", []) or []:
+        name = getattr(term, "name", "").strip()
+        defn = getattr(term, "definition", "").strip()
+        if name and defn:
+            sources.append((f"vocabulary:{name}", defn))
+
+    for where, text in sources:
+        for match in _EQ_LITERAL.finditer(text):
+            ref = match.group(1) or match.group(2) or ""
+            _add(where, ref, match.group(4))
+        for match in _IN_LITERAL.finditer(text):
+            ref = match.group(1) or match.group(2) or ""
+            for lit in _SINGLE_QUOTED.findall(match.group(4)):
+                _add(where, ref, lit)
+        for match in _PROSE_LITERAL.finditer(text):
+            ref = match.group(1) or match.group(2) or ""
+            _add(where, ref, match.group(3))
+
+    return checks
+
+
+def _candidate_table_sql_exprs(table: str) -> list[tuple[str, str]]:
+    """Return safe (table_sql, quote_style) candidates to try against an executor.
+
+    Handles both 3-part BigQuery names (`proj.ds.table`) and local SQLite/DuckDB
+    tables (`table`) without ever allowing unsafe identifier characters.
+    """
+    parts = [p for p in table.split(".") if p]
+    if not parts or not all(_SAFE_TABLE_PART.match(p) for p in parts):
+        return []
+    exprs: list[tuple[str, str]] = []
+    if len(parts) >= 3 or any("-" in p for p in parts):
+        exprs.append((f"`{'.'.join(parts)}`", "backtick"))
+        if len(parts) >= 2 and all(_SAFE_IDENT_PART.match(p) for p in parts[-2:]):
+            exprs.append((".".join(parts[-2:]), "bare"))
+        if _SAFE_IDENT_PART.match(parts[-1]):
+            exprs.append((parts[-1], "bare"))
+    elif len(parts) == 2:
+        exprs.append((".".join(parts), "bare"))
+        exprs.append((parts[-1], "bare"))
+    else:
+        exprs.append((parts[0], "bare"))
+        exprs.append((f'"{parts[0]}"', "double"))
+    return exprs
+
+
+def _quote_col(col: str, style: str) -> str | None:
+    if not _SAFE_IDENT_PART.match(col):
+        return None
+    if style == "backtick":
+        return f"`{col}`"
+    if style == "double":
+        return f'"{col}"'
+    return col
+
+
+def validate_literals_against_db(
+    spec,
+    executor,
+    *,
+    max_distinct: int = 200,
+) -> tuple[list[Finding], list[str]]:
+    """Verify quoted enum literals in rules against actual distinct DB values.
+
+    Catches poisoned rules citing nonexistent enum values (for example
+    `customers.tier = 'ENTERPRISE'` when the warehouse holds `'enterprise'`)
+    before paying for an evaluation round.
+    """
+    owners = _columns_in_arm(spec)
+    table_map = _tables_in_arm(spec)
+    checks = _extract_literal_checks(spec)
+    findings: list[Finding] = []
+    skipped: list[str] = []
+
+    if not checks:
+        return findings, skipped
+
+    # Cache per (table, col) -> (status, values_set, working_table_expr, working_col_expr)
+    distinct_cache: dict[tuple[str, str], tuple[str, set[str], str, str]] = {}
+    existence_cache: dict[tuple[str, str, str], bool] = {}
+
+    def _fetch_distinct(table: str, col: str) -> tuple[str, set[str], str, str]:
+        cache_key = (table, col)
+        if cache_key in distinct_cache:
+            return distinct_cache[cache_key]
+        last_err = "invalid identifier"
+        for table_expr, style in _candidate_table_sql_exprs(table):
+            col_expr = _quote_col(col, style)
+            if not col_expr:
+                continue
+            sql = (
+                f"SELECT DISTINCT {col_expr} AS _val FROM {table_expr} "
+                f"WHERE {col_expr} IS NOT NULL LIMIT {max_distinct + 1}"
+            )
+            res = executor.execute(sql)
+            if res.ok:
+                vals = {
+                    str(next(iter(row.values())))
+                    for row in res.rows
+                    if row and next(iter(row.values())) is not None
+                }
+                status = "truncated" if len(res.rows) > max_distinct else "complete"
+                result = (status, vals, table_expr, col_expr)
+                distinct_cache[cache_key] = result
+                return result
+            last_err = res.error or "query failed"
+        result = ("error", set(), "", last_err)
+        distinct_cache[cache_key] = result
+        return result
+
+    def _literal_exists(table: str, col: str, literal: str) -> tuple[bool | None, set[str]]:
+        status, vals, table_expr, col_expr = _fetch_distinct(table, col)
+        if status == "error":
+            return None, set()
+        if literal in vals:
+            return True, vals
+        if status == "complete":
+            return False, vals
+        # High-cardinality column: run targeted existence check
+        ex_key = (table, col, literal)
+        if ex_key not in existence_cache:
+            escaped = literal.replace("'", "''")
+            sql = (
+                f"SELECT 1 AS _hit FROM {table_expr} "
+                f"WHERE {col_expr} = '{escaped}' LIMIT 1"
+            )
+            res = executor.execute(sql)
+            if not res.ok:
+                return None, set()
+            existence_cache[ex_key] = bool(res.rows)
+        return existence_cache[ex_key], vals
+
+    for where, ref, literal in checks:
+        candidates: list[tuple[str, str]] = []
+        if "." in ref:
+            qual, col = ref.rsplit(".", 1)
+            matches = table_map.get(qual.lower(), [])
+            if matches:
+                candidates = [
+                    (tbl, col.lower()) for tbl, cols in matches if col.lower() in cols
+                ]
+            elif not owners:
+                candidates = [(qual, col.lower())]
+        else:
+            col_lower = ref.lower()
+            if col_lower in owners:
+                candidates = [(tbl, col_lower) for tbl in sorted(owners[col_lower])]
+
+        if not candidates:
+            continue
+
+        any_queried = False
+        matched = False
+        observed_values: set[str] = set()
+        for tbl, col in candidates:
+            exists, sample_vals = _literal_exists(tbl, col, literal)
+            if exists is None:
+                continue
+            any_queried = True
+            observed_values |= sample_vals
+            if exists:
+                matched = True
+                break
+
+        if not any_queried:
+            skipped.append(
+                f"invalid enum literal ({ref}): could not query distinct values from database"
+            )
+            continue
+
+        if not matched:
+            sample = ", ".join(repr(v) for v in sorted(observed_values)[:8])
+            case_matches = [v for v in sorted(observed_values) if v.lower() == literal.lower()]
+            if case_matches:
+                hint = f"case mismatch: database holds {case_matches[0]!r}"
+                if sample:
+                    hint += f"; actual values: {sample}"
+            elif sample:
+                hint = f"actual values: {sample}"
+            else:
+                hint = "column has no matching non-null values"
+            findings.append(Finding(
+                "invalid enum literal",
+                REFUSE,
+                where,
+                f"cites {ref} = {literal!r}, which matches 0 rows in the database ({hint}).",
+                basis="0 matching rows found in the live database for this literal; "
+                      "a rule naming a nonexistent enum value produces 0-row answers "
+                      "on every query that follows it",
+            ))
+
+    return findings, skipped
+
+
+def lint_with_db(
+    spec,
+    executor=None,
+    gold_sql: list[str] | None = None,
+    *,
+    db: str | None = None,
+    max_distinct: int = 200,
+) -> LintReport:
+    """Run free static `lint(spec, gold_sql)` plus live `--db` enum literal checks.
+
+    Kept separate from `lint(spec, gold_sql)` so the default linter stays
+    strictly free and offline with zero database or network arguments.
+    """
+    report = lint(spec, gold_sql)
+    if executor is None and db:
+        from .backends_db import make_executor
+        executor = make_executor(db)
+    if executor is None:
+        report.skipped.append(
+            "invalid enum literal: no database (--db) was given, so rule "
+            "enum literals were not checked against live column values"
+        )
+        return report
+    db_findings, db_skipped = validate_literals_against_db(
+        spec, executor, max_distinct=max_distinct
+    )
+    report.findings.extend(db_findings)
+    report.skipped.extend(db_skipped)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Free offline linter (strict 2-parameter signature)
+# ---------------------------------------------------------------------------
+
 def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
     """Every check, ordered by what it was measured to cost.
 
@@ -278,6 +1142,7 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
     than guessed at, and the report says which.
     """
     owners = _columns_in_arm(spec)
+    table_map = _tables_in_arm(spec)
     bullets = _bullets(spec)
     report = LintReport(rules_seen=len(bullets), columns_seen=len(owners))
     if not owners:
@@ -304,7 +1169,7 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
             f"{filename} declares no tier. A rules filename starts with a "
             "two-digit number, broadest first, and that number is the whole "
             "ordering mechanism. Without one the file sorts by its first "
-            "letter, which usually puts it AFTER every numbered file -- so "
+            "letter, which usually puts it AFTER every numbered file, so "
             "the precedence sentence makes it win every conflict, at a "
             "position nobody chose.",
             basis="mechanical, not measured: `read_spec` concatenates "
@@ -331,8 +1196,36 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
                       "subjectless line is unfixable by the agent, not "
                       "because the loss was resolved"))
 
-        named = identifiers_in(text)
-        unknown = sorted(n for n in named if n not in owners)
+        qualified, unqualified = references_in(text)
+        unknown: list[str] = []
+        known: list[str] = []
+        ambiguous: list[tuple[str, int]] = []
+
+        if owners:
+            for qual, col in qualified:
+                matches = table_map.get(qual, [])
+                if matches:
+                    carrying = [tbl for tbl, cols in matches if col in cols]
+                    if carrying:
+                        known.append(col)
+                        if len(carrying) > 1:
+                            ambiguous.append((f"{qual}.{col}", len(carrying)))
+                    else:
+                        unknown.append(f"{qual}.{col}")
+                else:
+                    unknown.append(f"{qual}.{col}")
+
+            for col in sorted(unqualified):
+                if col in owners:
+                    known.append(col)
+                    if len(owners[col]) > 1:
+                        ambiguous.append((col, len(owners[col])))
+                elif col in table_map:
+                    # Direct table reference (e.g. `order_items`), not an unknown column.
+                    continue
+                else:
+                    unknown.append(col)
+
         if unknown and owners:
             report.findings.append(Finding(
                 "unknown column", WARN, where,
@@ -342,7 +1235,7 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
                       "measurement rather than by intuition. Injected into "
                       "450 BIRD questions it cost -0.2 points [-3.2, +2.8], "
                       "NOT PROVEN and the tightest interval of the four "
-                      "defects priced -- so a rule naming a column that does "
+                      "defects priced, so a rule naming a column that does "
                       "not exist is mostly IGNORED rather than obeyed. The "
                       "count that used to justify REFUSE (8 of 10 bare names "
                       "on one estate were on no table) says the defect is "
@@ -351,12 +1244,11 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
                       "data-platform validation. See "
                       "docs/evidence/perturbation-bird.txt"))
 
-        known = [n for n in named if n in owners]
-        ambiguous = [n for n in known if len(owners[n]) > 1]
         if ambiguous:
+            amb_name, amb_count = ambiguous[0]
             report.findings.append(Finding(
                 "ambiguous column", WARN, where,
-                f"{ambiguous[0]} is on {len(owners[ambiguous[0]])} tables and "
+                f"{amb_name} is on {amb_count} tables and "
                 "the rule does not say which.",
                 basis="observed once: a rule true of the estate moved the "
                       "agent off the table that already had the column"))
@@ -377,17 +1269,19 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
                           "never reach is unmeasurable here, not wrong. "
                           "Priced 2026-09-13: adding five such lines cost "
                           "-2.9 points [-6.0, +0.2] on 450 BIRD questions, "
-                          "NOT PROVEN -- the largest of the four realistic "
+                          "NOT PROVEN, the largest of the four realistic "
                           "defects, which is the opposite of what practice "
                           "15 predicts and is worth another look"))
 
-        if not named:
+        if not qualified and not unqualified:
             report.findings.append(Finding(
                 "no identifier", WARN, where,
                 f'"{text[:70]}" names no table or column, so it can be '
                 "measured as part of a class but never credited or blamed.",
                 basis="the rules class measured +12.2 points while 0 of 15 "
                       "lines were attributable, on the same round"))
+
+    report.findings.extend(detect_conflicts(spec))
 
     if spec.examples and not _routing_declared(spec):
         report.findings.append(Finding(

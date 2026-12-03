@@ -20,9 +20,13 @@ orders what to read rather than deciding what is true.
                    text-to-SQL, so it says nothing about writing SQL
     memorised      the item repeats a scored question's own literals
 
-The strongest signal is the cheapest: an item cited by nothing, in a round
-where the context helped, is an item nobody needed. An item cited on every
-question that broke is the first thing to read.
+The strongest signal is the cheapest: a citable item cited by nothing, in a
+round where the runner emits citations, is an item nobody needed. An item cited
+on every question that broke is the first thing to read. Items the runner cannot
+cite (such as `rules/*.md` system instructions, or any run where the runner
+emits no per-item citations) are never labeled "cited 0" or recommended for
+deletion; they are labeled honestly as uncitable by the runner so they are
+evaluated via `classes` or `bisect`.
 """
 from __future__ import annotations
 
@@ -31,11 +35,37 @@ from dataclasses import dataclass, field
 
 # A citation names its source with a kind and an id, as the parser writes it:
 # `term:glossary_completed_order`, `example:ex_q0`.
+# Notice that runners only emit term, example, and uri citations; system
+# instruction rule files (`rules/*.md`) are never emitted here.
 _CITATION = re.compile(r"^(?P<kind>term|example|uri):(?P<id>.*)$")
+
+_UNCITABLE_KINDS = frozenset({
+    "rule",
+    "rules",
+    "rules file",
+    "rule file",
+    "instruction",
+    "instructions",
+    "system_instruction",
+    "system instruction",
+})
+
+UNCITABLE_LABEL = "uncitable by runner: measure via classes/bisect"
 
 # A literal a question and an item share. Numbers under three digits and short
 # words are not evidence: "1" and "the" appear everywhere.
 _LITERAL = re.compile(r"'([^']{2,})'|\b(\d{3,})\b")
+
+
+def is_citable_item(name: str, kind: str) -> bool:
+    """False for rule files and system instructions that runners cannot cite."""
+    norm_kind = (kind or "").strip().lower()
+    if norm_kind in _UNCITABLE_KINDS:
+        return False
+    norm_name = (name or "").strip().lower().replace("\\", "/")
+    if norm_name.endswith(".md") or norm_name.startswith("rules/") or "/rules/" in norm_name:
+        return False
+    return True
 
 
 @dataclass
@@ -50,22 +80,37 @@ class Item:
     lookups: int = 0
     memorised: bool = False
     written_from: int = 0
+    citable: bool = True
+
+    def __post_init__(self) -> None:
+        if self.citable and not is_citable_item(self.name, self.kind):
+            self.citable = False
 
     @property
     def rank(self) -> tuple:
         """Sort key: what to read first, worst news at the top.
 
         An item that broke something outranks everything, however much else it
-        did. Then one that was never cited at all, because a written item
-        nobody's answer referred to is either invisible to the model or not
-        needed. Then the rest by how much they moved.
+        did. Then a citable item that was never cited at all, because a written
+        citable item nobody's answer referred to is either invisible to the
+        model or not needed. Uncitable rule files are not penalized as uncited.
+        Then the rest by how much they moved.
         """
-        return (-self.broke, self.cited > 0, -self.fixed, self.name)
+        citable_and_uncited = self.citable and self.cited == 0
+        return (-self.broke, not citable_and_uncited, -self.fixed, self.name)
 
-    def line(self, citations_recorded: bool = True) -> str:
+    def line(
+        self,
+        citations_recorded: bool = True,
+        citations_emitted: bool = True,
+    ) -> str:
         parts = [f"{self.kind or 'item'} {self.name}"]
-        parts.append(f"cited {self.cited}" if citations_recorded
-                     else "citations not recorded")
+        if not citations_recorded:
+            parts.append("citations not recorded")
+        elif not citations_emitted or (not self.citable and self.cited == 0):
+            parts.append(UNCITABLE_LABEL)
+        else:
+            parts.append(f"cited {self.cited}")
         if self.fixed or self.broke:
             parts.append(f"fixed {self.fixed} broke {self.broke}")
         if self.lookups:
@@ -88,19 +133,35 @@ class Worklist:
     # worklist that prints the first when it means the second sends a person
     # to delete context that was working.
     citations_recorded: bool = True
+    # False when the citations column existed on the CSV but every row was
+    # empty (the runner does not emit per-item citations at all).
+    citations_emitted: bool = True
 
     def ranked(self) -> list[Item]:
         return sorted(self.items, key=lambda item: item.rank)
 
     def uncited(self) -> list[Item]:
-        """Items no answer referred to. The cheapest thing to prune.
+        """Citable items no answer referred to. The cheapest thing to prune.
 
-        Empty when the run recorded no citations: nothing can be called
-        uncited on evidence that was never collected.
+        Empty when the run recorded no citations or the runner emitted no
+        per-item citations at all, and always excludes uncitable items such as
+        `rules/*.md` system instructions.
         """
-        if not self.citations_recorded:
+        if not self.citations_recorded or not self.citations_emitted:
             return []
-        return [item for item in self.ranked() if item.cited == 0]
+        return [
+            item for item in self.ranked()
+            if item.citable and item.cited == 0
+        ]
+
+    def uncitable(self) -> list[Item]:
+        """Items the runner cannot cite (rule files, or all items on an uncitable runner)."""
+        if not self.citations_recorded or not self.citations_emitted:
+            return list(self.ranked())
+        return [
+            item for item in self.ranked()
+            if not item.citable and item.cited == 0
+        ]
 
     def text(self) -> str:
         if not self.items:
@@ -111,14 +172,26 @@ class Worklist:
             lines.append("  this run recorded no citations, so nothing below "
                          "is known to be cited or uncited. Re-run the round to "
                          "collect them.")
-        lines += [item.line(self.citations_recorded) for item in self.ranked()]
+        elif not self.citations_emitted:
+            lines.append(f"  this runner provided no per-item citations; items "
+                         f"below are {UNCITABLE_LABEL}.")
+        lines += [
+            item.line(self.citations_recorded, self.citations_emitted)
+            for item in self.ranked()
+        ]
         uncited = self.uncited()
         if uncited:
             lines.append("")
             lines.append(
-                f"{len(uncited)} item(s) were never cited. An item no answer "
-                "referred to either did not reach the model or was not needed; "
-                "removing one and re-running is the cheapest test there is.")
+                f"{len(uncited)} citable item(s) were never cited. An item no "
+                "answer referred to either did not reach the model or was not "
+                "needed; removing one and re-running is the cheapest test there is.")
+        if self.citations_recorded and self.citations_emitted:
+            uncitable = self.uncitable()
+            if uncitable:
+                lines.append("")
+                lines.append(
+                    f"{len(uncitable)} item(s) are {UNCITABLE_LABEL}.")
         lines.append("")
         lines.append("These are leads, not results. At this many questions no "
                      "per-item test has the power to decide anything, so this "
@@ -151,9 +224,15 @@ def build(rows: list[dict], items: list[tuple[str, str, str]],
     for row in rows:
         by_question.setdefault(row["id"], {})[row["arm"]] = row
 
-    counted = {name: Item(name=name, kind=kind,
-                          written_from=(written_from or {}).get(name, 0))
-               for name, kind, _text in items}
+    counted = {
+        name: Item(
+            name=name,
+            kind=kind,
+            written_from=(written_from or {}).get(name, 0),
+            citable=is_citable_item(name, kind),
+        )
+        for name, kind, _text in items
+    }
     text_of = {name: text for name, _kind, text in items}
 
     scored = 0
@@ -191,8 +270,14 @@ def build(rows: list[dict], items: list[tuple[str, str, str]],
         shared = _literals(text_of.get(name, "")) & question_literals
         item.memorised = bool(shared)
 
-    return Worklist(items=list(counted.values()), scored_questions=scored,
-                    citations_recorded=any("citations" in row for row in rows))
+    citations_recorded = any("citations" in row for row in rows)
+    citations_emitted = any(bool(_cited_names(row.get("citations"))) for row in rows)
+    return Worklist(
+        items=list(counted.values()),
+        scored_questions=scored,
+        citations_recorded=citations_recorded,
+        citations_emitted=citations_emitted,
+    )
 
 
 def _as_bool(value) -> bool | None:
