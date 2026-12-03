@@ -78,45 +78,60 @@ def _escape_bq_raw_regex(value: str) -> str:
     )
 
 
+def executor_dialect(executor: Executor) -> str:
+    """Return the declared SQL dialect of `executor` ('sqlite', 'duckdb', 'bigquery', etc.).
+
+    Checks `executor.dialect`, then `executor.kind`. Never silently assumes an
+    untagged custom Executor is SQLite unless it is a SQLiteExecutor instance.
+    """
+    raw = getattr(executor, "dialect", None) or getattr(executor, "kind", None)
+    if raw:
+        return str(raw).strip().lower()
+    if isinstance(executor, SQLiteExecutor):
+        return "sqlite"
+    if getattr(executor, "project", None) is not None:
+        return "bigquery"
+    return "unknown"
+
+
 @dataclass(frozen=True)
 class DbSpec:
     kind: str                    # "sqlite", "duckdb" or "bigquery"
-    spec: str                    # the --db value as typed
+    spec: str                    # the --db value (parsed path for sqlite://)
     project: str | None = None   # billing project (bigquery)
     dataset: str | None = None   # "data_project.dataset" (bigquery), or None
 
 
 def parse_db_spec(spec: str) -> DbSpec:
-    # A prefix, not a file extension: `.duckdb` is only a convention and a
-    # DuckDB database may be called anything, so guessing from the name would
-    # send some files to the wrong reader with no error.
     if spec.startswith("duckdb://"):
         return DbSpec("duckdb", spec)
     if spec.startswith("sqlite://"):
-        # `duckdb://` and `bq://` were both prefixed and this one was not, so
-        # `--db sqlite:///data.db` reached sqlite3 as a literal filename and
-        # failed with "unable to open database file". `contextlift demo`
-        # printed exactly that form as the next command to run, so a reader
-        # who followed the demo's own advice hit it.
-        #
-        # Forgiving on slashes, because the three-versus-four convention is a
-        # trap nobody should have to remember: whatever follows the prefix is
-        # the path, absolute if it starts with a slash and relative if not.
-        path = spec[len("sqlite://"):]
-        # `sqlite:////abs/path` is the SQLAlchemy four-slash form and leaves a
-        # doubled leading slash, which POSIX leaves implementation-defined.
-        while path.startswith("//"):
-            path = path[1:]
+        # Standard SQLAlchemy URI convention:
+        #   sqlite:///relative.db   (3 slashes -> relative path "relative.db")
+        #   sqlite:////abs.db       (4 slashes -> absolute path "/abs.db")
+        #   sqlite://relative.db    (2 slashes -> relative path "relative.db")
+        #   sqlite:///:memory:      (in-memory)
+        if spec.startswith("sqlite:////"):
+            path = spec[len("sqlite:///"):]
+            while path.startswith("//"):
+                path = path[1:]
+        elif spec.startswith("sqlite:///"):
+            path = spec[len("sqlite:///"):]
+        else:
+            path = spec[len("sqlite://"):]
         return DbSpec("sqlite", path or spec)
-    if not spec.startswith("bq://"):
-        return DbSpec("sqlite", spec)
-    project, _, dataset = spec[len("bq://"):].partition("/")
-    if not project or "/" in dataset:
-        raise ValueError(f"bad --db {spec!r}: expected bq://PROJECT[/DATASET] "
-                         "or bq://PROJECT/DATA_PROJECT.DATASET")
-    if dataset and "." not in dataset:
-        dataset = f"{project}.{dataset}"
-    return DbSpec("bigquery", spec, project, dataset or None)
+    if spec.startswith("bq://"):
+        project, _, dataset = spec[len("bq://"):].partition("/")
+        if not project or "/" in dataset:
+            raise ValueError(f"bad --db {spec!r}: expected bq://PROJECT[/DATASET] "
+                             "or bq://PROJECT/DATA_PROJECT.DATASET")
+        if dataset and "." not in dataset:
+            dataset = f"{project}.{dataset}"
+        return DbSpec("bigquery", spec, project, dataset or None)
+    # Bare .duckdb / .ddb paths route to DuckDB automatically (in addition to duckdb://).
+    if spec.lower().endswith((".duckdb", ".ddb")):
+        return DbSpec("duckdb", spec)
+    return DbSpec("sqlite", spec)
 
 
 def is_bigquery(spec: str | None) -> bool:
@@ -131,16 +146,21 @@ def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SEC
                   refuse_on_dry_run: bool = True,
                   max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
                   memory_limit: str = "2GB") -> Executor:
-    """SQLiteExecutor for a path, DuckDBExecutor for duckdb://, BigQueryExecutor for bq://.
+    """SQLiteExecutor for a SQLite path/URI, DuckDBExecutor for duckdb:// or
+    .duckdb/.ddb paths, BigQueryExecutor for bq://.
     `use_query_cache` is BigQuery's result cache; SQLite/DuckDB have none.
     `refuse_on_dry_run` off leaves the byte cap to BigQuery alone (see
     BigQueryExecutor)."""
     parsed = parse_db_spec(spec)
     if parsed.kind == "duckdb":
         from .executor import DuckDBExecutor
-        # `spec` stays the value as typed, which is what the field means,
-        # so the prefix comes off here rather than being lost at parse time.
-        return DuckDBExecutor(parsed.spec[len("duckdb://"):], row_cap=row_cap,
+        if parsed.spec.startswith("duckdb://"):
+            path = parsed.spec[len("duckdb://"):]
+            while path.startswith("//"):
+                path = path[1:]
+        else:
+            path = parsed.spec
+        return DuckDBExecutor(path, row_cap=row_cap,
                               timeout_seconds=timeout_seconds,
                               memory_limit=memory_limit,
                               max_result_bytes=max_result_bytes)
@@ -186,21 +206,95 @@ def describe_tables(executor: Executor, tables: list[str] | None = None,
                     datasets: list[str] | None = None) -> list[TableInfo]:
     """The tables and columns the schema holds, with whatever descriptions it has.
 
-    One reader for both `schema` (renders CREATE TABLE text) and `draft-context`
-    (renders one document per table), so the two cannot drift. SQLite carries
-    no descriptions; BigQuery's come from INFORMATION_SCHEMA, and a missing
-    view or a denied read costs the descriptions, never the columns.
-
-    On BigQuery the datasets are read in the order given, into one list (see
-    `datasets_to_read`); an estate of 27 datasets used to take 27 runs and a
-    hand-made concatenation.
+    Dispatches explicitly on `executor_dialect(executor)`: SQLite reads
+    sqlite_master + pragma_table_info, DuckDB reads information_schema across
+    schemas, and BigQuery reads INFORMATION_SCHEMA views. Custom executors may
+    provide a `describe_tables(tables=..., datasets=...)` hook; otherwise an
+    unknown dialect raises NotImplementedError instead of emitting SQLite-only SQL.
     """
     wanted = set(tables or [])
-    if getattr(executor, "kind", "sqlite") != "bigquery":
+    dialect = executor_dialect(executor)
+    if dialect == "sqlite":
         return _sqlite_tables(executor, wanted)
+    if dialect == "duckdb":
+        return _duckdb_tables(executor, wanted, datasets)
+    if dialect == "bigquery":
+        found: list[TableInfo] = []
+        for dataset in datasets_to_read(executor, tables, datasets):
+            found += _bigquery_tables(executor, _wanted_in(wanted, dataset), dataset)
+        return found
+    custom_hook = getattr(executor, "describe_tables", None)
+    if callable(custom_hook):
+        return custom_hook(tables=tables, datasets=datasets)
+    raise NotImplementedError(
+        f"dialect {dialect!r} is not supported by describe_tables; supported built-ins "
+        "are 'sqlite', 'duckdb', and 'bigquery', or implement describe_tables() on the executor"
+    )
+
+
+def _duckdb_matches_wanted(wanted: set[str], schema: str, table: str) -> bool:
+    if not wanted:
+        return True
+    qualified = f"{schema}.{table}"
+    for name in wanted:
+        if "." in name:
+            if name == qualified or name.endswith(f".{qualified}"):
+                return True
+        elif name == table:
+            return True
+    return False
+
+
+def _duckdb_tables(
+    executor: Executor,
+    wanted: set[str],
+    datasets: list[str] | None = None,
+) -> list[TableInfo]:
+    """Read DuckDB tables and columns across schemas via information_schema."""
+    schema_filter = ""
+    if datasets:
+        schema_names = [d.split(".")[-1].strip() for d in datasets if d and d.strip()]
+        if schema_names:
+            quoted_schemas = ", ".join(quote_sqlite_literal(s) for s in dict.fromkeys(schema_names))
+            schema_filter = f" AND c.table_schema IN ({quoted_schemas})"
+    result = executor.execute(
+        "SELECT c.table_schema, c.table_name, c.column_name, c.data_type "
+        "FROM information_schema.columns AS c "
+        "JOIN information_schema.tables AS t "
+        "  ON c.table_catalog = t.table_catalog "
+        " AND c.table_schema = t.table_schema "
+        " AND c.table_name = t.table_name "
+        "WHERE c.table_schema NOT IN ('information_schema', 'pg_catalog') "
+        "  AND t.table_type = 'BASE TABLE'"
+        + schema_filter
+        + " ORDER BY c.table_schema, c.table_name, c.ordinal_position"
+    )
+    if not result.ok:
+        raise RuntimeError(f"could not read DuckDB information_schema: {result.error}")
+
+    by_key: dict[tuple[str, str], list[ColumnInfo]] = {}
+    schemas_seen: set[str] = set()
+    for row in result.rows:
+        schema = str(row["table_schema"])
+        table = str(row["table_name"])
+        schemas_seen.add(schema)
+        if not _duckdb_matches_wanted(wanted, schema, table):
+            continue
+        by_key.setdefault((schema, table), []).append(
+            ColumnInfo(str(row["column_name"]), str(row["data_type"]))
+        )
+    multi_schema = len(schemas_seen) > 1
     found: list[TableInfo] = []
-    for dataset in datasets_to_read(executor, tables, datasets):
-        found += _bigquery_tables(executor, _wanted_in(wanted, dataset), dataset)
+    for (schema, table), cols in by_key.items():
+        use_prefix = multi_schema or schema != "main"
+        qualified = f"{schema}.{table}" if use_prefix else table
+        dataset = schema if use_prefix else None
+        found.append(TableInfo(
+            name=table,
+            qualified=qualified,
+            columns=tuple(cols),
+            dataset=dataset,
+        ))
     return found
 
 
@@ -350,24 +444,38 @@ def schema_text(executor: Executor, tables: list[str] | None = None,
                 datasets: list[str] | None = None) -> str:
     """The schema text the model is given: CREATE TABLE statements.
 
-    SQLite returns its own DDL from sqlite_master. BigQuery has no DDL to
-    read back, so one is rendered from INFORMATION_SCHEMA.COLUMNS with the
-    column descriptions from COLUMN_FIELD_PATHS as trailing comments; both
-    views are dataset-qualified (`project.dataset.INFORMATION_SCHEMA.X`,
-    https://docs.cloud.google.com/bigquery/docs/information-schema-columns),
-    so several datasets are several reads, joined here into one text.
+    Dispatches explicitly on `executor_dialect(executor)`: SQLite returns its
+    own DDL from sqlite_master (stripping any trailing semicolon so `;;` is
+    never emitted); DuckDB and BigQuery render CREATE TABLE statements from
+    `describe_tables`. Custom executors with unknown dialects raise
+    NotImplementedError rather than running SQLite-only queries.
     """
     wanted = set(tables or [])
-    if getattr(executor, "kind", "sqlite") != "bigquery":
+    dialect = executor_dialect(executor)
+    if dialect == "sqlite":
         found = executor.execute(
             "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
             "AND name NOT LIKE 'sqlite_%' ORDER BY name")
         if not found.ok:
             raise RuntimeError(f"could not read sqlite_master: {found.error}")
-        return "".join(f"{row['sql']};\n" for row in found.rows
-                       if not wanted or row["name"] in wanted)
+        return "".join(
+            f"{str(row['sql']).rstrip().rstrip(';')};\n"
+            for row in found.rows
+            if row.get("sql") and (not wanted or row["name"] in wanted)
+        )
+    if dialect not in ("duckdb", "bigquery"):
+        custom_hook = getattr(executor, "schema_text", None)
+        if callable(custom_hook):
+            return custom_hook(tables=tables, datasets=datasets)
+        raise NotImplementedError(
+            f"dialect {dialect!r} is not supported by schema_text; supported built-ins "
+            "are 'sqlite', 'duckdb', and 'bigquery', or implement schema_text() on the executor"
+        )
     out = []
     for table in describe_tables(executor, tables, datasets):
+        if not table.columns:
+            out.append(f"CREATE TABLE {table.qualified} ();\n")
+            continue
         lines = [f"  {c.name} {c.data_type}" + (f",  -- {c.description}" if c.description else ",")
                  for c in table.columns]
         lines[-1] = lines[-1].replace(",  --", "  --") if "  --" in lines[-1] \

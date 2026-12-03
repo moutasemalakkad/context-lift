@@ -25,12 +25,13 @@ def database(tmp_path):
     return f"duckdb://{path}"
 
 
-def test_a_duckdb_spec_is_a_prefix_not_a_file_extension(tmp_path):
-    """`.duckdb` is only a convention and a database may be called anything,
-    so guessing from the name would send some files to the wrong reader with
-    no error at all."""
+def test_a_duckdb_spec_accepts_prefix_and_bare_duckdb_extensions(tmp_path):
+    """Explicit duckdb:// works for any filename, and bare .duckdb / .ddb paths
+    route to DuckDB automatically while .db paths remain SQLite."""
     assert parse_db_spec("duckdb:///tmp/x.db").kind == "duckdb"
-    assert parse_db_spec("/tmp/x.duckdb").kind == "sqlite"
+    assert parse_db_spec("/tmp/x.duckdb").kind == "duckdb"
+    assert parse_db_spec("/tmp/x.ddb").kind == "duckdb"
+    assert parse_db_spec("/tmp/x.db").kind == "sqlite"
 
 
 def test_it_reads_rows_as_dicts_like_the_other_backends(database):

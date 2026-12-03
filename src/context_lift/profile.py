@@ -22,13 +22,29 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .backends_db import (
+    _duckdb_matches_wanted,
     _wanted_in,
     datasets_to_read,
+    executor_dialect,
     quote_bq_ident,
     quote_sqlite_ident,
     quote_sqlite_literal,
 )
 from .executor import Executor
+
+_DUCKDB_TEXT_TYPES = (
+    "VARCHAR", "TEXT", "STRING", "CHAR", "CHARACTER",
+    "CHARACTER VARYING", "BPCHAR", "NVARCHAR",
+)
+
+
+def _is_duckdb_text_type(data_type: str | None) -> bool:
+    """True if a DuckDB information_schema data_type represents text."""
+    raw = (data_type or "").strip().upper()
+    if not raw:
+        return False
+    base = raw.split("(", 1)[0].strip()
+    return base in _DUCKDB_TEXT_TYPES or any(tok in base for tok in ("CHAR", "TEXT", "STRING"))
 
 
 @dataclass(frozen=True)
@@ -58,9 +74,24 @@ def profile_values(
     takes them; on SQLite `tables` keeps only those names.
     """
     wanted = set(tables or [])
-    if getattr(executor, "kind", "sqlite") == "bigquery":
+    dialect = executor_dialect(executor)
+    if dialect == "bigquery":
         return _profile_bigquery(executor, max_values, min_rows, report or (lambda line: None),
                                  datasets, wanted)
+    if dialect == "duckdb":
+        return _profile_duckdb(executor, max_values, min_rows, report or (lambda line: None),
+                               datasets, wanted)
+    if dialect != "sqlite":
+        custom_hook = getattr(executor, "profile_values", None)
+        if callable(custom_hook):
+            return custom_hook(
+                max_values=max_values, min_rows=min_rows, report=report,
+                datasets=datasets, tables=tables,
+            )
+        raise NotImplementedError(
+            f"dialect {dialect!r} is not supported by profile_values; supported built-ins "
+            "are 'sqlite', 'duckdb', and 'bigquery', or implement profile_values() on the executor"
+        )
     listed = executor.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
     if not listed.ok:
@@ -99,6 +130,82 @@ def profile_values(
                 table=table, column=column,
                 values=tuple(str(r["v"]) for r in values.rows),
                 distinct=distinct, rows=rows))
+    return found
+
+
+def _profile_duckdb(
+    executor: Executor,
+    max_values: int,
+    min_rows: int,
+    report: Callable[[str], None],
+    datasets: list[str] | None,
+    wanted: set[str],
+) -> list[ColumnValues]:
+    """Profile low-cardinality VARCHAR/TEXT/STRING/CHAR columns across DuckDB schemas."""
+    schema_filter = ""
+    if datasets:
+        schema_names = [d.split(".")[-1].strip() for d in datasets if d and d.strip()]
+        if schema_names:
+            quoted_schemas = ", ".join(quote_sqlite_literal(s) for s in dict.fromkeys(schema_names))
+            schema_filter = f" AND c.table_schema IN ({quoted_schemas})"
+    listed = executor.execute(
+        "SELECT c.table_schema, c.table_name, c.column_name, c.data_type "
+        "FROM information_schema.columns AS c "
+        "JOIN information_schema.tables AS t "
+        "  ON c.table_catalog = t.table_catalog "
+        " AND c.table_schema = t.table_schema "
+        " AND c.table_name = t.table_name "
+        "WHERE c.table_schema NOT IN ('information_schema', 'pg_catalog') "
+        "  AND t.table_type = 'BASE TABLE'"
+        + schema_filter
+        + " ORDER BY c.table_schema, c.table_name, c.ordinal_position"
+    )
+    if not listed.ok:
+        raise RuntimeError(f"could not list DuckDB columns: {listed.error}")
+
+    schemas_seen = {str(r["table_schema"]) for r in listed.rows}
+    multi_schema = len(schemas_seen) > 1
+    found: list[ColumnValues] = []
+    for row in listed.rows:
+        if not _is_duckdb_text_type(row.get("data_type")):
+            continue
+        schema = str(row["table_schema"])
+        table = str(row["table_name"])
+        if not _duckdb_matches_wanted(wanted, schema, table):
+            continue
+        column = str(row["column_name"])
+        use_prefix = multi_schema or schema != "main"
+        shown = f"{schema}.{table}" if use_prefix else table
+        full_ref = f"{quote_sqlite_ident(schema)}.{quote_sqlite_ident(table)}"
+        col_ident = quote_sqlite_ident(column)
+        stats = executor.execute(
+            f"SELECT COUNT(DISTINCT {col_ident}) AS distinct_values, "
+            f"COUNT({col_ident}) AS rows_with_value FROM {full_ref} "
+            f"WHERE {col_ident} IS NOT NULL"
+        )
+        if not stats.ok or not stats.rows:
+            if not stats.ok:
+                report(f"  {shown}.{column}: skipped ({stats.error})")
+            continue
+        distinct = stats.rows[0]["distinct_values"] or 0
+        rows = stats.rows[0]["rows_with_value"] or 0
+        if rows < min_rows or distinct == 0 or distinct > max_values:
+            continue
+        values = executor.execute(
+            f"SELECT {col_ident} AS v, COUNT(*) AS n FROM {full_ref} "
+            f"WHERE {col_ident} IS NOT NULL "
+            f"GROUP BY {col_ident} ORDER BY n DESC, v"
+        )
+        if not values.ok:
+            report(f"  {shown}.{column}: skipped ({values.error})")
+            continue
+        found.append(ColumnValues(
+            table=shown,
+            column=column,
+            values=tuple(str(r["v"]) for r in values.rows),
+            distinct=distinct,
+            rows=rows,
+        ))
     return found
 
 

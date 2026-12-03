@@ -497,7 +497,7 @@ def test_sqlite_executor_authorizer_blocks_writes_attach_and_pragma(tmp_path):
 
 def test_make_executor_strips_sqlite_uri_prefix(tmp_path):
     db_path = _seed_sqlite(tmp_path)
-    ex = make_executor(f"sqlite://{db_path}")
+    ex = make_executor(f"sqlite:///{db_path}")  # 4 slashes for absolute URI
     res = ex.execute("SELECT COUNT(*) AS n FROM emp")
     assert res.ok and res.rows == [{"n": 2}]
 

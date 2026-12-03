@@ -1293,9 +1293,10 @@ def test_the_sqlite_prefix_is_accepted_like_the_other_two():
     for typed, expected in (
         ("/tmp/x.db", "/tmp/x.db"),               # a plain path still works
         ("x.db", "x.db"),
-        ("sqlite:///tmp/x.db", "/tmp/x.db"),      # what demo prints
-        ("sqlite://x.db", "x.db"),                # relative after the prefix
-        ("sqlite:////tmp/x.db", "/tmp/x.db"),     # the SQLAlchemy four-slash
+        ("sqlite:///YOUR.db", "YOUR.db"),         # 3 slashes = relative (what demo prints)
+        ("sqlite:///tmp/x.db", "tmp/x.db"),       # 3 slashes = relative
+        ("sqlite://x.db", "x.db"),                # 2 slashes = relative after the prefix
+        ("sqlite:////tmp/x.db", "/tmp/x.db"),     # 4 slashes = SQLAlchemy absolute path
     ):
         parsed = parse_db_spec(typed)
         assert parsed.kind == "sqlite", f"{typed} is not read as sqlite"

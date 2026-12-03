@@ -25,7 +25,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Iterable, Iterator, Protocol, runtime_checkable
+from typing import Any, Iterable, Iterator, Protocol, Sequence, runtime_checkable
 
 from . import identity
 
@@ -42,10 +42,16 @@ class ExecResult:
     a real zero-row result (a signal the gate cares about), which is why
     "ran but empty" and "failed to run" are kept distinct rather than both
     collapsing to []. `truncated` is True when a row cap cut the result off.
+
+    `columns` and `positional_rows` preserve exact column order and duplicate
+    column names (e.g. `SELECT a, a` or `SELECT x AS id, y AS id`) across
+    SQLite, DuckDB, and BigQuery without dict key overwrite loss.
     """
-    rows: list[dict] = field(default_factory=list)  # comparator Row shape
+    rows: list[dict] = field(default_factory=list)  # legacy comparator Row shape
     error: str | None = None
     truncated: bool = False
+    columns: tuple[str, ...] = ()
+    positional_rows: tuple[tuple[Any, ...], ...] | None = None
 
     @property
     def ok(self) -> bool:
@@ -1059,22 +1065,95 @@ def _estimate_value_bytes(value, ceiling: int | None = None) -> int:
     return len(str(value).encode("utf-8"))
 
 
-def _collect_bounded_rows(
-    row_iter: Iterable[dict],
+def _collect_bounded_positional_rows(
+    columns: tuple[str, ...],
+    raw_row_iter: Iterable[Sequence[Any]],
     row_cap: int | None,
     max_result_bytes: int | None,
 ) -> ExecResult:
-    """Stream rows while enforcing both `row_cap` and `max_result_bytes` without OOMing."""
+    """Stream positional tuple rows while enforcing `row_cap` and `max_result_bytes`.
+
+    Populates `columns`, `positional_rows`, and legacy `rows` (`list[dict]`) so
+    duplicate column names are preserved identically across all backends.
+    """
     rows: list[dict] = []
+    pos_rows: list[tuple[Any, ...]] = []
     truncated = False
     total_bytes = 0
-    for row in row_iter:
+    col_key_bytes = (
+        sum(_estimate_value_bytes(col, max_result_bytes) for col in columns)
+        if max_result_bytes is not None
+        else 0
+    )
+    for raw_row in raw_row_iter:
+        if row_cap is not None and len(pos_rows) >= row_cap:
+            truncated = True
+            break
+        tup = tuple(raw_row)
+        if max_result_bytes is not None:
+            row_bytes = col_key_bytes
+            for val in tup:
+                val_bytes = _estimate_value_bytes(val, max_result_bytes)
+                if val_bytes > max_result_bytes:
+                    return ExecResult(
+                        error=f"rejected: result exceeded {max_result_bytes:,} byte ceiling"
+                    )
+                row_bytes += val_bytes
+                if total_bytes + row_bytes > max_result_bytes:
+                    return ExecResult(
+                        error=f"rejected: result exceeded {max_result_bytes:,} byte ceiling"
+                    )
+            total_bytes += row_bytes
+        pos_rows.append(tup)
+        rows.append(dict(zip(columns, tup)))
+    return ExecResult(
+        rows=rows,
+        truncated=truncated,
+        columns=columns,
+        positional_rows=tuple(pos_rows),
+    )
+
+
+def _collect_bounded_bq_rows(
+    fetched: Any,
+    row_cap: int | None,
+    max_result_bytes: int | None,
+) -> ExecResult:
+    """Stream BigQuery RowIterator or dict-row test fakes into a bounded ExecResult."""
+    schema = getattr(fetched, "schema", None)
+    if schema is not None:
+        columns = tuple(str(getattr(f, "name", f)) for f in schema)
+
+        def _iter_schema_rows() -> Iterator[tuple[Any, ...]]:
+            for r in fetched:
+                if isinstance(r, dict):
+                    yield tuple(r.get(c) for c in columns)
+                elif hasattr(r, "values") and callable(r.values):
+                    yield tuple(r.values())
+                else:
+                    yield tuple(r)
+
+        return _collect_bounded_positional_rows(
+            columns, _iter_schema_rows(), row_cap, max_result_bytes
+        )
+
+    # Fallback for dict-based fakes (no .schema attribute)
+    rows: list[dict] = []
+    pos_rows: list[tuple[Any, ...]] = []
+    columns_tuple: tuple[str, ...] = ()
+    truncated = False
+    total_bytes = 0
+    for r in fetched:
         if row_cap is not None and len(rows) >= row_cap:
             truncated = True
             break
+        row_dict = dict(r)
+        if not columns_tuple and not rows:
+            columns_tuple = tuple(row_dict.keys())
+        tup = tuple(row_dict.get(c) for c in columns_tuple) if columns_tuple else tuple(row_dict.values())
         if max_result_bytes is not None:
             row_bytes = 0
-            for key, val in row.items():
+            for key, val in row_dict.items():
                 key_bytes = _estimate_value_bytes(key, max_result_bytes)
                 val_bytes = _estimate_value_bytes(val, max_result_bytes)
                 if val_bytes > max_result_bytes:
@@ -1087,22 +1166,24 @@ def _collect_bounded_rows(
                         error=f"rejected: result exceeded {max_result_bytes:,} byte ceiling"
                     )
             total_bytes += row_bytes
-        rows.append(row)
-    return ExecResult(rows=rows, truncated=truncated)
+        rows.append(row_dict)
+        pos_rows.append(tup)
+    return ExecResult(
+        rows=rows,
+        truncated=truncated,
+        columns=columns_tuple,
+        positional_rows=tuple(pos_rows),
+    )
 
 
-def _iter_cursor_dicts(cursor, names: list[str] | None, batch_size: int = 64) -> Iterator[dict]:
-    """Incrementally fetch rows from a DB-API cursor in bounded batches."""
+def _iter_cursor_tuples(cursor, batch_size: int = 64) -> Iterator[tuple[Any, ...]]:
+    """Incrementally fetch positional tuple rows from a DB-API cursor in bounded batches."""
     while True:
         batch = cursor.fetchmany(batch_size)
         if not batch:
             break
-        if names is None:
-            for row in batch:
-                yield dict(row)
-        else:
-            for row in batch:
-                yield dict(zip(names, row))
+        for row in batch:
+            yield tuple(row)
 
 
 def _make_sqlite_authorizer():
@@ -1232,7 +1313,6 @@ class SQLiteExecutor:
             con = self._connect()
         except Exception as e:  # noqa: BLE001 - fail closed
             return ExecResult(error=f"{type(e).__name__}: {e}")
-        con.row_factory = sqlite3.Row
         deadline = None
         if self.timeout_seconds is not None:
             deadline = time.monotonic() + self.timeout_seconds
@@ -1243,8 +1323,10 @@ class SQLiteExecutor:
             )
         try:
             cur = con.execute(sql)
-            return _collect_bounded_rows(
-                _iter_cursor_dicts(cur, names=None),
+            columns = tuple(col[0] for col in (cur.description or ()))
+            return _collect_bounded_positional_rows(
+                columns,
+                _iter_cursor_tuples(cur),
                 self.row_cap,
                 self.max_result_bytes,
             )
@@ -1374,9 +1456,10 @@ class DuckDBExecutor:
             watchdog.start()
         try:
             cursor = connection.execute(sql)
-            names = [column[0] for column in cursor.description or []]
-            return _collect_bounded_rows(
-                _iter_cursor_dicts(cursor, names=names),
+            columns = tuple(column[0] for column in (cursor.description or ()))
+            return _collect_bounded_positional_rows(
+                columns,
+                _iter_cursor_tuples(cursor),
                 self.row_cap,
                 self.max_result_bytes,
             )
@@ -1495,12 +1578,16 @@ def credential_refused(error: str | None) -> bool:
 # each of those would be three more places to keep in step.
 _OVER_BUDGET = re.compile(r"^rejected: the query would scan more than ")
 
-# BigQuery's own 404 for a table or dataset that is not there at all. Distinct
-# from not_found_in, which is the 2-part-name mistake in ONE named project:
-# this one fires whatever project was asked, because the table was dropped or
-# renamed after the query was written. 24 of 446 mined candidates on one
-# estate, and one of them stopped a 136-call round dead.
-_TABLE_GONE = re.compile(r"Not found: (?:Table|Dataset) ", re.IGNORECASE)
+# Missing table, view, schema, or dataset errors across BigQuery and DuckDB.
+# Distinct from not_found_in, which is the 2-part-name mistake in ONE named
+# project: this one fires when the table, view, or schema itself is gone.
+_TABLE_GONE = re.compile(
+    r"Not found: (?:Table|Dataset) "
+    r"|Catalog Error: (?:Table|View|Schema) (?:with name )?[^\n]+ does not exist"
+    r"|Binder Error: Catalog [^\n]+ does not exist"
+    r"|Schema [^\n]+ does not exist",
+    re.IGNORECASE,
+)
 
 
 _BYTE_UNITS = {"": 1, "B": 1, "KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12,
@@ -1847,8 +1934,8 @@ class BigQueryExecutor:
                 timeout=self.timeout_seconds,
                 max_results=None if self.row_cap is None else self.row_cap + 1,
             )
-            bounded = _collect_bounded_rows(
-                (dict(r) for r in fetched),
+            bounded = _collect_bounded_bq_rows(
+                fetched,
                 self.row_cap,
                 self.max_result_bytes,
             )
