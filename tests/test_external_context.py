@@ -103,7 +103,7 @@ def test_the_dry_run_and_the_round_split_the_same_way():
     """
     import inspect
     from context_lift import cli
-    source = inspect.getsource(cli)
+    source = inspect.getsource(cli._cmd_round)
     forwarded = source.count("external_context=")
     assert forwarded >= 2, (
         "both the dry-run split and the round call must forward the reason; "

@@ -131,7 +131,7 @@ def test_the_round_passes_the_count_rather_than_defaulting_to_zero():
 
     from context_lift import cli
 
-    source = inspect.getsource(cli)
+    source = inspect.getsource(cli._cmd_round)
     assert "holdout_reads_so_far=reads_before" in source, (
         "round.run's holdout_reads_so_far is back to being unsupplied, so "
         "the re-read gate reads 'first read' on every round again")
@@ -144,7 +144,7 @@ def test_the_record_says_null_rather_than_one_when_nothing_is_tracked():
 
     from context_lift import cli
 
-    source = inspect.getsource(cli)
+    source = inspect.getsource(cli._cmd_round)
     assert '"holdout_reads": 1,' not in source, (
         "the hardcoded 1 is back in the run record")
     assert 'None if not args.holdout_ledger' in source

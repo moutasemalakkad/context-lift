@@ -122,18 +122,25 @@ def test_every_command_that_builds_a_paid_backend_also_asks_before_spending():
     import ast
     import pathlib
 
-    source = (pathlib.Path(__file__).parents[1] / "src" / "context_lift" / "cli.py")
-    tree = ast.parse(source.read_text(encoding="utf-8"))
+    pkg = pathlib.Path(__file__).parents[1] / "src" / "context_lift"
+    sources = [pkg / "cli.py", *sorted((pkg / "commands").glob("*.py"))]
+    ungated = []
+    for source in sources:
+        if not source.is_file():
+            continue
+        tree = ast.parse(source.read_text(encoding="utf-8"))
 
-    def calls(node, names):
-        return any(isinstance(n, ast.Call)
-                   and getattr(n.func, "id", getattr(n.func, "attr", None)) in names
-                   for n in ast.walk(node))
+        def calls(node, names):
+            return any(isinstance(n, ast.Call)
+                       and getattr(n.func, "id", getattr(n.func, "attr", None)) in names
+                       for n in ast.walk(node))
 
-    ungated = [f.name for f in ast.walk(tree)
-               if isinstance(f, ast.FunctionDef) and f.name.startswith("_cmd_")
-               and calls(f, {"gemini_backend", "CaApiRunner"})
-               and not calls(f, {"_paid_gate", "confirm_paid"})]
+        ungated.extend(
+            f.name for f in ast.walk(tree)
+            if isinstance(f, ast.FunctionDef) and f.name.startswith("_cmd_")
+            and calls(f, {"gemini_backend", "CaApiRunner"})
+            and not calls(f, {"_paid_gate", "confirm_paid"})
+        )
 
     assert ungated == [], (
         f"these commands can spend money and never ask: {ungated}. "

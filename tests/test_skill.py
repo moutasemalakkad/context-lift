@@ -15,8 +15,9 @@ SKILL = (pathlib.Path(__file__).resolve().parents[1]
 
 
 def verbs_in_cli() -> set[str]:
-    source = (pathlib.Path(__file__).resolve().parents[1]
-              / "src" / "context_lift" / "cli.py").read_text(encoding="utf-8")
+    pkg = pathlib.Path(__file__).resolve().parents[1] / "src" / "context_lift"
+    files = [pkg / "cli.py", *sorted((pkg / "commands").glob("*.py"))]
+    source = "\n".join(p.read_text(encoding="utf-8") for p in files if p.is_file())
     return set(re.findall(r'sub\.add_parser\(\s*\n?\s*"([a-z-]+)"', source))
 
 

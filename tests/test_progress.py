@@ -335,16 +335,20 @@ def test_every_stage_that_shows_progress_also_starts_a_heartbeat():
     import pathlib
     import re
     from context_lift import cli
-    text = pathlib.Path(cli.__file__).read_text()
-    lines = text.splitlines()
+    cli_path = pathlib.Path(cli.__file__)
+    sources = [cli_path, *sorted((cli_path.parent / "commands").glob("*.py"))]
     unwatched = []
-    for number, line in enumerate(lines):
-        if not re.search(r"\bProgress\(", line):
+    for src in sources:
+        if not src.is_file():
             continue
-        # the same block, generously: the construction and its heartbeat
-        window = "\n".join(lines[max(0, number - 12):number + 14])
-        if "Heartbeat(" not in window:
-            unwatched.append(f"cli.py:{number + 1} {line.strip()[:70]}")
+        lines = src.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines):
+            if not re.search(r"\bProgress\(", line):
+                continue
+            # the same block, generously: the construction and its heartbeat
+            window = "\n".join(lines[max(0, number - 12):number + 14])
+            if "Heartbeat(" not in window:
+                unwatched.append(f"{src.name}:{number + 1} {line.strip()[:70]}")
     assert not unwatched, (
         "these stages show progress with no heartbeat, so a hung item would "
         "produce silence:\n  " + "\n  ".join(unwatched))
