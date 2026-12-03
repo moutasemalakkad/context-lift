@@ -25,7 +25,13 @@ import pytest
 from context_lift import cli
 from context_lift.commands.parser import _build_parser, _parse_with_project_config
 from context_lift.export import read_spec
-from context_lift.lint import REFUSE, lint, load_domain_spec
+from context_lift.lint import (
+    REFUSE,
+    _extract_clause_subject,
+    _extract_filter_assertions,
+    lint,
+    load_domain_spec,
+)
 from context_lift.workspace import db_input_record, rebuild_index
 
 
@@ -266,6 +272,148 @@ def test_same_column_literal_contradiction_is_refused_while_distinct_enum_defs_p
     )
     rep_distinct = lint(read_spec(spec_distinct))
     assert rep_distinct.passed, [f.detail for f in rep_distinct.refusals]
+
+
+def test_lint_polarity_does_not_double_negate_exclusion_with_negative_sql(tmp_path):
+    # Explicit SQL negative operators must stay -1 even when English opens with Exclude/Drop/Omit/Filter out.
+    cases = [
+        ('"operating entities" -> Exclude intercompany holding: company_code != \'00999\'', -1),
+        ('"operating entities" -> Exclude intercompany holding: company_code = \'00999\'', -1),
+        ('"operating entities" -> Include intercompany holding: company_code != \'00999\'', -1),
+        ('"operating entities" -> Include intercompany holding: company_code = \'00999\'', 1),
+        ("Drop holding entity: company_code <> '00999'", -1),
+        ("Omit holding entity: company_code NOT IN ('00999')", -1),
+        ("Filter out holding entity: company_code IS NOT '00999'", -1),
+        ("Exclude test codes: company_code NOT LIKE '009%'", -1),
+    ]
+    for bullet, expected_pol in cases:
+        assertions = _extract_filter_assertions(bullet, "org", "00-core:1")
+        assert len(assertions) == 1, f"expected 1 assertion for {bullet!r}, got {assertions}"
+        assert assertions[0].polarity == expected_pol, (
+            f"wrong polarity for {bullet!r}: got {assertions[0].polarity}, expected {expected_pol}"
+        )
+
+    # Consistent exclusion rules across bullets must pass without false contradiction.
+    spec_ok = tmp_path / "spec_excl_ok"
+    (spec_ok / "rules").mkdir(parents=True)
+    (spec_ok / "schema").mkdir(parents=True)
+    (spec_ok / "rules" / "00-core.md").write_text(
+        '- "operating entities" -> Exclude intercompany holding: company_code != \'00999\'.\n'
+        "- Always exclude holding company (company_code = '00999').\n"
+        "- Revenue filters company_code != '00999'.\n",
+        encoding="utf-8",
+    )
+    (spec_ok / "schema" / "gl.json").write_text(
+        json.dumps({"columns": {"company_code": "entity code"}}),
+        encoding="utf-8",
+    )
+    rep_ok = lint(read_spec(spec_ok))
+    assert rep_ok.passed, [f"{f.where}: {f.detail}" for f in rep_ok.refusals]
+
+    # Genuine contradiction (excluding vs requiring the same code for the same subject) must still refuse.
+    spec_bad = tmp_path / "spec_excl_bad"
+    (spec_bad / "rules").mkdir(parents=True)
+    (spec_bad / "schema").mkdir(parents=True)
+    (spec_bad / "rules" / "00-core.md").write_text(
+        '- "operating entities" -> Exclude intercompany holding: company_code != \'00999\'.\n'
+        '- "operating entities" -> Include intercompany holding: company_code = \'00999\'.\n',
+        encoding="utf-8",
+    )
+    (spec_bad / "schema" / "gl.json").write_text(
+        json.dumps({"columns": {"company_code": "entity code"}}),
+        encoding="utf-8",
+    )
+    rep_bad = lint(read_spec(spec_bad))
+    assert not rep_bad.passed
+    assert any(f.check == "conflicting rule" and f.severity == REFUSE for f in rep_bad.refusals)
+
+
+def test_lint_term_eq_sql_predicate_subject_extraction_and_conflict_scoping(tmp_path):
+    # `Term = <SQL predicate>` extracts the term subject cleanly (with or without leading bullet or col_key).
+    assert _extract_clause_subject(
+        "Open pipeline = stage_cd NOT IN ('CW_WON', 'CL_LOST')", "stage_cd"
+    ) == "open pipeline"
+    assert _extract_clause_subject(
+        "- Open pipeline = stage_cd NOT IN ('CW_WON', 'CL_LOST')", "stage_cd"
+    ) == "open pipeline"
+    assert _extract_clause_subject(
+        "Open pipeline = stage_cd NOT IN ('CW_WON', 'CL_LOST')"
+    ) == "open pipeline"
+    assert _extract_clause_subject(
+        "Active accounts = status = 'ACTIVE'", "status"
+    ) == "active account"
+    assert _extract_clause_subject(
+        "Active accounts = status = 'ACTIVE'"
+    ) == "active account"
+    assert _extract_clause_subject(
+        "Closed-Won win rate = stage_cd IN ('CW_WON', 'CL_LOST')", "stage_cd"
+    ) == "closed won win rate"
+
+    # Bare SQL predicates must NOT be misparsed as named business terms.
+    for bare_sql, col in (
+        ("status = 'POSTED'", "status"),
+        ("status = 'POSTED'", ""),
+        ("orders.status = 'POSTED'", "orders.status"),
+        ("orders.status = 'POSTED'", ""),
+        ("`status` = 'POSTED'", "status"),
+        ("`status` = 'POSTED'", ""),
+        ("status = 'POSTED' AND region = 'US'", ""),
+        ("a = b AND status = 'POSTED'", ""),
+    ):
+        assert _extract_clause_subject(bare_sql, col) == "", f"misparsed bare SQL: {bare_sql!r}"
+
+    # Distinct metrics (`Open pipeline` vs `Closed-Won win rate`) must not falsely conflict.
+    spec_ok = tmp_path / "spec_pipeline_ok"
+    (spec_ok / "rules").mkdir(parents=True)
+    (spec_ok / "schema").mkdir(parents=True)
+    (spec_ok / "rules" / "00-sales.md").write_text(
+        "- Open pipeline = stage_cd NOT IN ('CW_WON', 'CL_LOST').\n"
+        '- "Closed-Won win rate" -> deals with stage_cd IN (\'CW_WON\', \'CL_LOST\').\n',
+        encoding="utf-8",
+    )
+    (spec_ok / "schema" / "opps.json").write_text(
+        json.dumps({"columns": {"stage_cd": "opportunity stage"}}),
+        encoding="utf-8",
+    )
+    rep_ok = lint(read_spec(spec_ok))
+    assert rep_ok.passed, [f"{f.where}: {f.detail}" for f in rep_ok.refusals]
+
+    # Genuine same-subject contradiction (`Open pipeline` NOT IN vs IN) must still REFUSE.
+    spec_bad = tmp_path / "spec_pipeline_bad"
+    (spec_bad / "rules").mkdir(parents=True)
+    (spec_bad / "schema").mkdir(parents=True)
+    (spec_bad / "rules" / "00-sales.md").write_text(
+        "- Open pipeline = stage_cd NOT IN ('CW_WON', 'CL_LOST').\n"
+        "- Open pipeline = stage_cd IN ('CW_WON', 'CL_LOST').\n",
+        encoding="utf-8",
+    )
+    (spec_bad / "schema" / "opps.json").write_text(
+        json.dumps({"columns": {"stage_cd": "opportunity stage"}}),
+        encoding="utf-8",
+    )
+    rep_bad = lint(read_spec(spec_bad))
+    assert not rep_bad.passed
+    assert any(
+        f.check == "conflicting rule" and f.severity == REFUSE and "00-sales" in f.where
+        for f in rep_bad.refusals
+    )
+
+    # Bare SQL predicate contradiction with no subject must still REFUSE.
+    spec_bare = tmp_path / "spec_bare_bad"
+    (spec_bare / "rules").mkdir(parents=True)
+    (spec_bare / "schema").mkdir(parents=True)
+    (spec_bare / "rules" / "00-gl.md").write_text(
+        "- status = 'POSTED'.\n"
+        "- status = 'DRAFT'.\n",
+        encoding="utf-8",
+    )
+    (spec_bare / "schema" / "gl.json").write_text(
+        json.dumps({"columns": {"status": "posting status"}}),
+        encoding="utf-8",
+    )
+    rep_bare = lint(read_spec(spec_bare))
+    assert not rep_bare.passed
+    assert any(f.check == "conflicting rule" and f.severity == REFUSE for f in rep_bare.refusals)
 
 
 def test_lint_replaces_withdrawn_24_3_and_12_2_citations(tmp_path):

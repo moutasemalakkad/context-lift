@@ -181,6 +181,11 @@ _PROSE_LITERAL = re.compile(
     r"\s+(?:is|equals|exactly)\s+'([^']+)'",
     re.IGNORECASE,
 )
+_NEG_SQL_LITERAL = re.compile(
+    r"(?:`([A-Za-z_][\w.]*)`|\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*))"
+    r"\s+(?:IS\s+NOT|NOT\s+LIKE)\s+'([^']+)'",
+    re.IGNORECASE,
+)
 _SINGLE_QUOTED = re.compile(r"'([^']+)'")
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?)?$")
 _PURE_NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
@@ -593,10 +598,32 @@ _SUBJECT_GENERIC_WORDS = frozenset({
 })
 _CLAUSE_EXCLUSION_PREFIX = re.compile(
     r"\b(?:exclude|excludes|excluding|omit|omits|omitting|ignore|ignores|"
-    r"ignoring|drop|drops|dropping|filter\s+out|do\s+not\s+include|"
-    r"never\s+include|not\s+include)\b",
+    r"ignoring|drop|drops|dropping|filters?\s+out|filtering\s+out|"
+    r"do\s+not\s+include|never\s+include|not\s+include)\b",
     re.IGNORECASE,
 )
+_CLAUSE_TERM_EQ = re.compile(
+    r'^(?:"(?P<qterm>[^"]{1,60})"|\*\*(?P<bterm>[^*]{1,60})\*\*|'
+    r"(?P<term>[A-Za-z][A-Za-z0-9 _/'-]{0,45}?))\s*(?<![!<>])=(?![=>])\s*(?P<rhs>.+)$"
+)
+_SQL_SCALAR_LITERAL_START = re.compile(
+    r"^(?:'[^']*'|\"[^\"]*\"|-?\d+(?:\.\d+)?\b|(?:NULL|TRUE|FALSE)\b)",
+    re.IGNORECASE,
+)
+_SQL_IDENT_BOOL_START = re.compile(
+    r"^`?[A-Za-z_][\w.]*`?\s+(?:AND|OR)\b",
+    re.IGNORECASE,
+)
+_SQL_PREDICATE_IN_RHS = re.compile(
+    r"(?:=|!=|<>|<=|>=|<|>|\b(?:NOT\s+)?IN\s*\(|\bIS\s+(?:NOT\s+)?(?:NULL|'[^']*')|"
+    r"\b(?:NOT\s+)?LIKE\b|\b(?:equals|exactly)\s+'[^']+')",
+    re.IGNORECASE,
+)
+_TERM_EQ_FORBIDDEN_FIRST = frozenset({
+    "select", "where", "and", "or", "when", "if", "for", "in", "use", "filter",
+    "always", "never", "only", "exclude", "include", "require", "drop", "omit",
+    "ignore", "set", "apply", "keep", "limit", "restrict", "default",
+})
 _CLAUSE_CONTRAST_SPLIT = re.compile(
     r",?\s+(?:whereas|while|however|but|except\s+for|except\s+when|"
     r"rather\s+than|instead\s+of)\b",
@@ -720,7 +747,7 @@ def _split_clauses(text: str) -> list[str]:
         if ch == "(":
             prefix = "".join(buf)
             is_sql_paren = bool(
-                re.search(r"(?:\bIN|\bNOT\s+IN|[A-Za-z0-9_])\s*$", prefix, re.IGNORECASE)
+                re.search(r"(?:\bIN|\bNOT\s+IN|\bNOT|[A-Za-z0-9_=])\s*$", prefix, re.IGNORECASE)
                 and not re.search(r"\b(?:and|or|where|with|for|of|in|on|to|is|are|have|has|use|filter)\s+$", prefix, re.IGNORECASE)
             )
             # Find matching ')'
@@ -842,8 +869,35 @@ def _normalize_subject(raw: str, col_key: str = "") -> str:
     return norm
 
 
+def _extract_term_eq_subject(stripped: str, col_key: str = "") -> str:
+    """Extract subject from `Term = <SQL predicate>` without misparsing bare SQL."""
+    match = _CLAUSE_TERM_EQ.match(stripped)
+    if not match:
+        return ""
+    rhs = match.group("rhs").strip()
+    if (
+        not rhs
+        or _SQL_SCALAR_LITERAL_START.match(rhs)
+        or _SQL_IDENT_BOOL_START.match(rhs)
+        or not _SQL_PREDICATE_IN_RHS.search(rhs)
+    ):
+        return ""
+    is_quoted = bool(match.group("qterm"))
+    raw_term = (match.group("qterm") or match.group("bterm") or match.group("term") or "").strip()
+    term_norm = _normalize_term_name(raw_term)
+    if not term_norm or term_norm in _DEF_STOP_TERMS:
+        return ""
+    words = raw_term.split()
+    if not words or len(words) > 5:
+        return ""
+    if not is_quoted and words[0].lower() in _TERM_EQ_FORBIDDEN_FIRST:
+        return ""
+    return _normalize_subject(raw_term, col_key)
+
+
 def _extract_clause_subject(clause: str, col_key: str = "") -> str:
-    stripped = re.sub(r"^\s*rule\s+\d+\s*:?\s*", "", clause.strip(), flags=re.IGNORECASE)
+    stripped = re.sub(r"^\s*[-*]\s+", "", clause.strip())
+    stripped = re.sub(r"^\s*rule\s+\d+\s*:?\s*", "", stripped, flags=re.IGNORECASE)
     if not stripped:
         return ""
     # Explicit term definition at clause start
@@ -872,6 +926,10 @@ def _extract_clause_subject(clause: str, col_key: str = "") -> str:
             if trail:
                 return _normalize_subject(trail.group("subj"), col_key)
             return ""
+    # Named term equation: "Open pipeline = stage_cd NOT IN ('CW_WON', 'CL_LOST')"
+    term_eq_subj = _extract_term_eq_subject(stripped, col_key)
+    if term_eq_subj:
+        return term_eq_subj
     # Declarative subject before verb ("Enterprise customers have ...")
     decl = _CLAUSE_DECL_SUBJECT.match(stripped)
     if decl:
@@ -1043,6 +1101,19 @@ def _extract_term_def_from_bullet(
     return None
 
 
+def _polarity_for(prefix: str, base: int) -> int:
+    """Resolve effective filter polarity (+1 include, -1 exclude).
+
+    An explicit SQL negative operator (`!=`, `<>`, `NOT IN`, `IS NOT`,
+    `NOT LIKE`) already expresses exclusion (`base == -1`). Do not double-negate
+    it back to +1 when the English clause also opens with an exclusion verb such
+    as "Exclude ...: company_code != '00999'".
+    """
+    if base < 0:
+        return -1
+    return -1 if _CLAUSE_EXCLUSION_PREFIX.search(prefix) else base
+
+
 def _extract_filter_assertions(
     text: str,
     scope: str,
@@ -1054,9 +1125,6 @@ def _extract_filter_assertions(
     clauses = _split_clauses(text)
     for clause_idx, clause in enumerate(clauses):
         seen_in_clause: set[tuple[str, str, int]] = set()
-
-        def _polarity_for(prefix: str, base: int) -> int:
-            return -base if _CLAUSE_EXCLUSION_PREFIX.search(prefix) else base
 
         def _record(ref: str, literal: str, polarity: int) -> None:
             col_key = ref.lower()
@@ -1093,6 +1161,11 @@ def _extract_filter_assertions(
             pol = _polarity_for(clause[: match.start()], base_pol)
             for lit in _SINGLE_QUOTED.findall(body):
                 _record(ref, lit, pol)
+        for match in _NEG_SQL_LITERAL.finditer(clause):
+            ref = (match.group(1) or match.group(2) or "").strip()
+            lit = match.group(3)
+            pol = _polarity_for(clause[: match.start()], -1)
+            _record(ref, lit, pol)
         for match in _PROSE_LITERAL.finditer(clause):
             ref = (match.group(1) or match.group(2) or "").strip()
             lit = match.group(3)

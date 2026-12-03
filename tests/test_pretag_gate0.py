@@ -17,12 +17,14 @@ Covers:
 """
 from __future__ import annotations
 
+import csv
 import dataclasses
 import io
 import json
 import os
 import pathlib
 import shlex
+import sqlite3
 import subprocess
 import sys
 
@@ -451,6 +453,115 @@ def test_pr_summary_ingests_real_ablate_and_attribute_json(tmp_path, capsys):
     assert "No AST-attributed rule diffs recorded." not in md
     assert "active revenue" in md
     assert "orders" in md and "status" in md
+
+
+def test_pr_summary_ingests_real_gate_json_clean_and_defective(tmp_path, capsys):
+    db_path = tmp_path / "gate_pr.db"
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("CREATE TABLE orders (id INT, status TEXT, amount REAL)")
+        con.executemany(
+            "INSERT INTO orders VALUES (?, ?, ?)",
+            [(1, "Complete", 100.0), (2, "Cancelled", 40.0), (3, "Complete", 60.0)],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    def _write_golds(path: pathlib.Path, rows: list[tuple[str, str, str]]) -> pathlib.Path:
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["id", "question", "gold_sql"])
+            writer.writerows(rows)
+        return path
+
+    # 1. Clean golds: `gate --json` exits 0 with `"defects": []` (no `"ok"` key)
+    clean_golds = _write_golds(
+        tmp_path / "clean_golds.csv",
+        [
+            ("g1", "total completed amount", "SELECT SUM(amount) AS total FROM orders WHERE status = 'Complete'"),
+            ("g2", "count all orders", "SELECT COUNT(*) AS n FROM orders"),
+        ],
+    )
+    capsys.readouterr()
+    rc_clean = cli.main(["gate", "--db", str(db_path), "--golds", str(clean_golds), "--timeout", "60", "--json"])
+    clean_out = capsys.readouterr().out
+    assert rc_clean == 0
+    clean_rows = json.loads(clean_out)
+    assert isinstance(clean_rows, list) and len(clean_rows) == 2
+    assert all("ok" not in row and row.get("defects") == [] for row in clean_rows)
+
+    clean_gate_json = tmp_path / "gate_clean.json"
+    clean_gate_json.write_text(clean_out, encoding="utf-8")
+
+    capsys.readouterr()
+    rc_pr_clean = cli.main(["pr-summary", "--safety", str(clean_gate_json), "--format", "markdown"])
+    md_clean = capsys.readouterr().out
+    assert rc_pr_clean == 0
+    assert "- Answer-key gate defects flagged: 0" in md_clean
+
+    capsys.readouterr()
+    rc_pr_clean_j = cli.main(["pr-summary", "--safety", str(clean_gate_json), "--format", "json"])
+    assert rc_pr_clean_j == 0
+    assert json.loads(capsys.readouterr().out)["safety"]["gate_flagged"] == 0
+
+    # 2. Defective gold: `gate --json` exits 1 with 1 clean row and 1 defective row
+    bad_golds = _write_golds(
+        tmp_path / "bad_golds.csv",
+        [
+            ("g1", "total completed amount", "SELECT SUM(amount) AS total FROM orders WHERE status = 'Complete'"),
+            ("g_bad", "broken query", "SELECT SUM(amount) FROM nonexistent_orders_table"),
+        ],
+    )
+    capsys.readouterr()
+    rc_bad = cli.main(["gate", "--db", str(db_path), "--golds", str(bad_golds), "--timeout", "60", "--json"])
+    bad_out = capsys.readouterr().out
+    assert rc_bad == 1
+    bad_rows = json.loads(bad_out)
+    assert isinstance(bad_rows, list) and len(bad_rows) == 2
+    assert sum(1 for row in bad_rows if row.get("defects")) == 1
+
+    bad_gate_json = tmp_path / "gate_bad.json"
+    bad_gate_json.write_text(bad_out, encoding="utf-8")
+
+    capsys.readouterr()
+    rc_pr_bad = cli.main(["pr-summary", "--safety", str(bad_gate_json), "--format", "markdown"])
+    md_bad = capsys.readouterr().out
+    assert rc_pr_bad == 0
+    assert "- Answer-key gate defects flagged: 1" in md_bad
+
+    capsys.readouterr()
+    rc_pr_bad_j = cli.main(["pr-summary", "--safety", str(bad_gate_json), "--format", "json"])
+    assert rc_pr_bad_j == 0
+    assert json.loads(capsys.readouterr().out)["safety"]["gate_flagged"] == 1
+
+    # 3. Wrapper-dict and explicit `"ok"` shapes behave identically to list-of-dicts
+    wrapper_clean = tmp_path / "wrapper_clean.json"
+    wrapper_clean.write_text(json.dumps({"findings": clean_rows}), encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["pr-summary", "--safety", str(wrapper_clean), "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["safety"]["gate_flagged"] == 0
+
+    wrapper_bad = tmp_path / "wrapper_bad.json"
+    wrapper_bad.write_text(json.dumps({"findings": bad_rows}), encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["pr-summary", "--safety", str(wrapper_bad), "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["safety"]["gate_flagged"] == 1
+
+    explicit_ok_rows = [
+        {"gold_id": "g1", "ok": True, "defects": ["IGNORED_WHEN_OK_TRUE"]},
+        {"gold_id": "g2", "ok": False, "defects": []},
+    ]
+    explicit_ok_list = tmp_path / "explicit_ok_list.json"
+    explicit_ok_list.write_text(json.dumps(explicit_ok_rows), encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["pr-summary", "--safety", str(explicit_ok_list), "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["safety"]["gate_flagged"] == 1
+
+    direct_wrapped = json.loads(format_pr_summary(safety={"gate": bad_rows}, fmt="json"))
+    assert direct_wrapped["safety"]["gate_flagged"] == 1
+    direct_ok_wrapped = json.loads(format_pr_summary(safety={"results": explicit_ok_rows}, fmt="json"))
+    assert direct_ok_wrapped["safety"]["gate_flagged"] == 1
 
 
 def test_r2_02_pr_summary_escapes_mentions_html_and_comment_markers():

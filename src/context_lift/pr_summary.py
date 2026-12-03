@@ -600,6 +600,61 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_gate_item_flagged(item: Any) -> bool:
+    """Return True when a serialized `gate --json` row represents a flagged gold."""
+    if not isinstance(item, Mapping):
+        return False
+    if "ok" in item:
+        return not bool(item.get("ok"))
+    return bool(item.get("defects"))
+
+
+def _extract_gate_flagged(data: Any) -> int | None:
+    """Count flagged answer-key golds from list-of-dicts or wrapper-dict gate payloads."""
+    if isinstance(data, (list, tuple)):
+        return sum(1 for item in data if _is_gate_item_flagged(item))
+    if not isinstance(data, Mapping):
+        return None
+    if data.get("gate_flagged") is not None and not isinstance(data.get("gate_flagged"), bool):
+        return int(data["gate_flagged"])
+
+    gate_val = data.get("gate")
+    if isinstance(gate_val, (list, tuple)):
+        return sum(1 for item in gate_val if _is_gate_item_flagged(item))
+    if isinstance(gate_val, Mapping):
+        for key in ("gate_flagged", "flagged"):
+            val = gate_val.get(key)
+            if val is not None and not isinstance(val, bool):
+                return int(val)
+        for list_key in ("findings", "results", "golds", "rows"):
+            rows = gate_val.get(list_key)
+            if isinstance(rows, (list, tuple)):
+                return sum(1 for item in rows if _is_gate_item_flagged(item))
+
+    for list_key in ("gate_findings", "findings", "results", "golds", "rows"):
+        rows = data.get(list_key)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        has_gate_row = any(
+            isinstance(r, Mapping) and ("gold_id" in r or "defects" in r or "ok" in r)
+            for r in rows
+        )
+        if list_key == "findings" and "passed" in data and not has_gate_row:
+            continue
+        if not rows or has_gate_row:
+            return sum(1 for item in rows if _is_gate_item_flagged(item))
+
+    if (
+        isinstance(data.get("flagged"), int)
+        and not isinstance(data.get("flagged"), bool)
+        and any(k in data for k in ("n", "clean", "defects", "flagged_ids", "total"))
+    ):
+        return int(data["flagged"])
+    if "gold_id" in data and ("defects" in data or "ok" in data):
+        return 1 if _is_gate_item_flagged(data) else 0
+    return None
+
+
 def _extract_safety_from_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
     """Pull lint, leakage, and holdout-read safety fields carried inside a round/ablate report."""
     if not report or not isinstance(report, Mapping):
@@ -628,7 +683,7 @@ def _extract_safety_from_report(report: Mapping[str, Any] | None) -> dict[str, A
 def build_pr_summary(
     *,
     verdict: Mapping[str, Any] | str | None = None,
-    safety: Mapping[str, Any] | None = None,
+    safety: Mapping[str, Any] | Sequence[Any] | None = None,
     strict_accuracy: Mapping[str, Any] | None = None,
     tolerate_accuracy: Mapping[str, Any] | None = None,
     conflicts: Sequence[Any] | None = None,
@@ -657,7 +712,16 @@ def build_pr_summary(
         strict_pair = _normalize_accuracy_pair(normalized_verdict)
     tolerate_pair = _normalize_accuracy_pair(tolerate_accuracy)
 
-    safety_in = dict(safety or {})
+    if isinstance(safety, (list, tuple)):
+        safety_in: dict[str, Any] = {"gate_flagged": _extract_gate_flagged(safety)}
+    elif isinstance(safety, Mapping):
+        safety_in = dict(safety)
+        if safety_in.get("gate_flagged") is None:
+            derived_flagged = _extract_gate_flagged(safety_in)
+            if derived_flagged is not None:
+                safety_in["gate_flagged"] = derived_flagged
+    else:
+        safety_in = {}
     for key, val in _extract_safety_from_report(verdict_dict).items():
         safety_in.setdefault(key, val)
     normalized_safety = {
@@ -875,7 +939,7 @@ def format_pr_summary(
     *,
     fmt: str = "markdown",
     verdict: Mapping[str, Any] | str | None = None,
-    safety: Mapping[str, Any] | None = None,
+    safety: Mapping[str, Any] | Sequence[Any] | None = None,
     strict_accuracy: Mapping[str, Any] | None = None,
     tolerate_accuracy: Mapping[str, Any] | None = None,
     conflicts: Sequence[Any] | None = None,
@@ -978,12 +1042,14 @@ def load_pr_summary_inputs(
     safety_raw = _read_json(safety_path)
     if isinstance(safety_raw, list):
         safety_data: dict[str, Any] = {
-            "gate_flagged": sum(
-                1 for item in safety_raw if isinstance(item, Mapping) and not item.get("ok")
-            )
+            "gate_flagged": _extract_gate_flagged(safety_raw)
         }
     elif isinstance(safety_raw, Mapping):
         safety_data = dict(safety_raw)
+        if safety_data.get("gate_flagged") is None:
+            derived_flagged = _extract_gate_flagged(safety_data)
+            if derived_flagged is not None:
+                safety_data["gate_flagged"] = derived_flagged
     else:
         safety_data = {}
     if not isinstance(report, Mapping):
