@@ -912,7 +912,7 @@ _PAGE = string.Template("""<!doctype html>
   .lead{font-size:15.5px;max-width:720px}
   .mono,td.mono,code,pre{font-family:ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;font-size:12.5px}
   code{background:#F3F3F0;border-radius:4px;padding:0 3px}
-  .dim{color:#5F5F5A} .grey{color:#5F5F5A} .green{color:#147A45} .red{color:#B93327} .amber{color:#9A6A12}
+  .dim{color:#5F5F5A} .grey{color:#5F5F5A} .green{color:#147A45} .red{color:#B93327} .amber{color:#78350F}
   .band{margin:30px 0 8px;padding-top:10px;border-top:2px solid #1A1A18}
   .band-label{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#5F5F5A;font-weight:700;margin:0 0 2px}
   .band-intro{color:#5F5F5A;margin:0 0 10px;max-width:760px}
@@ -945,8 +945,8 @@ _PAGE = string.Template("""<!doctype html>
   ul.changes{list-style:none;padding-left:0} ul.changes li{margin:0 0 10px}
   .pill{display:inline-block;border-radius:999px;padding:1px 8px;font-size:11.5px;font-weight:600}
   .pill.broke{background:#FBEDEB;color:#B93327} .pill.fixed{background:#EAF6EF;color:#147A45}
-  .pill.unstable{background:#FBF3E4;color:#9A6A12} .pill.wrong,.pill.right{background:#F3F3F0;color:#5F5F5A}
-  .pill.key{background:#FBF3E4;color:#9A6A12;font-weight:500}
+  .pill.unstable{background:#FBF3E4;color:#78350F} .pill.wrong,.pill.right{background:#F3F3F0;color:#5F5F5A}
+  .pill.key{background:#FBF3E4;color:#78350F;font-weight:500}
   footer{margin-top:40px;font-size:12.5px;color:#5F5F5A;max-width:760px}
 </style></head><body>
 <div class="eyebrow">$eyebrow</div>
@@ -1402,8 +1402,7 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
         f"<div class='card v-{ctx['safety_class']}'><div class='k'>Safety</div>"
         f"<div class='v {ctx['safety_class']}'>{_e(ctx['safety_name'])}</div>"
         f"<div>{_prose(ctx['safety_line'])}</div>"
-        "<div class='dim' style='margin-top:4px'>A count of what happened to these questions, "
-        "not an estimate. A context can be unproven and safe at the same time.</div></div>"
+        f"<div class='dim' style='margin-top:4px'>{_e(ctx['safety_note'])}</div></div>"
         f"<div class='card v-grey'><div class='k'>Cost per correct answer</div>"
         f"<div class='v'>{_e(cost['text'])}</div><div class='dim'>{_prose(cost['reason'])}</div></div>"
         f"<div class='card v-{badge_class}'><div class='k'>Holdout audit</div>"
@@ -1717,11 +1716,47 @@ def render(verdict: dict) -> str:
     word_class = {"REAL GAIN": "green", "REAL LOSS": "red", "NOT PROVEN": "amber"}.get(word, "grey")
     # The safety word comes from the SAME tally the lead sentence prints, and
     # through `safety_word` so the page and the terminal cannot disagree.
+    # Exception: when baseline answered 0 questions right, no working baseline
+    # answer existed to regress, so rendering a green SAFE badge is misleading.
     safety_name, safety_line = safety_word(
         counts["fixed"], counts["broke"], counts["unstable"],
         len(verdict["questions"]))
-    safety_class = {"SAFE": "green", "MIXED": "amber",
-                    "REGRESSION": "red"}[safety_name]
+    base_k = ab["without_context"]["k"]
+    with_k = ab["with_context"]["k"]
+    n_total = len(verdict["questions"])
+    if safety_name == "SAFE" and base_k == 0:
+        safety_name = "ZERO BASELINE"
+        safety_class = "amber"
+        if with_k == 0:
+            safety_line = (
+                f"0 of {n_total} questions were answered right without context and 0 with it. "
+                "Regression safety cannot be verified when baseline accuracy is 0%."
+            )
+            safety_note = (
+                "Check why both setups scored 0% (schema, SQL dialect, or answer key) "
+                "before relying on a safety badge."
+            )
+        else:
+            safety_line = (
+                f"{counts['fixed']} fixed, 0 broke, of {n_total}, but 0 questions were answered "
+                "right without context, so regression safety was not tested against working "
+                "baseline answers."
+            )
+            safety_note = (
+                "Regression safety counts working baseline answers that broke. "
+                "At 0% baseline accuracy, no baseline answer could regress."
+            )
+        if counts["unstable"]:
+            safety_line += (
+                f" {counts['unstable']} flipped between repetitions on unchanged context."
+            )
+    else:
+        safety_class = {"SAFE": "green", "MIXED": "amber",
+                        "REGRESSION": "red"}[safety_name]
+        safety_note = (
+            "A count of what happened to these questions, not an estimate. "
+            "A context can be unproven and safe at the same time."
+        )
     p_text = verdict["p_text"]
     pct = p_text["luck_pct"]
     luck = p_text["luck_text"]
@@ -1841,6 +1876,7 @@ def render(verdict: dict) -> str:
     ctx = {
         "word": word, "word_class": word_class, "luck_line": luck_line,
         "safety_name": safety_name, "safety_class": safety_class, "safety_line": safety_line,
+        "safety_note": safety_note,
         "cand_label": cand_label, "range_note": range_note,
         "lo_b": lo_b, "hi_b": hi_b, "lo_c": lo_c, "hi_c": hi_c,
         "on_holdout": bool(cand["on_holdout"]), "caveats": caveats,

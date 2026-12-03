@@ -190,16 +190,19 @@ def prepare(candidates_path: str | pathlib.Path, out_dir: str | pathlib.Path) ->
         if column not in columns:
             columns.append(column)
     columns = ordered_columns(columns)
-    with sheet.open("w", newline="") as handle:
+    from .csv_safe import strip_csv_guard
+
+    with sheet.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         for row in rows:
             decided = _already_refused(row)
+            raw_sql = strip_csv_guard(row.get("gold_sql", ""))
             writer.writerow({**{c: "" for c in columns}, **row,
                              **decided,
                              "source": decided.get("source")
                              or row.get("source") or "mined",
-                             "sql_sha256": sql_stamp(row.get("gold_sql", ""))})
+                             "sql_sha256": sql_stamp(raw_sql)})
     counts = _funnel(rows)
     counts["pre_rejected"] = sum(1 for row in rows if _already_refused(row))
     _sanitize_review_sheet(sheet, columns)
@@ -214,8 +217,9 @@ def prepare(candidates_path: str | pathlib.Path, out_dir: str | pathlib.Path) ->
 def _sanitize_review_sheet(sheet: pathlib.Path, columns: list[str]) -> None:
     """Guard spreadsheet-facing cells in review.csv against CSV formula injection.
 
-    Raw SQL in `gold_sql` is preserved verbatim so `sql_stamp` and downstream
-    SQL execution stay exact.
+    Every text column (including `gold_sql`, `comment`, and `human_verified_by`)
+    is escaped for spreadsheet safety on disk and unescaped via `strip_csv_guard`
+    whenever `review.py` or `steward_review.py` reads the sheet back.
     """
     from .csv_safe import csv_safe_row
 
@@ -226,10 +230,7 @@ def _sanitize_review_sheet(sheet: pathlib.Path, columns: list[str]) -> None:
         writer.writeheader()
         for row in existing:
             writer.writerow(
-                csv_safe_row(
-                    {**{c: "" for c in columns}, **row},
-                    skip_columns=("gold_sql",),
-                )
+                csv_safe_row({**{c: "" for c in columns}, **row})
             )
 
 
@@ -249,8 +250,7 @@ def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict
     same question in words while their SQL differs: one question cannot have
     two right answers, and nobody reading one row at a time can see it.
     """
-    with open(sheet_path, newline="") as handle:
-        rows = list(csv.DictReader(handle))
+    _columns, rows = _read_sheet(sheet_path)
     undecided = [r for r in rows if (r.get("keep") or "").strip().lower() not in YES | NO]
     if undecided:
         raise ReviewNotFinished(
@@ -259,13 +259,15 @@ def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict
     kept = [r for r in rows if (r.get("keep") or "").strip().lower() in YES]
     rejected = Counter((r.get("reason") or "(no reason given)").strip()
                        for r in rows if (r.get("keep") or "").strip().lower() in NO)
+    from .csv_safe import strip_csv_guard
+
     # A row whose SQL was edited in the sheet is no longer the SQL the gate
     # read. One estate rewrote a project name to fix a cross-project gold,
     # which is a fair edit, but the file then carries a gold nothing checked.
     edited_sql = [row["id"] for row in kept
                   if (row.get("sql_sha256") or "").strip()
                   and (row.get("sql_sha256") or "").strip()
-                  != sql_stamp(row.get("gold_sql", ""))]
+                  != sql_stamp(strip_csv_guard(row.get("gold_sql", "")))]
     # How many golds the gate passed and a person still threw out. On one
     # estate that was 9 of 25: the gate's pass count is not the key size.
     clean = [row for row in rows if (row.get("gate_status") or "ok").strip() in ("", "ok")]
@@ -277,22 +279,22 @@ def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict
     asked = [(row["id"], _normalised_question(row)) for row in kept]
     duplicate_questions = _same_question_groups([(i, t) for i, t in asked if t])
     reviewer_models: Counter = Counter()
-    from .csv_safe import strip_csv_guard
 
     out_path = pathlib.Path(out_path)
-    with out_path.open("w", newline="") as handle:
+    with out_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["id", "question", "gold_sql", "table", "source"])
         for row in kept:
-            wording = strip_csv_guard((row.get("wording") or "").strip())
-            question = strip_csv_guard((row.get("question") or "").strip())
-            source = strip_csv_guard((row.get("source") or "mined").strip())
+            wording = strip_csv_guard(row.get("wording") or "").strip()
+            question = strip_csv_guard(row.get("question") or "").strip()
+            source = strip_csv_guard(row.get("source") or "mined").strip()
+            raw_sql = strip_csv_guard(row.get("gold_sql", ""))
             if wording and wording != question and source == "mined":
                 source = "mined_rewritten"
             if source.startswith(MODEL_SOURCE_PREFIX):
                 reviewer_models[source[len(MODEL_SOURCE_PREFIX):]] += 1
             writer.writerow([strip_csv_guard(row["id"]), wording or question,
-                             row.get("gold_sql", ""),
+                             raw_sql,
                              strip_csv_guard(row.get("table", "")), source])
     model_reviewed = sum(reviewer_models.values())
     return {"kept": len(kept), "rejected": dict(rejected), "total": len(rows),
@@ -521,14 +523,11 @@ def draft(sheet_path: str | pathlib.Path, backend: Callable[[str], str], model: 
     columns = ordered_columns(columns)
     from .csv_safe import csv_safe_row
 
-    with open(sheet_path, "w", newline="") as handle:
+    with open(sheet_path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         writer.writerows(
-            csv_safe_row(
-                {**{c: "" for c in columns}, **row},
-                skip_columns=("gold_sql",),
-            )
+            csv_safe_row({**{c: "" for c in columns}, **row})
             for row in rows
         )
     return {"total": len(rows), "decided": decided, "kept": kept, "rejected": decided - kept,
@@ -574,9 +573,11 @@ def _reads_the_same(left: str, right: str) -> bool:
 
 
 def _read_sheet(sheet_path: str | pathlib.Path) -> tuple[list[str], list[dict]]:
-    with open(sheet_path, newline="") as handle:
+    from .csv_safe import strip_csv_guard_row
+
+    with open(sheet_path, newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
-        return list(reader.fieldnames or []), list(reader)
+        return list(reader.fieldnames or []), [strip_csv_guard_row(row) for row in reader]
 
 
 def _undecided(rows: list[dict]) -> list[dict]:
@@ -786,8 +787,14 @@ def _yes_no(value) -> str:
 
 def comments_in(rows: list[dict]) -> list[tuple[str, str]]:
     """(question id, comment) for every row a reviewer wrote a comment on."""
-    return [(r.get("id", ""), (r.get(COMMENT_COLUMN) or "").strip())
-            for r in rows if (r.get(COMMENT_COLUMN) or "").strip()]
+    from .csv_safe import strip_csv_guard
+
+    out: list[tuple[str, str]] = []
+    for row in rows:
+        comment = strip_csv_guard(row.get(COMMENT_COLUMN) or "").strip()
+        if comment:
+            out.append((strip_csv_guard(row.get("id", "")), comment))
+    return out
 
 
 def harvest_prompt(comments: list[tuple[str, str]]) -> str:

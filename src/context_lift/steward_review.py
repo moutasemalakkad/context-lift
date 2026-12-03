@@ -28,8 +28,10 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal
 import csv
 import difflib
+import hashlib
 import html
 import json
 import os
@@ -38,6 +40,7 @@ import re
 import tempfile
 from typing import Any, Iterable, Sequence
 
+from .csv_safe import csv_safe_row, strip_csv_guard_row
 from .review import (
     COMMENT_COLUMN,
     GATE_SOURCE,
@@ -396,6 +399,300 @@ def _strip_table_alias(expr: str) -> str:
     return cleaned
 
 
+def _find_matching_paren(text: str, open_idx: int) -> int:
+    """Return index of the closing ')' matching `text[open_idx] == '('`, or -1."""
+    depth = 0
+    in_single = False
+    in_double = False
+    in_backtick = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _unwrap_outer_parens(text: str) -> str:
+    """Strip balanced outermost parentheses around `text`."""
+    out = text.strip()
+    while out.startswith("(") and out.endswith(")"):
+        close_idx = _find_matching_paren(out, 0)
+        if close_idx == len(out) - 1:
+            out = out[1:-1].strip()
+        else:
+            break
+    return out
+
+
+def _extract_func_args(text: str, func_name: str) -> list[str] | None:
+    """If `text` is a single call `func_name(arg1, arg2, ...)`, return top-level args."""
+    cleaned = _unwrap_outer_parens(text)
+    m = re.match(rf"^{re.escape(func_name)}\s*\(", cleaned, re.I)
+    if not m:
+        return None
+    open_idx = m.end() - 1
+    close_idx = _find_matching_paren(cleaned, open_idx)
+    if close_idx != len(cleaned) - 1:
+        return None
+    inner = cleaned[open_idx + 1 : close_idx].strip()
+    return _split_top_level(inner, ",")
+
+
+def _unwrap_formatting_wrappers(text: str) -> str:
+    """Peel outer ROUND/COALESCE/IFNULL/CAST wrappers and balanced parens."""
+    cur = _unwrap_outer_parens(text)
+    while True:
+        prev = cur
+        for fn in ("ROUND", "COALESCE", "IFNULL", "NULLIF"):
+            args = _extract_func_args(cur, fn)
+            if args and args[0].strip():
+                cur = _unwrap_outer_parens(args[0])
+                break
+        else:
+            cast_args = _extract_func_args(cur, "CAST")
+            if cast_args and len(cast_args) == 1:
+                m_as = re.search(
+                    r"\s+AS\s+[A-Za-z_]\w*(?:\s*\([^()]*\))?\s*$",
+                    cast_args[0],
+                    re.I,
+                )
+                if m_as:
+                    cur = _unwrap_outer_parens(cast_args[0][: m_as.start()])
+        if cur == prev:
+            break
+    return cur
+
+
+def _strip_scale_factor(expr: str) -> tuple[str, bool]:
+    """Strip outer `* 100(.0)` / `100(.0) *` (pct=True) or `* 1.0` / `1.0 *`."""
+    cur = expr.strip()
+    is_pct = False
+    while True:
+        prev = cur
+        m_lead_pct = re.match(r"^100(?:\.0+)?\s*\*\s*(.+)$", cur, re.S)
+        if m_lead_pct:
+            cur = _unwrap_outer_parens(m_lead_pct.group(1))
+            is_pct = True
+            continue
+        m_trail_pct = re.match(r"^(.+?)\s*\*\s*100(?:\.0+)?$", cur, re.S)
+        if m_trail_pct:
+            cur = _unwrap_outer_parens(m_trail_pct.group(1))
+            is_pct = True
+            continue
+        m_lead_one = re.match(r"^1(?:\.0+)\s*\*\s*(.+)$", cur, re.S)
+        if m_lead_one:
+            cur = _unwrap_outer_parens(m_lead_one.group(1))
+            continue
+        m_trail_one = re.match(r"^(.+?)\s*\*\s*1(?:\.0+)$", cur, re.S)
+        if m_trail_one:
+            cur = _unwrap_outer_parens(m_trail_one.group(1))
+            continue
+        if cur == prev:
+            break
+    return cur, is_pct
+
+
+def _find_top_level_slash(text: str) -> int:
+    """Return index of first top-level '/' operator outside quotes and parens, or -1."""
+    depth = 0
+    in_single = False
+    in_double = False
+    in_backtick = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch == "/":
+            return i
+        i += 1
+    return -1
+
+
+def _extract_ratio_parts(expr: str) -> tuple[str, str, bool] | None:
+    """Extract (numerator, denominator, is_percentage) for SAFE_DIVIDE or `/` ratios."""
+    core = _unwrap_formatting_wrappers(expr)
+    is_pct = False
+
+    # Case 1: top-level `/` (handles `100.0 * (SUM(...) - SUM(...)) / COUNT(*)`)
+    slash_idx = _find_top_level_slash(core)
+    if slash_idx > 0:
+        raw_num = core[:slash_idx].strip()
+        raw_den = core[slash_idx + 1 :].strip()
+        raw_num, num_pct = _strip_scale_factor(raw_num)
+        raw_den, den_pct = _strip_scale_factor(raw_den)
+        is_pct = num_pct or den_pct
+        num = _clean_ident(_unwrap_formatting_wrappers(raw_num))
+        den = _clean_ident(_unwrap_formatting_wrappers(raw_den))
+        if num and den and not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", den):
+            return num, den, is_pct
+
+    # Case 2: scaled wrapper around SAFE_DIVIDE or parenthesized ratio
+    unscaled, scale_pct = _strip_scale_factor(core)
+    is_pct = is_pct or scale_pct
+    unwrapped = _unwrap_formatting_wrappers(unscaled)
+
+    safe_args = _extract_func_args(unwrapped, "SAFE_DIVIDE")
+    if safe_args and len(safe_args) >= 2:
+        raw_num, num_pct = _strip_scale_factor(safe_args[0])
+        raw_den, den_pct = _strip_scale_factor(safe_args[1])
+        num = _clean_ident(_unwrap_formatting_wrappers(raw_num))
+        den = _clean_ident(_unwrap_formatting_wrappers(raw_den))
+        if num and den:
+            return num, den, is_pct or num_pct or den_pct
+
+    if unwrapped != core:
+        nested_slash = _find_top_level_slash(unwrapped)
+        if nested_slash > 0:
+            raw_num, num_pct = _strip_scale_factor(unwrapped[:nested_slash].strip())
+            raw_den, den_pct = _strip_scale_factor(unwrapped[nested_slash + 1 :].strip())
+            num = _clean_ident(_unwrap_formatting_wrappers(raw_num))
+            den = _clean_ident(_unwrap_formatting_wrappers(raw_den))
+            if num and den and not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", den):
+                return num, den, is_pct or num_pct or den_pct
+
+    return None
+
+
+_AGG_FUNC_HEAD = re.compile(r"\b(COUNT|SUM|AVG|MIN|MAX)\s*\(", re.I)
+_AGG_LABELS = {
+    "COUNT": "Count",
+    "SUM": "Sum",
+    "AVG": "Average",
+    "MIN": "Minimum",
+    "MAX": "Maximum",
+}
+
+
+def _find_first_agg(expr: str) -> tuple[str, str] | None:
+    """Find the leftmost aggregate function call using paren-aware matching."""
+    m = _AGG_FUNC_HEAD.search(expr)
+    if not m:
+        return None
+    fn = m.group(1).upper()
+    open_idx = m.end() - 1
+    close_idx = _find_matching_paren(expr, open_idx)
+    if close_idx < 0:
+        return None
+    inner = expr[open_idx + 1 : close_idx].strip()
+    if fn == "COUNT" and re.match(r"^DISTINCT\b", inner, re.I):
+        inner_clean = re.sub(r"^DISTINCT\s+", "", inner, count=1, flags=re.I).strip()
+        return "Distinct count", _strip_table_alias(inner_clean)
+    return _AGG_LABELS[fn], _strip_table_alias(inner)
+
+
+def _extract_cte_bodies(clean_sql: str, _depth: int = 0) -> list[tuple[str, str]]:
+    """Extract ordered (cte_name, cte_body_sql) pairs from a leading WITH clause."""
+    if _depth > 8:
+        return []
+    text = clean_sql.lstrip()
+    m_with = re.match(r"^WITH\b(?:\s+RECURSIVE\b)?", text, re.I)
+    if not m_with:
+        return []
+    pos = m_with.end()
+    n = len(text)
+    ctes: list[tuple[str, str]] = []
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        m_name = re.match(r"^[`\"]?([A-Za-z_]\w*)[`\"]?", text[pos:])
+        if not m_name:
+            break
+        cte_name = m_name.group(1)
+        pos += m_name.end()
+        while pos < n and text[pos].isspace():
+            pos += 1
+        # Optional column list: WITH cte (col1, col2) AS (...)
+        if pos < n and text[pos] == "(":
+            col_close = _find_matching_paren(text, pos)
+            if col_close < 0:
+                break
+            pos = col_close + 1
+            while pos < n and text[pos].isspace():
+                pos += 1
+        m_as = re.match(r"^AS\b(?:\s+(?:NOT\s+)?MATERIALIZED\b)?", text[pos:], re.I)
+        if not m_as:
+            break
+        pos += m_as.end()
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos >= n or text[pos] != "(":
+            break
+        close_idx = _find_matching_paren(text, pos)
+        if close_idx < 0:
+            break
+        body = text[pos + 1 : close_idx].strip()
+        if body:
+            ctes.extend(_extract_cte_bodies(body, _depth + 1))
+            ctes.append((cte_name, body))
+        pos = close_idx + 1
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == ",":
+            pos += 1
+            continue
+        break
+    return ctes
+
+
 def _extract_clauses(clean_sql: str) -> dict[str, str]:
     """Extract outermost SELECT, FROM, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT."""
     clauses_order = (
@@ -425,23 +722,24 @@ def _describe_metric_expr(expr: str) -> str:
         alias = m_alias.group(1)
         core = expr[: m_alias.start()].strip()
 
-    m_ratio = _RATIO_PATTERN.search(core)
-    if m_ratio:
-        if m_ratio.group(1) and m_ratio.group(2):
-            desc = f"Ratio of {_clean_ident(m_ratio.group(1))} to {_clean_ident(m_ratio.group(2))}"
-        else:
-            desc = f"Ratio of {_clean_ident(m_ratio.group(3))} to {_clean_ident(m_ratio.group(4))}"
+    ratio = _extract_ratio_parts(core)
+    if ratio:
+        num, den, is_pct = ratio
+        desc = f"Ratio of {num} to {den}"
+        if is_pct and alias:
+            return f"{desc} (percentage, as {alias})"
+        if is_pct:
+            return f"{desc} (percentage)"
         return f"{desc} (as {alias})" if alias else desc
 
-    for label, pat in _AGG_PATTERNS:
-        m = pat.search(core)
-        if m:
-            inner = _strip_table_alias(m.group(1))
-            if inner == "*":
-                desc = "Count of rows" if label == "Count" else f"{label} of rows"
-            else:
-                desc = f"{label} of {inner}"
-            return f"{desc} (as {alias})" if alias else desc
+    agg = _find_first_agg(core)
+    if agg:
+        label, inner = agg
+        if inner == "*":
+            desc = "Count of rows" if label == "Count" else f"{label} of rows"
+        else:
+            desc = f"{label} of {inner}"
+        return f"{desc} (as {alias})" if alias else desc
 
     cleaned = _strip_table_alias(core)
     return f"{cleaned} (as {alias})" if alias and alias.lower() != cleaned.lower() else cleaned
@@ -529,6 +827,32 @@ def _classify_predicate(pred: str) -> tuple[str, str]:
     return "inclusion", _clean_ident(text)
 
 
+def _expr_is_agg_or_ratio(item: str) -> bool:
+    core = _ALIAS_TAIL.sub("", item).strip()
+    return bool(_extract_ratio_parts(core) or _find_first_agg(core))
+
+
+def _collect_predicates(
+    clause_map: dict[str, str],
+    inclusions: list[str],
+    exclusions: list[str],
+) -> None:
+    for clause_name in ("WHERE", "HAVING"):
+        body = clause_map.get(clause_name, "")
+        if not body:
+            continue
+        for pred in _split_top_level_and(body):
+            kind, desc = _classify_predicate(pred)
+            if clause_name == "HAVING":
+                desc = f"group filter: {desc}"
+            if kind == "exclusion":
+                if desc not in exclusions:
+                    exclusions.append(desc)
+            else:
+                if desc not in inclusions:
+                    inclusions.append(desc)
+
+
 def summarize_sql_contract(
     sql: str,
     question: str = "",
@@ -540,8 +864,14 @@ def summarize_sql_contract(
     if comment and comment.strip():
         notes_list.append(comment.strip())
 
+    # Extract CTE bodies so tables, WHERE/HAVING filters, GROUP BY grain, and
+    # aggregated CTE expressions are preserved instead of lost behind the outer SELECT.
+    cte_bodies = _extract_cte_bodies(clean_sql)
+    ctes = {name.lower() for name, _ in cte_bodies} | {
+        m.group(1).lower() for m in _CTE_HEAD.finditer(clean_sql)
+    }
+
     # Sources (real tables, excluding CTE aliases)
-    ctes = {m.group(1).lower() for m in _CTE_HEAD.finditer(clean_sql)}
     sources: list[str] = []
     for m in _TABLE_REF.finditer(clean_sql):
         raw = m.group(1).strip("`\"'[]")
@@ -552,6 +882,21 @@ def summarize_sql_contract(
         if key not in sources:
             sources.append(key)
 
+    cte_clauses_list: list[tuple[str, dict[str, str]]] = [
+        (name, _extract_clauses(body)) for name, body in cte_bodies
+    ]
+    cte_agg_by_alias: dict[str, str] = {}
+    cte_has_agg = False
+    for _cte_name, cte_clauses in cte_clauses_list:
+        cte_select = cte_clauses.get("SELECT", "")
+        cte_select = re.sub(r"^DISTINCT\s+", "", cte_select, count=1, flags=re.I)
+        for c_item in (_split_top_level(cte_select, ",") if cte_select else []):
+            if _expr_is_agg_or_ratio(c_item):
+                cte_has_agg = True
+                m_alias = _ALIAS_TAIL.search(c_item)
+                if m_alias:
+                    cte_agg_by_alias[m_alias.group(1).lower()] = c_item
+
     clauses = _extract_clauses(clean_sql)
     select_body = clauses.get("SELECT", "")
     distinct_prefix = False
@@ -560,26 +905,49 @@ def summarize_sql_contract(
         select_body = re.sub(r"^DISTINCT\s+", "", select_body, count=1, flags=re.I)
 
     select_items = _split_top_level(select_body, ",") if select_body else []
+    # When outer SELECT is `SELECT *` over a CTE, surface the final CTE's columns
+    if len(select_items) == 1 and select_items[0].strip() == "*" and cte_clauses_list:
+        last_cte_sel = cte_clauses_list[-1][1].get("SELECT", "")
+        last_cte_sel = re.sub(r"^DISTINCT\s+", "", last_cte_sel, count=1, flags=re.I)
+        if last_cte_sel:
+            select_items = _split_top_level(last_cte_sel, ",")
+
     group_items = (
         [_strip_table_alias(g) for g in _split_top_level(clauses["GROUP BY"], ",")]
         if clauses.get("GROUP BY") else []
     )
+    outer_has_direct_agg = any(_expr_is_agg_or_ratio(item) for item in select_items)
+    # Inherit GROUP BY grain from the last aggregating CTE when outer SELECT
+    # projects/orders CTE output without its own GROUP BY or new aggregation.
+    if not group_items and not outer_has_direct_agg:
+        for _cte_name, cte_clauses in reversed(cte_clauses_list):
+            if cte_clauses.get("GROUP BY"):
+                group_items = [
+                    _strip_table_alias(g)
+                    for g in _split_top_level(cte_clauses["GROUP BY"], ",")
+                ]
+                break
     group_lower = {g.lower() for g in group_items}
 
     metrics: list[str] = []
     has_agg = False
     for item in select_items:
-        is_agg = bool(
-            _RATIO_PATTERN.search(item)
-            or any(pat.search(item) for _, pat in _AGG_PATTERNS)
-        )
+        is_agg = _expr_is_agg_or_ratio(item)
         if is_agg:
             has_agg = True
             metrics.append(_describe_metric_expr(item))
         else:
-            # Skip bare grouping keys from metric list if aggregations exist
             bare = _strip_table_alias(_ALIAS_TAIL.sub("", item).strip())
-            if bare.lower() not in group_lower:
+            cte_expr = cte_agg_by_alias.get(bare.lower())
+            if cte_expr is not None:
+                has_agg = True
+                m_outer_alias = _ALIAS_TAIL.search(item)
+                if m_outer_alias:
+                    resolved = _ALIAS_TAIL.sub("", cte_expr).strip() + f" AS {m_outer_alias.group(1)}"
+                else:
+                    resolved = cte_expr
+                metrics.append(_describe_metric_expr(resolved))
+            elif bare.lower() not in group_lower:
                 metrics.append(_describe_metric_expr(item))
     if not metrics and select_items:
         metrics = [_describe_metric_expr(item) for item in select_items]
@@ -588,22 +956,13 @@ def summarize_sql_contract(
 
     inclusions: list[str] = []
     exclusions: list[str] = []
-    for clause_name in ("WHERE", "HAVING"):
-        body = clauses.get(clause_name, "")
-        if not body:
-            continue
-        for pred in _split_top_level_and(body):
-            kind, desc = _classify_predicate(pred)
-            if clause_name == "HAVING":
-                desc = f"group filter: {desc}"
-            if kind == "exclusion":
-                exclusions.append(desc)
-            else:
-                inclusions.append(desc)
+    for _cte_name, cte_clauses in cte_clauses_list:
+        _collect_predicates(cte_clauses, inclusions, exclusions)
+    _collect_predicates(clauses, inclusions, exclusions)
 
     if group_items:
         grain = tuple(group_items)
-    elif has_agg:
+    elif has_agg or cte_has_agg:
         grain = ("overall summary (single row)",)
     else:
         grain = ("row-level records",)
@@ -665,10 +1024,13 @@ _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
+_DECIMAL_STR_RE = re.compile(r"^[+-]?\d+\.\d+(?:[eE][+-]?\d+)?$")
 _PHONE_RE = re.compile(
     r"(?<!\w)(?:\+?\d{1,3}[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]\d{3}[\s.\-]\d{4}(?!\w)"
 )
-_LONG_DIGITS_RE = re.compile(r"\b\d{10,}\b")
+# Anchor away from decimal fractions (`7712484.1234567890123`) so unrounded
+# dollar and NPS floats are never mangled into `7712484.[REDACTED_ID]`.
+_LONG_DIGITS_RE = re.compile(r"(?<!\.)\b\d{10,}\b(?!\.\d)")
 _CARD_LIKE_RE = re.compile(r"\b(?:\d{4}[\s\-]){3}\d{4}\b")
 
 _PII_COL_EXACT = frozenset({
@@ -715,13 +1077,16 @@ def _mask_cell_value(col_name: str, value: Any) -> str:
         return col_tag
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (float, Decimal)):
+        return str(value)
     if isinstance(value, int):
         if abs(value) >= 10**9:
             return "[REDACTED_ID]"
         return str(value)
     text = str(value)
-    if _ISO_DATE_RE.match(text.strip()):
-        return text.strip()
+    stripped = text.strip()
+    if _ISO_DATE_RE.match(stripped) or _DECIMAL_STR_RE.match(stripped):
+        return stripped
     masked = _EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     masked = _UUID_RE.sub("[REDACTED_ID]", masked)
     masked = _SSN_RE.sub("[REDACTED_SSN]", masked)
@@ -759,8 +1124,26 @@ def _load_candidates(
 ) -> list[dict[str, str]]:
     if isinstance(candidates, (str, pathlib.Path)):
         with open(candidates, newline="", encoding="utf-8") as handle:
-            return [dict(row) for row in csv.DictReader(handle)]
+            return [strip_csv_guard_row(dict(row)) for row in csv.DictReader(handle)]
     return [{str(k): ("" if v is None else str(v)) for k, v in row.items()} for row in candidates]
+
+
+def row_domains(row: dict[str, Any]) -> tuple[str, ...]:
+    """Extract normalized domain/tag labels from candidate metadata columns."""
+    seen: dict[str, str] = {}
+    for col in ("domain", "domains", "domain_tags", "tags"):
+        raw = row.get(col)
+        if not raw:
+            continue
+        items = raw if isinstance(raw, (list, tuple)) else re.split(r"[,;|]", str(raw))
+        for item in items:
+            cleaned = str(item).strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key not in seen:
+                seen[key] = cleaned
+    return tuple(seen.values())
 
 
 def _ai_precheck_info(row: dict[str, str]) -> tuple[str, str]:
@@ -869,13 +1252,23 @@ def _render_card(
 
     preview_html = _render_preview_table(preview_rows) if preview_rows else ""
     table_badge = f"<span class=\"pill pill-table\">{_e(table)}</span>" if table else ""
+    domains = row_domains(row)
+    domain_badges = "".join(
+        f"<span class=\"pill pill-domain\">{_e(d)}</span>" for d in domains
+    )
+    domain_attr = (
+        f" data-domains=\"{_e(','.join(d.lower() for d in domains))}\""
+        if domains else ""
+    )
+    note_req_cls = " note-required" if preselected == "wrong_definition" else ""
 
     return (
-        f"<article class=\"card\" data-candidate-id=\"{_e(cid)}\">\n"
+        f"<article class=\"card{note_req_cls}\" data-candidate-id=\"{_e(cid)}\"{domain_attr}>\n"
         f"  <div class=\"card-head\">\n"
         f"    <div class=\"card-meta\">\n"
         f"      <span class=\"pill pill-id\">{_e(cid)}</span>\n"
         f"      {table_badge}\n"
+        f"      {domain_badges}\n"
         f"    </div>\n"
         f"    <div class=\"status-badges\">\n"
         f"      <span class=\"badge {ai_cls}\" data-role=\"ai-precheck\">{_e(ai_label)}</span>\n"
@@ -901,10 +1294,11 @@ def _render_card(
         f"      {_radio('not_a_question', 'Not a business question')}\n"
         f"    </div>\n"
         f"    <label class=\"note-label\">\n"
-        f"      <span>Business note (captured for context rules when definition is wrong)</span>\n"
+        f"      <span>Business note <span class=\"note-hint\">(required when Wrong definition is selected)</span></span>\n"
         f"      <textarea class=\"business-note\" rows=\"2\" "
         f"placeholder=\"Explain the correct metric, filter, or grain in plain business terms\">{_e(existing_comment)}</textarea>\n"
         f"    </label>\n"
+        f"    <div class=\"note-error\" role=\"alert\"></div>\n"
         f"  </fieldset>\n"
         f"</article>"
     )
@@ -922,9 +1316,11 @@ _STEWARD_CSS = """
   --ai-bg: #eef2ff;
   --ai-ink: #3730a3;
   --pending-bg: #fef3c7;
-  --pending-ink: #92400e;
+  --pending-ink: #78350f;
   --verified-bg: #dcfce7;
   --verified-ink: #166534;
+  --error-ink: #b91c1c;
+  --error-bg: #fef2f2;
 }
 * { box-sizing: border-box; }
 body {
@@ -942,7 +1338,8 @@ header.topbar {
   padding: 20px;
   margin-bottom: 20px;
 }
-header.topbar h1 { margin: 0 0 6px; font-size: 1.45rem; }
+.title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 6px; }
+header.topbar h1 { margin: 0; font-size: 1.45rem; }
 header.topbar p.subtitle { margin: 0 0 16px; color: var(--muted); font-size: 0.95rem; }
 .toolbar {
   display: flex;
@@ -951,13 +1348,17 @@ header.topbar p.subtitle { margin: 0 0 16px; color: var(--muted); font-size: 0.9
   align-items: flex-end;
 }
 .toolbar label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
-.toolbar input[type="text"] {
+.toolbar input[type="text"],
+.toolbar select {
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 6px;
   font-size: 0.95rem;
-  min-width: 240px;
+  background: #ffffff;
+  color: var(--ink);
 }
+.toolbar input[type="text"] { min-width: 240px; }
+.toolbar select { min-width: 170px; }
 button.export-btn {
   background: var(--accent);
   color: #ffffff;
@@ -969,11 +1370,47 @@ button.export-btn {
   cursor: pointer;
 }
 button.export-btn:hover { opacity: 0.92; }
+button.secondary-btn {
+  background: #f1f5f9;
+  color: #1e293b;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.secondary-btn:hover { background: #e2e8f0; }
+button.warn-confirm-btn {
+  background: #92400e;
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 7px 14px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.warn-confirm-btn:hover { opacity: 0.92; }
 .progress { font-size: 0.9rem; color: var(--muted); margin-left: auto; }
-.export-status { margin-top: 10px; font-size: 0.9rem; color: var(--muted); }
+.autosave-status { margin-top: 8px; font-size: 0.82rem; color: var(--muted); min-height: 1.2em; }
+.export-status { margin-top: 8px; font-size: 0.9rem; color: var(--muted); }
+.export-status.is-error { color: var(--error-ink); font-weight: 600; }
+.warning-banner {
+  margin-top: 12px;
+  background: var(--pending-bg);
+  color: var(--pending-ink);
+  border: 1px solid #d97706;
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-size: 0.9rem;
+}
+.warning-banner[hidden] { display: none; }
+.warning-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .noscript-box {
-  background: #fffbeb;
-  border: 1px solid #f59e0b;
+  background: var(--pending-bg);
+  color: var(--pending-ink);
+  border: 1px solid #d97706;
   border-radius: 8px;
   padding: 12px 16px;
   margin-bottom: 16px;
@@ -986,6 +1423,7 @@ button.export-btn:hover { opacity: 0.92; }
   padding: 18px 20px;
   margin-bottom: 16px;
 }
+.card.missing-note { border-color: var(--error-ink); }
 .card-head {
   display: flex;
   flex-wrap: wrap;
@@ -1003,6 +1441,9 @@ button.export-btn:hover { opacity: 0.92; }
 }
 .pill-id { background: #e2e8f0; color: #1e293b; font-family: ui-monospace, Menlo, monospace; }
 .pill-table { background: #f1f5f9; color: #334155; font-family: ui-monospace, Menlo, monospace; }
+.pill-domain { background: #e0f2fe; color: #075985; }
+.pill-domain-active { background: var(--pending-bg); color: var(--pending-ink); }
+.pill-amber { background: var(--pending-bg); color: var(--pending-ink); }
 .ai-draft { background: var(--ai-bg); color: var(--ai-ink); border: 1px solid #c7d2fe; }
 .ai-none { background: #f1f5f9; color: var(--muted); }
 .human-pending { background: var(--pending-bg); color: var(--pending-ink); }
@@ -1060,6 +1501,7 @@ fieldset.decision-box legend { font-size: 0.82rem; font-weight: 700; color: var(
 .choices { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-bottom: 10px; }
 label.choice { display: flex; align-items: center; gap: 6px; font-size: 0.92rem; cursor: pointer; }
 .note-label { display: flex; flex-direction: column; gap: 4px; font-size: 0.84rem; color: var(--muted); }
+.card.note-required .note-hint { color: var(--pending-ink); font-weight: 700; }
 textarea.business-note {
   width: 100%;
   padding: 8px 10px;
@@ -1068,6 +1510,18 @@ textarea.business-note {
   font-family: inherit;
   font-size: 0.92rem;
 }
+.card.missing-note textarea.business-note {
+  border-color: var(--error-ink);
+  background: var(--error-bg);
+}
+.note-error {
+  display: none;
+  margin-top: 6px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--error-ink);
+}
+.card.missing-note .note-error { display: block; }
 #fallback-json {
   width: 100%;
   margin-top: 10px;
@@ -1079,11 +1533,20 @@ textarea.business-note {
 
 _STEWARD_JS = """
 (function () {
-  var cards = Array.prototype.slice.call(document.querySelectorAll('.card'));
+  var packRoot = document.getElementById('steward-pack');
+  var storageKey = (packRoot && packRoot.getAttribute('data-pack-id')) || 'contextlift_steward_pack_default';
+  var cards = Array.prototype.slice.call(document.querySelectorAll('.card[data-candidate-id]'));
   var reviewerInput = document.getElementById('human-verified-by');
+  var domainSelect = document.getElementById('domain-filter-select');
   var progressEl = document.getElementById('progress-count');
+  var autosaveEl = document.getElementById('autosave-status');
   var statusEl = document.getElementById('export-status');
   var exportBtn = document.getElementById('export-decisions');
+  var clearDraftBtn = document.getElementById('clear-draft');
+  var partialBanner = document.getElementById('partial-export-warning');
+  var partialText = document.getElementById('partial-warning-text');
+  var confirmPartialBtn = document.getElementById('confirm-partial-export');
+  var cancelPartialBtn = document.getElementById('cancel-partial-export');
   var fallbackArea = document.getElementById('fallback-json');
 
   function selectedDecision(card) {
@@ -1091,72 +1554,342 @@ _STEWARD_JS = """
     return checked ? checked.value : '';
   }
 
-  function updateProgress() {
+  function setStatus(text, isError) {
+    if (!statusEl) return;
+    statusEl.textContent = text || '';
+    if (isError) {
+      statusEl.classList.add('is-error');
+    } else {
+      statusEl.classList.remove('is-error');
+    }
+  }
+
+  function setAutosave(text) {
+    if (autosaveEl) {
+      autosaveEl.textContent = text || '';
+    }
+  }
+
+  function hidePartialWarning() {
+    if (partialBanner) {
+      partialBanner.hidden = true;
+    }
+  }
+
+  function syncCardValidation(card, showMissingError) {
+    var dec = selectedDecision(card);
+    var noteEl = card.querySelector('.business-note');
+    var errEl = card.querySelector('.note-error');
+    var noteVal = (noteEl && noteEl.value || '').trim();
+    if (dec === 'wrong_definition') {
+      card.classList.add('note-required');
+      if (noteEl) noteEl.required = true;
+    } else {
+      card.classList.remove('note-required');
+      if (noteEl) noteEl.required = false;
+    }
+    if (dec === 'wrong_definition' && !noteVal && showMissingError) {
+      card.classList.add('missing-note');
+      if (errEl) {
+        errEl.textContent = 'Business note is required when Wrong definition is selected.';
+      }
+      return false;
+    }
+    if (dec !== 'wrong_definition' || noteVal) {
+      card.classList.remove('missing-note');
+      if (errEl) errEl.textContent = '';
+    }
+    return true;
+  }
+
+  var initialState = {
+    reviewer: (reviewerInput && reviewerInput.value) || '',
+    items: {}
+  };
+  cards.forEach(function (card) {
+    var cid = card.getAttribute('data-candidate-id') || '';
+    var noteEl = card.querySelector('.business-note');
+    initialState.items[cid] = {
+      decision: selectedDecision(card),
+      note: (noteEl && noteEl.value) || ''
+    };
+  });
+
+  function applyDomainFilter() {
+    var wanted = domainSelect ? (domainSelect.value || '').trim().toLowerCase() : '';
+    var visible = 0;
+    cards.forEach(function (card) {
+      if (!wanted) {
+        card.hidden = false;
+        card.style.display = '';
+        visible += 1;
+        return;
+      }
+      var raw = (card.getAttribute('data-domains') || '').toLowerCase();
+      var list = raw ? raw.split(',') : [];
+      var match = list.indexOf(wanted) !== -1;
+      card.hidden = !match;
+      card.style.display = match ? '' : 'none';
+      if (match) visible += 1;
+    });
+    updateProgress(visible, wanted);
+  }
+
+  function updateProgress(visibleCount, activeDomain) {
     var done = 0;
     cards.forEach(function (card) {
       if (selectedDecision(card)) done += 1;
     });
     if (progressEl) {
-      progressEl.textContent = done + ' of ' + cards.length + ' decided';
+      var text = done + ' of ' + cards.length + ' decided';
+      if (activeDomain && typeof visibleCount === 'number') {
+        text += ' (showing ' + visibleCount + ' in ' + activeDomain + ')';
+      }
+      progressEl.textContent = text;
     }
   }
 
+  function saveDraft() {
+    var snapshot = {
+      reviewer: (reviewerInput && reviewerInput.value) || '',
+      items: {},
+      saved_at: new Date().toISOString()
+    };
+    cards.forEach(function (card) {
+      var cid = card.getAttribute('data-candidate-id') || '';
+      var noteEl = card.querySelector('.business-note');
+      snapshot.items[cid] = {
+        decision: selectedDecision(card),
+        note: (noteEl && noteEl.value) || ''
+      };
+    });
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(snapshot));
+      setAutosave('Draft saved locally in this browser.');
+    } catch (e) {
+      // Storage unavailable (private mode or locked file:// origin); continue safely.
+    }
+  }
+
+  function applyState(state) {
+    if (!state || typeof state !== 'object') return;
+    if (reviewerInput && typeof state.reviewer === 'string') {
+      reviewerInput.value = state.reviewer;
+    }
+    var items = state.items || {};
+    cards.forEach(function (card) {
+      var cid = card.getAttribute('data-candidate-id') || '';
+      var entry = items[cid];
+      var radios = card.querySelectorAll('input[type="radio"]');
+      var noteEl = card.querySelector('.business-note');
+      var targetDec = entry && typeof entry.decision === 'string' ? entry.decision : '';
+      Array.prototype.forEach.call(radios, function (radio) {
+        radio.checked = radio.value === targetDec;
+      });
+      if (noteEl && entry && typeof entry.note === 'string') {
+        noteEl.value = entry.note;
+      }
+      syncCardValidation(card, false);
+    });
+  }
+
+  function restoreDraft() {
+    try {
+      var raw = window.localStorage.getItem(storageKey);
+      if (!raw) return;
+      var parsed = JSON.parse(raw);
+      applyState(parsed);
+      setAutosave('Restored locally saved draft from this browser.');
+    } catch (e) {
+      // Ignore corrupt or unavailable localStorage gracefully.
+    }
+  }
+
+  function collectValidatedPayload() {
+    var reviewer = (reviewerInput && reviewerInput.value || '').trim();
+    if (!reviewer) {
+      setStatus('Enter your name in Reviewed by (human_verified_by) before exporting.', true);
+      if (reviewerInput) reviewerInput.focus();
+      return null;
+    }
+    var decisions = [];
+    var undecidedIds = [];
+    var missingNoteCards = [];
+    cards.forEach(function (card) {
+      var cid = card.getAttribute('data-candidate-id') || '';
+      var dec = selectedDecision(card);
+      if (!dec) {
+        undecidedIds.push(cid);
+        syncCardValidation(card, false);
+        return;
+      }
+      var noteEl = card.querySelector('.business-note');
+      var noteVal = (noteEl && noteEl.value || '').trim();
+      if (dec === 'wrong_definition' && !noteVal) {
+        syncCardValidation(card, true);
+        missingNoteCards.push(card);
+        return;
+      }
+      syncCardValidation(card, false);
+      decisions.push({
+        id: cid,
+        decision: dec,
+        business_note: noteVal,
+        human_verified_by: reviewer
+      });
+    });
+    if (missingNoteCards.length > 0) {
+      var missingIds = missingNoteCards.map(function (c) {
+        return c.getAttribute('data-candidate-id') || '';
+      });
+      setStatus(
+        'Cannot export: add a business note for ' + missingNoteCards.length +
+        ' Wrong definition item(s): ' + missingIds.join(', ') + '.',
+        true
+      );
+      if (domainSelect && domainSelect.value) {
+        domainSelect.value = '';
+        applyDomainFilter();
+      }
+      var firstNote = missingNoteCards[0].querySelector('.business-note');
+      if (firstNote) {
+        firstNote.focus();
+        if (typeof firstNote.scrollIntoView === 'function') {
+          firstNote.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+      return null;
+    }
+    if (decisions.length === 0) {
+      setStatus('Select at least one decision before exporting.', true);
+      return null;
+    }
+    return {
+      reviewer: reviewer,
+      decisions: decisions,
+      undecidedIds: undecidedIds
+    };
+  }
+
+  function performDownload(validated) {
+    hidePartialWarning();
+    var payload = {
+      schema_version: '1',
+      human_verified_by: validated.reviewer,
+      exported_at: new Date().toISOString(),
+      decisions: validated.decisions
+    };
+    var jsonText = JSON.stringify(payload, null, 2);
+    if (fallbackArea) {
+      fallbackArea.value = jsonText;
+      fallbackArea.style.display = 'block';
+    }
+    var remainingNote = validated.undecidedIds.length > 0
+      ? ' (' + validated.undecidedIds.length + ' undecided item(s) omitted).'
+      : '.';
+    try {
+      var blob = new Blob([jsonText], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'decisions.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setStatus('Exported ' + validated.decisions.length + ' decision(s) to decisions.json' + remainingNote, false);
+    } catch (err) {
+      setStatus('Copy the JSON below and save it as decisions.json' + remainingNote, false);
+    }
+  }
+
+  restoreDraft();
+  applyDomainFilter();
+
   cards.forEach(function (card) {
-    card.addEventListener('change', updateProgress);
+    card.addEventListener('change', function () {
+      syncCardValidation(card, false);
+      hidePartialWarning();
+      applyDomainFilter();
+      saveDraft();
+    });
+    var noteEl = card.querySelector('.business-note');
+    if (noteEl) {
+      noteEl.addEventListener('input', function () {
+        syncCardValidation(card, false);
+        saveDraft();
+      });
+    }
   });
-  updateProgress();
+
+  if (reviewerInput) {
+    reviewerInput.addEventListener('input', saveDraft);
+  }
+
+  if (domainSelect) {
+    domainSelect.addEventListener('change', applyDomainFilter);
+  }
+
+  if (clearDraftBtn) {
+    clearDraftBtn.addEventListener('click', function () {
+      try {
+        window.localStorage.removeItem(storageKey);
+      } catch (e) {
+        // Ignore unavailable localStorage.
+      }
+      applyState(initialState);
+      hidePartialWarning();
+      if (fallbackArea) {
+        fallbackArea.value = '';
+        fallbackArea.style.display = 'none';
+      }
+      applyDomainFilter();
+      setStatus('', false);
+      setAutosave('Saved draft cleared.');
+    });
+  }
 
   if (exportBtn) {
     exportBtn.addEventListener('click', function () {
-      var reviewer = (reviewerInput && reviewerInput.value || '').trim();
-      if (!reviewer) {
-        if (statusEl) {
-          statusEl.textContent = 'Enter your name in Reviewed by (human_verified_by) before exporting.';
+      var validated = collectValidatedPayload();
+      if (!validated) return;
+      if (validated.undecidedIds.length > 0) {
+        var previewIds = validated.undecidedIds.slice(0, 5).join(', ');
+        var extra = validated.undecidedIds.length > 5
+          ? ' and ' + (validated.undecidedIds.length - 5) + ' more'
+          : '';
+        if (partialText) {
+          partialText.textContent =
+            'Warning: ' + validated.undecidedIds.length + ' of ' + cards.length +
+            ' item(s) are still undecided (' + previewIds + extra +
+            '). Partial exports leave undecided rows blank in review.csv. ' +
+            'Review the remaining items or confirm a partial export below.';
         }
-        if (reviewerInput) reviewerInput.focus();
+        if (partialBanner) {
+          partialBanner.hidden = false;
+        }
+        setStatus(
+          validated.undecidedIds.length + ' item(s) are still undecided. Confirm partial export above or finish reviewing.',
+          false
+        );
         return;
       }
-      var decisions = [];
-      cards.forEach(function (card) {
-        var dec = selectedDecision(card);
-        if (!dec) return;
-        var noteEl = card.querySelector('.business-note');
-        decisions.push({
-          id: card.getAttribute('data-candidate-id') || '',
-          decision: dec,
-          business_note: (noteEl && noteEl.value || '').trim(),
-          human_verified_by: reviewer
-        });
-      });
-      var payload = {
-        schema_version: '1',
-        human_verified_by: reviewer,
-        exported_at: new Date().toISOString(),
-        decisions: decisions
-      };
-      var jsonText = JSON.stringify(payload, null, 2);
-      if (fallbackArea) {
-        fallbackArea.value = jsonText;
-        fallbackArea.style.display = 'block';
-      }
-      try {
-        var blob = new Blob([jsonText], { type: 'application/json' });
-        var url = URL.createObjectURL(blob);
-        var a = document.createElement('a');
-        a.href = url;
-        a.download = 'decisions.json';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-        if (statusEl) {
-          statusEl.textContent = 'Exported ' + decisions.length + ' decision(s) to decisions.json.';
-        }
-      } catch (err) {
-        if (statusEl) {
-          statusEl.textContent = 'Copy the JSON below and save it as decisions.json.';
-        }
-      }
+      performDownload(validated);
+    });
+  }
+
+  if (confirmPartialBtn) {
+    confirmPartialBtn.addEventListener('click', function () {
+      var validated = collectValidatedPayload();
+      if (!validated) return;
+      performDownload(validated);
+    });
+  }
+
+  if (cancelPartialBtn) {
+    cancelPartialBtn.addEventListener('click', function () {
+      hidePartialWarning();
+      setStatus('Partial export cancelled.', false);
     });
   }
 })();
@@ -1169,6 +1902,7 @@ def render_steward_review_html(
     *,
     title: str = "Business Steward Review Pack",
     previews: dict[str, Sequence[dict[str, Any]]] | None = None,
+    domain: str | None = None,
 ) -> pathlib.Path:
     """Render a self-contained offline HTML review pack for Business Stewards.
 
@@ -1176,8 +1910,32 @@ def render_steward_review_html(
     - Strict CSP and complete HTML escaping on all dynamic strings.
     - SQL is collapsed inside `<details><summary>View SQL</summary>` by default.
     - AI pre-checks are displayed separately from `human_verified_by` sign-off.
+    - Supports optional `--domain` pre-filtering and client-side domain filter UI.
     """
     rows = _load_candidates(candidates)
+    active_domain = (domain or "").strip() or None
+    if active_domain:
+        # When candidate rows carry domain/tag metadata, pre-filter cleanly to the active domain.
+        has_domain_meta = any(row_domains(r) for r in rows)
+        wanted = active_domain.lower()
+        if has_domain_meta:
+            rows = [
+                r for r in rows
+                if any(d.lower() == wanted for d in row_domains(r))
+            ]
+        else:
+            def _table_prefix_match(row: dict[str, str]) -> bool:
+                parts = [
+                    p.strip("`\"'[]").lower()
+                    for p in (row.get("table") or "").split(".")
+                    if p.strip()
+                ]
+                return wanted in parts[:-1] or (len(parts) == 1 and parts[0] == wanted)
+
+            prefix_matched = [r for r in rows if _table_prefix_match(r)]
+            if prefix_matched:
+                rows = prefix_matched
+
     previews = previews or {}
     cards_html = "\n".join(
         _render_card(idx, row, previews.get((row.get("id") or "").strip()))
@@ -1185,6 +1943,50 @@ def render_steward_review_html(
     )
     if not cards_html:
         cards_html = "<div class=\"card\"><p>No candidate questions to review.</p></div>"
+
+    # Build client-side domain filter options whenever candidate domain metadata exists.
+    domain_counts: Counter[str] = Counter()
+    domain_display: dict[str, str] = {}
+    for row in rows:
+        for d in row_domains(row):
+            key = d.lower()
+            domain_counts[key] += 1
+            domain_display.setdefault(key, d)
+    domain_filter_html = ""
+    if domain_display:
+        opts = [f"<option value=\"\">All domains ({len(rows)})</option>"]
+        for key in sorted(domain_display):
+            label = domain_display[key]
+            opts.append(
+                f"<option value=\"{_e(key)}\">{_e(label)} ({domain_counts[key]})</option>"
+            )
+        domain_filter_html = (
+            "<label for=\"domain-filter-select\" class=\"domain-filter\">"
+            "<span>Filter by domain</span>"
+            f"<select id=\"domain-filter-select\" name=\"domain_filter\">{''.join(opts)}</select>"
+            "</label>"
+        )
+
+    active_domain_badge = (
+        f"<span class=\"pill pill-domain-active\" data-active-domain=\"{_e(active_domain)}\">"
+        f"Domain: {_e(active_domain)}</span>"
+        if active_domain else ""
+    )
+
+    pack_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "title": title,
+                "domain": active_domain or "",
+                "items": [
+                    ((r.get("id") or "").strip(), (r.get("question") or "").strip())
+                    for r in rows
+                ],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+    pack_id = f"contextlift_steward_pack_{pack_fingerprint}"
 
     doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1196,17 +1998,30 @@ def render_steward_review_html(
 <style>{_STEWARD_CSS}</style>
 </head>
 <body>
-<div class="page">
+<div class="page" id="steward-pack" data-pack-id="{_e(pack_id)}">
   <header class="topbar">
-    <h1>{_e(title)}</h1>
+    <div class="title-row">
+      <h1>{_e(title)}</h1>
+      {active_domain_badge}
+    </div>
     <p class="subtitle">Review each candidate's plain-English contract and sample output. AI pre-checks are advisory only and never replace human sign-off. Export decisions.json when finished.</p>
     <div class="toolbar">
       <label for="human-verified-by">
         <span>Reviewed by (human_verified_by)</span>
         <input id="human-verified-by" name="human_verified_by" type="text" placeholder="Your name or email handle">
       </label>
+      {domain_filter_html}
       <button id="export-decisions" class="export-btn" type="button">Export decisions.json</button>
+      <button id="clear-draft" class="secondary-btn" type="button">Clear saved draft</button>
       <div id="progress-count" class="progress">0 of {len(rows)} decided</div>
+    </div>
+    <div id="autosave-status" class="autosave-status" aria-live="polite"></div>
+    <div id="partial-export-warning" class="warning-banner" role="alert" hidden>
+      <div id="partial-warning-text"></div>
+      <div class="warning-actions">
+        <button id="confirm-partial-export" class="warn-confirm-btn" type="button">Confirm partial export</button>
+        <button id="cancel-partial-export" class="secondary-btn" type="button">Keep reviewing</button>
+      </div>
     </div>
     <div id="export-status" class="export-status" role="status"></div>
     <textarea id="fallback-json" rows="6" readonly aria-label="Exported decisions JSON"></textarea>
@@ -1245,7 +2060,7 @@ def _atomic_write_csv(
             writer = csv.DictWriter(handle, fieldnames=list(columns))
             writer.writeheader()
             for row in rows:
-                writer.writerow({c: row.get(c, "") for c in columns})
+                writer.writerow(csv_safe_row({c: row.get(c, "") for c in columns}))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
@@ -1275,6 +2090,8 @@ def import_steward_decisions(
     - Records `human_verified_by` (adding the column if absent) and leaves
       `model_keep` / `model_reason` untouched so human-vs-model agreement can
       be measured honestly.
+    - Escapes all written cells with `csv_safe_row` (including `gold_sql`,
+      `comment`, and `human_verified_by`) to block spreadsheet formula injection.
     """
     sheet = pathlib.Path(sheet_path)
     decisions_file = pathlib.Path(decisions_path)
@@ -1293,7 +2110,7 @@ def import_steward_decisions(
     with sheet.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
         columns = list(reader.fieldnames or [])
-        rows = [dict(r) for r in reader]
+        rows = [strip_csv_guard_row(dict(r)) for r in reader]
 
     by_id: dict[str, dict[str, str]] = {
         (row.get("id") or "").strip(): row for row in rows

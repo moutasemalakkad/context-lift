@@ -635,26 +635,172 @@ def _draft_review(args: argparse.Namespace) -> int:
     return 0
 
 
-def _steward_html_beside(sheet_path: str | pathlib.Path) -> pathlib.Path:
+def _domain_tables_from_spec(spec_path: str | pathlib.Path, domain: str) -> set[str]:
+    """Collect table names scoped to `spec/domains/<domain>/` or tagged in root schemas."""
+    root = pathlib.Path(spec_path)
+    tables: set[str] = set()
+    domain_dir = root / "domains" / domain
+    if domain_dir.is_dir():
+        for subdir in ("schema", "authored"):
+            folder = domain_dir / subdir
+            if not folder.is_dir():
+                continue
+            for path in folder.iterdir():
+                if path.suffix.lower() in (".yaml", ".yml", ".json"):
+                    tables.add(path.stem.lower())
+    try:
+        from ..export import read_spec
+        spec = read_spec(root)
+        wanted = domain.strip().lower()
+        for source in (spec.schemas, spec.authored):
+            for name, entry in source.items():
+                if any(str(t).strip().lower() == wanted for t in (entry.tags or [])):
+                    tables.add(name.lower())
+    except (SystemExit, OSError, ValueError):
+        pass
+    return tables
+
+
+def _table_matches_domain_set(table: str, domain_tables: set[str]) -> bool:
+    cleaned = (table or "").strip().strip("`\"'[]").lower()
+    if not cleaned:
+        return False
+    if cleaned in domain_tables:
+        return True
+    tail = cleaned.split(".")[-1]
+    return any(t == tail or t.endswith(f".{tail}") or cleaned.endswith(f".{t}") for t in domain_tables)
+
+
+def _table_has_domain_prefix(table: str, wanted: str) -> bool:
+    parts = [p.strip("`\"'[]").lower() for p in (table or "").split(".") if p.strip()]
+    return wanted in parts[:-1] or (len(parts) == 1 and parts[0] == wanted)
+
+
+def _filter_steward_rows_by_domain(
+    rows: list[dict[str, str]],
+    domain: str | None,
+    spec: str | pathlib.Path | None = None,
+) -> list[dict[str, str]]:
+    """Filter candidate rows to a requested domain using metadata, spec tables,
+    or schema/dataset prefixes while never silently leaking another domain's
+    explicitly tagged rows."""
+    if not domain or not domain.strip():
+        return rows
+    from ..steward_review import row_domains, summarize_sql_contract
+
+    wanted = domain.strip().lower()
+    if any(row_domains(r) for r in rows):
+        return [r for r in rows if any(d.lower() == wanted for d in row_domains(r))]
+
+    if spec:
+        domain_tables = _domain_tables_from_spec(spec, domain.strip())
+        if domain_tables:
+            matched = []
+            for row in rows:
+                table = row.get("table") or ""
+                if _table_matches_domain_set(table, domain_tables):
+                    matched.append(row)
+                    continue
+                contract = summarize_sql_contract(row.get("gold_sql") or "")
+                if any(_table_matches_domain_set(src, domain_tables) for src in contract.sources):
+                    matched.append(row)
+            return matched
+
+    prefix_matched = [r for r in rows if _table_has_domain_prefix(r.get("table") or "", wanted)]
+    if prefix_matched:
+        return prefix_matched
+    return rows
+
+
+def _steward_preview_rows(
+    rows: list[dict[str, str]],
+    db: str,
+    timeout: float | None = None,
+) -> dict[str, list[dict]]:
+    """Execute each candidate's read-only gold_sql safely for masked 5-row previews."""
+    from ..backends_db import executor_dialect
+    from ..executor import DEFAULT_ROW_CAP, DEFAULT_TIMEOUT_SECONDS
+
+    effective_timeout = (
+        None if timeout == 0 else (timeout if timeout is not None else DEFAULT_TIMEOUT_SECONDS)
+    )
+    previews: dict[str, list[dict]] = {}
+    executor = make_executor(
+        db,
+        timeout_seconds=effective_timeout,
+        row_cap=DEFAULT_ROW_CAP,
+    )
+    dialect = executor_dialect(executor)
+    try:
+        for row in rows:
+            cid = (row.get("id") or "").strip()
+            sql = (row.get("gold_sql") or "").strip()
+            if not cid or not sql or not is_read_only(sql, dialect=dialect):
+                continue
+            try:
+                result = executor.execute(sql)
+            except Exception:
+                continue
+            if result.ok and result.rows:
+                previews[cid] = list(result.rows[:5])
+    finally:
+        close = getattr(executor, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+    return previews
+
+
+def _steward_html_beside(
+    sheet_path: str | pathlib.Path,
+    *,
+    db: str | None = None,
+    domain: str | None = None,
+    spec: str | pathlib.Path | None = None,
+    timeout: float | None = None,
+) -> pathlib.Path:
     """Write the Business Steward review pack next to a review sheet: one
     offline HTML file, no script from anywhere else and no network, that a
     steward fills in and downloads as decisions.json."""
+    from ..csv_safe import strip_csv_guard_row
     from ..steward_review import render_steward_review_html
+
     sheet = pathlib.Path(sheet_path)
-    return render_steward_review_html(sheet, sheet.with_name("steward_review.html"))
+    with sheet.open(newline="", encoding="utf-8") as handle:
+        rows = [strip_csv_guard_row(dict(r)) for r in csv.DictReader(handle)]
+
+    active_domain = (domain or "").strip() or None
+    filtered_rows = _filter_steward_rows_by_domain(rows, active_domain, spec=spec)
+    previews: dict[str, list[dict]] | None = None
+    if db:
+        previews = _steward_preview_rows(filtered_rows, db, timeout=timeout)
+    return render_steward_review_html(
+        filtered_rows,
+        sheet.with_name("steward_review.html"),
+        previews=previews,
+        domain=active_domain,
+    )
 
 
 def _cmd_review(args: argparse.Namespace) -> int:
     """The human step between mine and gate, as a stage: prepare the sheet and
     the document, or finish it into golds. Refuses to finish while any row is
     undecided, so the step cannot be skipped by forgetting it."""
+    from ..csv_safe import strip_csv_guard_row
     from ..review import (ReviewNotFinished, agreement, agreement_text,
                          answer_key_caveat, finish, prepare)
+    db = getattr(args, "db", None)
+    domain = getattr(args, "domain", None)
+    spec = getattr(args, "spec", None)
+    timeout = getattr(args, "timeout", None)
     if getattr(args, "agreement", False):
         if not args.sheet:
             print("review --agreement needs --sheet review.csv")
             return 2
-        rows = list(csv.DictReader(open(args.sheet, newline="")))
+        with open(args.sheet, newline="", encoding="utf-8") as handle:
+            rows = [strip_csv_guard_row(dict(r)) for r in csv.DictReader(handle)]
         print(agreement_text(agreement(rows)))
         return 0
     if getattr(args, "import_decisions", None):
@@ -693,7 +839,9 @@ def _cmd_review(args: argparse.Namespace) -> int:
             return 2
         return _draft_review(args)
     if getattr(args, "html", False) and args.sheet and not args.out:
-        page = _steward_html_beside(args.sheet)
+        page = _steward_html_beside(
+            args.sheet, db=db, domain=domain, spec=spec, timeout=timeout,
+        )
         print(f"steward review pack -> {page}   (open it offline; it saves decisions.json "
               "for review --import-decisions)")
         return 0
@@ -713,7 +861,9 @@ def _cmd_review(args: argparse.Namespace) -> int:
         print(f"  {counts['candidates']} candidates, {counts['clean']} gate-clean, over "
               f"{counts['tables']} tables; fill wording, keep and reason for every row")
         if getattr(args, "html", False):
-            page = _steward_html_beside(sheet_path)
+            page = _steward_html_beside(
+                sheet_path, db=db, domain=domain, spec=spec, timeout=timeout,
+            )
             print(f"  steward review pack -> {page}   (the same rows for a business "
                   "steward; it saves decisions.json for review --import-decisions)")
         return 0

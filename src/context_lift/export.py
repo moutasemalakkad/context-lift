@@ -343,16 +343,42 @@ def _read_schema(path: pathlib.Path, spec: Spec, into: dict) -> None:
         synonyms=[str(w) for w in (data.get("synonyms") or [])],
         tags=[str(w) for w in (data.get("tags") or [])],
     )
-    for column, body in (data.get("columns") or {}).items():
-        if isinstance(body, str):
+    raw_columns = data.get("columns")
+    column_items: list[tuple[str, object]] = []
+    if raw_columns is None:
+        column_items = []
+    elif isinstance(raw_columns, dict):
+        column_items = [(str(col), body) for col, body in raw_columns.items()]
+    elif isinstance(raw_columns, list):
+        # Support dbt-style `columns:` lists (`[{name: col, description: ..., data_type: ...}]`)
+        # alongside dict mappings so teams can reuse dbt schema YAML directly.
+        for item in raw_columns:
+            if isinstance(item, dict):
+                col_name = str(item.get("name") or "").strip()
+                if col_name:
+                    column_items.append((col_name, item))
+            elif isinstance(item, str) and item.strip():
+                column_items.append((item.strip(), {}))
+    else:
+        raise SystemExit(
+            f"{path.name}: `columns` must be a mapping or a list of column definitions"
+        )
+    for column, body in column_items:
+        if body is None:
+            body = {}
+        elif isinstance(body, str):
             body = {"description": body}
         if not isinstance(body, dict):
             continue
-        entry.columns[str(column)] = {
+        col_meta: dict[str, object] = {
             "description": str(body.get("description") or "").strip(),
-            "synonyms": [str(w) for w in (body.get("synonyms") or [])],
-            "tags": [str(w) for w in (body.get("tags") or [])],
+            "synonyms": _words(body.get("synonyms")),
+            "tags": _words(body.get("tags")),
         }
+        data_type = str(body.get("data_type") or body.get("type") or "").strip()
+        if data_type:
+            col_meta["data_type"] = data_type
+        entry.columns[str(column)] = col_meta
     into[table] = entry
 
 
