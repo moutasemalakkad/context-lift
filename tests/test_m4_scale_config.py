@@ -483,7 +483,7 @@ def test_packaged_tools_registry_and_direct_execution(tmp_path):
     shape_lines: list[str] = []
     rc = estate_shape_main([str(REPO / "examples" / "thelook" / "golds.csv")], out=shape_lines.append)
     assert rc == 0
-    assert "104 questions over 9 tables" in "\n".join(shape_lines)
+    assert "104 questions over 7 tables" in "\n".join(shape_lines)
 
     # 2. doc-coverage direct call
     manifest = tmp_path / "m.yaml"

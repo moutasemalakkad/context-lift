@@ -266,7 +266,7 @@ def run(out=print, workdir: str | pathlib.Path | None = None) -> int:
     out("  true at any size.")
     out("")
 
-    db_uri = shlex.quote(f"sqlite://{path}")
+    db_uri = shlex.quote(f"sqlite:///{path}")
     golds_arg = shlex.quote(str(bundle["golds"]))
     spec_arg = shlex.quote(str(bundle["spec"]))
     ctrl_arg = shlex.quote(str(bundle["control"]))

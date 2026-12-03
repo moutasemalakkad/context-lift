@@ -33,6 +33,7 @@ UNCLASSIFIED = "UNCLASSIFIED"
 ROW_COUNT = "ROW_COUNT"
 COLUMN_COUNT = "COLUMN_COUNT"
 EMPTY_RESULT = "EMPTY_RESULT"
+REFUSED = "REFUSED"
 DID_NOT_RUN = "DID_NOT_RUN"
 TIMEOUT = "TIMEOUT"
 WRONG_VALUES = "WRONG_VALUES"
@@ -41,6 +42,7 @@ _DETERMINISTIC_MEANINGS = {
     ROW_COUNT: "returned a different number of rows",
     COLUMN_COUNT: "returned a different number of columns",
     EMPTY_RESULT: "returned no rows where the gold returned some",
+    REFUSED: "the agent refused to answer rather than writing SQL",
     DID_NOT_RUN: "the query failed to execute",
     TIMEOUT: "the query did not finish inside --timeout; fix its cost or raise the bound",
     WRONG_VALUES: "right shape, wrong numbers — usually a metric definition",
@@ -176,6 +178,8 @@ def classify_deterministic(result: QuestionResult) -> str | None:
     which is the normal case for a cheap offline run.
     """
     verdict = (result.verdict or "").upper()
+    if verdict == REFUSED:
+        return REFUSED
     if "ERROR" in verdict and "GOLD" not in verdict:
         # executors report a timeout as "timeout: exceeded Ns"; it is a
         # different fix from a query that fails, so it is its own bucket

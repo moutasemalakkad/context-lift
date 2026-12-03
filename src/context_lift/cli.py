@@ -139,17 +139,34 @@ def _require_columns(path: str, reader: csv.DictReader, needed: tuple[str, ...],
         )
 
 
-def _load_predictions(path: str) -> list[tuple[str, str, str, str]]:
-    """Read a predictions CSV into (id, question, gold_sql, pred_sql) tuples."""
+def _load_predictions_with_meta(
+    path: str,
+) -> tuple[list[tuple[str, str, str, str]], dict[str, str], dict[str, str]]:
+    """Read predictions CSV plus optional `error_class` and `note` metadata."""
     with open(path, newline="") as handle:
         reader = csv.DictReader(handle)
         _require_columns(path, reader, ("id", "question", "gold_sql", "pred_sql"),
                          "This looks like a golds/questions file - predictions "
                          "come from `contextlift generate`.")
-        return [
-            (row["id"], row["question"], row["gold_sql"], row["pred_sql"])
-            for row in reader
-        ]
+        rows: list[tuple[str, str, str, str]] = []
+        error_classes: dict[str, str] = {}
+        error_details: dict[str, str] = {}
+        for row in reader:
+            qid = row["id"]
+            rows.append((qid, row["question"], row["gold_sql"], row["pred_sql"]))
+            err = (row.get("error_class") or "").strip()
+            if err:
+                error_classes[qid] = err
+            note = (row.get("note") or "").strip()
+            if note:
+                error_details[qid] = note
+        return rows, error_classes, error_details
+
+
+def _load_predictions(path: str) -> list[tuple[str, str, str, str]]:
+    """Read a predictions CSV into (id, question, gold_sql, pred_sql) tuples."""
+    rows, _, _ = _load_predictions_with_meta(path)
+    return rows
 
 
 def _load_questions(path: str) -> dict[str, str]:
@@ -841,11 +858,12 @@ def _record_sql_spend(args: argparse.Namespace, executor) -> None:
 
 
 def _checkpoint_ids(path: str | None) -> set[str]:
-    """Question ids a checkpoint already holds, read the way evaluate()
-    reads them: those are not executed, so they are not priced either."""
+    """Question ids a checkpoint already holds; not executed, not priced."""
     if not path or not pathlib.Path(path).is_file():
         return set()
-    return {item["id"] for item in json.loads(pathlib.Path(path).read_text())["results"]}
+    from .io_atomic import JsonlCheckpoint
+
+    return set(JsonlCheckpoint(path).load_map("id"))
 
 
 def _record_judge_spend(args: argparse.Namespace, backend) -> None:
@@ -870,7 +888,7 @@ def _sqls_of_predictions(paths: list[str]) -> list[str]:
 def _cmd_score(args: argparse.Namespace) -> int:
     executor = _executor_for(args, args.row_cap)
     workers = _resolve_workers(args)
-    predictions = _load_predictions(args.predictions)
+    predictions, err_classes, err_details = _load_predictions_with_meta(args.predictions)
     # A resumed run skips what the checkpoint holds, so the estimate does too.
     # The judge is the exception: the checkpoint holds verdicts, not result
     # rows, so an unjudged disagreement has its gold and its prediction run
@@ -899,11 +917,21 @@ def _cmd_score(args: argparse.Namespace) -> int:
         getattr(args, "db", None),
         hash_only=bool(getattr(args, "hash_only_cache", False)),
     )
-    stop = _cost_before_sql(args, executor, [sql for row in to_run for sql in (row[2], row[3])],
-                            labels=[f"{row[0]} {kind}" for row in to_run
-                                    for kind in ("gold", "prediction")],
+    sqls_to_price = []
+    labels_to_price = []
+    unit_sqls = []
+    for row in to_run:
+        sqls_to_price.append(row[2])
+        labels_to_price.append(f"{row[0]} gold")
+        is_refused = str(err_classes.get(row[0]) or "").upper() == "REFUSED"
+        if not is_refused and row[3] is not None:
+            sqls_to_price.append(row[3])
+            labels_to_price.append(f"{row[0]} prediction")
+            unit_sqls.append(row[3])
+    stop = _cost_before_sql(args, executor, sqls_to_price,
+                            labels=labels_to_price,
                             reused=frozenset(gold_cache or ()), workers=workers, notes=notes,
-                            unit_sqls=[row[3] for row in to_run],
+                            unit_sqls=unit_sqls,
                             unit=("predictions", "a gold or to another prediction"))
     if stop is not None:
         return stop
@@ -944,6 +972,7 @@ def _cmd_score(args: argparse.Namespace) -> int:
         executor, predictions, judge_backend=backend, confidence=args.confidence,
         extra_columns=args.extra_columns, gold_cache=gold_cache,
         checkpoint=getattr(args, "checkpoint", None), workers=workers,
+        error_classes=err_classes or None, error_details=err_details or None,
     )
     save_gold_cache()
     if getattr(args, "holdout_ledger", None) and ledger_path is not None and touched_reserved:
@@ -1214,8 +1243,11 @@ def _open_gold_cache(path: str | None, db: str | None,
 def _score_for_cli(executor, predictions_path: str, confidence: float,
                    gold_cache: dict | None = None, workers: int = 1) -> EvalReport:
     """Score one predictions file — the shared step behind ablate/climb/triage."""
-    return evaluate(executor, _load_predictions(predictions_path),
-                    confidence=confidence, gold_cache=gold_cache, workers=workers)
+    rows, err_classes, err_details = _load_predictions_with_meta(predictions_path)
+    return evaluate(executor, rows,
+                    confidence=confidence, gold_cache=gold_cache, workers=workers,
+                    error_classes=err_classes or None,
+                    error_details=err_details or None)
 
 
 def _print_ceiling(args: argparse.Namespace, queries: int, what: str) -> None:
@@ -1738,6 +1770,462 @@ def _make_ca_runner(runner_cls, args: argparse.Namespace, what: str):
     return runner_cls(**kwargs)
 
 
+def _make_runner(
+    args: argparse.Namespace,
+    what: str,
+    *,
+    allow_csv: bool = False,
+):
+    """Resolve and instantiate any `Runner` from `--backend`, `--runner`, or CSV flags.
+
+    Supports `ca-api`, `command` (`CommandRunner`), `echo`/`gemini`/`prompt`
+    (`PromptRunner`), `MODULE:ATTR` dynamic factories/classes/instances, and
+    (when `allow_csv=True`) `CsvRunner`.
+    """
+    from .runners import CommandRunner, PromptRunner, Runner
+
+    if getattr(args, "project", None):
+        from .backends import refuse_forbidden_project
+        refuse_forbidden_project(args.project, what)
+
+    backend_choice = (getattr(args, "backend", None) or "").strip()
+    runner_choice = (getattr(args, "runner", None) or "").strip()
+    choice = backend_choice or runner_choice or "ca-api"
+
+    if choice in ("ca-api", "ca_api"):
+        from .runners.ca_api import CaApiRunner
+        return _make_ca_runner(CaApiRunner, args, what)
+
+    if choice == "csv":
+        if not allow_csv:
+            raise SystemExit(
+                f"{what}: cannot use the replayed-CSV runner here; name a runner that answers live"
+            )
+        from .runners.csv_files import CsvRunner
+        ctrl = getattr(args, "predictions_control", None)
+        treat = getattr(args, "predictions_treatment", None)
+        if not (ctrl and treat):
+            raise SystemExit("csv runner needs --predictions-control and --predictions-treatment")
+        return CsvRunner.from_files(ctrl, treat)
+
+    if choice == "command":
+        cmd = getattr(args, "runner_command", None) or getattr(args, "command", None)
+        if not cmd or cmd in ("round", "classes", "bisect"):
+            raise SystemExit("--backend command / --runner command needs --command 'PROGRAM'")
+        return CommandRunner(
+            cmd,
+            timeout=getattr(args, "timeout", None) or 120.0,
+            usd_per_call=getattr(args, "usd_per_call", None),
+        )
+
+    if choice in ("echo", "gemini", "prompt"):
+        dialect = getattr(args, "dialect", None)
+        if not dialect:
+            spec_db = getattr(args, "db", None) or _workspace_db_spec(args)
+            dialect = "BigQuery" if spec_db and is_bigquery(spec_db) else "SQLite"
+        schema_path = getattr(args, "schema", None)
+        schema_txt = pathlib.Path(schema_path).read_text(encoding="utf-8") if schema_path else ""
+        if choice == "echo":
+            from .backends import echo_backend
+            backend = echo_backend(getattr(args, "echo_response", "") or "")
+        elif choice == "gemini":
+            from .backends import gemini_backend
+            chosen_model = getattr(args, "model", None) or "gemini-2.5-flash"
+            if chosen_model == "LATEST_GA_MODEL":
+                chosen_model = "gemini-2.5-flash"
+            backend = gemini_backend(
+                model=chosen_model,
+                project=getattr(args, "project", None),
+            )
+        else:
+            raise SystemExit(
+                "--runner prompt requires MODULE:ATTR or --backend echo|gemini"
+            )
+        return PromptRunner(
+            backend,
+            dialect=dialect,
+            schema=schema_txt,
+            name=choice,
+            usd_per_call=getattr(args, "usd_per_call", None),
+        )
+
+    if ":" not in choice:
+        raise SystemExit(
+            f"--runner takes ca-api, command, echo, gemini, or MODULE:ATTR, got {choice!r}"
+        )
+    import importlib
+    module_name, _, attr = choice.partition(":")
+    try:
+        target = getattr(importlib.import_module(module_name), attr)
+    except (ImportError, AttributeError) as exc:
+        raise SystemExit(f"--runner {choice}: cannot load it ({exc})") from exc
+    if isinstance(target, type):
+        runner = target()
+    elif hasattr(target, "answer"):
+        runner = target
+    elif callable(target):
+        runner = target(args)
+    else:
+        raise SystemExit(f"--runner {choice} is neither a Runner nor a factory for one")
+    missing = [name for name in ("answer", "cost_sheet") if not hasattr(runner, name)]
+    if missing and not isinstance(runner, Runner):
+        raise SystemExit(f"--runner {choice} does not implement the Runner protocol: "
+                         f"no {', '.join(missing)}")
+    return runner
+
+
+def _record_round_workspace_artifacts(
+    ws: pathlib.Path,
+    args: argparse.Namespace,
+    control,
+    treatment,
+    result,
+    runner,
+    golds: list,
+) -> None:
+    """Write standard workspace arms/, reports/, and runs/*/manifest.json from `round`.
+
+    Makes `next`, `bundle`, `history`, `climb`, and `triage` read `round --workspace`
+    outputs natively, identically to Track A (`generate` + `score` + `ablate`).
+    """
+    import io
+
+    from .ablate import ablate, pool
+    from .harness import QuestionResult, _report_from_results, save_report
+    from .io_atomic import atomic_write_text
+    from .round import REPEAT_MARKER
+    from .workspace import SCHEMA_VERSION, arm_id as ws_arm_id, chmod_600, new_run_id, sha256_of_file, write_manifest
+
+    runs_dir = ws / "runs"
+    arms_dir = ws / "arms"
+    reports_dir = ws / "reports"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    arms_dir.mkdir(parents=True, exist_ok=True)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+
+    clock = dt.datetime.now(dt.timezone.utc)
+
+    def _stamp() -> str:
+        nonlocal clock
+        clock = clock + dt.timedelta(milliseconds=15)
+        return clock.isoformat(timespec="milliseconds")
+
+    def _next_id(cmd: str) -> str:
+        nonlocal clock
+        clock = clock + dt.timedelta(milliseconds=15)
+        return new_run_id(runs_dir, cmd, now=clock)
+
+    def _write_csv(dest: pathlib.Path, fieldnames: list[str], rows_data: list[dict]) -> pathlib.Path:
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows_data)
+        atomic_write_text(dest, buf.getvalue(), mode=0o600)
+        return dest
+
+    def _record_file(src: pathlib.Path, copy_dir: pathlib.Path | None) -> dict:
+        rec = {
+            "path": str(src),
+            "sha256": sha256_of_file(src),
+            "bytes": src.stat().st_size,
+            "copy": None,
+        }
+        if copy_dir is not None:
+            copy_dir.mkdir(parents=True, exist_ok=True)
+            dst = copy_dir / src.name
+            if dst.exists():
+                dst = copy_dir / f"{src.stem}_{rec['sha256'][:6]}{src.suffix}"
+            shutil.copyfile(src, dst)
+            chmod_600(dst)
+            rec["copy"] = str(dst.relative_to(copy_dir.parent))
+        return rec
+
+    by_id = {g.id: g for g in golds}
+    curate_golds = [by_id[gid] for gid in result.curate_ids if gid in by_id]
+    holdout_golds = [by_id[gid] for gid in result.holdout_ids if gid in by_id]
+
+    curate_csv = arms_dir / "curate.csv"
+    holdout_csv = arms_dir / "holdout.csv"
+    curate_ids_txt = arms_dir / "curate_ids.txt"
+    holdout_ids_txt = arms_dir / "holdout_ids.txt"
+    _write_csv(
+        curate_csv,
+        ["id", "question", "gold_sql"],
+        [{"id": g.id, "question": g.question, "gold_sql": g.gold_sql} for g in curate_golds],
+    )
+    _write_csv(
+        holdout_csv,
+        ["id", "question", "gold_sql"],
+        [{"id": g.id, "question": g.question, "gold_sql": g.gold_sql} for g in holdout_golds],
+    )
+    atomic_write_text(
+        curate_ids_txt,
+        "".join(f"{gid}\n" for gid in result.curate_ids),
+        mode=0o600,
+    )
+    atomic_write_text(
+        holdout_ids_txt,
+        "".join(f"{gid}\n" for gid in result.holdout_ids),
+        mode=0o600,
+    )
+
+    # Record a split manifest if the workspace has none yet so rebuild_index
+    # distinguishes holdout sets from curate sets accurately.
+    has_split = False
+    for mp in runs_dir.glob("*/manifest.json"):
+        try:
+            m = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if m.get("command") == "split" and m.get("exit_code") == 0:
+            has_split = True
+            break
+    if not has_split:
+        s_id = _next_id("split")
+        s_dir = runs_dir / s_id
+        s_out = s_dir / "outputs"
+        s_in = s_dir / "inputs"
+        s_out.mkdir(parents=True, exist_ok=True)
+        g_src = pathlib.Path(args.golds)
+        g_rec = _record_file(g_src, s_in) if g_src.is_file() else {"path": str(args.golds), "sha256": None, "bytes": None, "copy": None}
+        ts = _stamp()
+        write_manifest(s_dir, {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": s_id,
+            "command": "split",
+            "argv": ["split", "--golds", str(args.golds)],
+            "cwd": os.getcwd(),
+            "started_at": ts,
+            "ended_at": ts,
+            "duration_seconds": 0.0,
+            "exit_code": 0,
+            "options": {"holdout_fraction": args.holdout_share, "seed": args.seed},
+            "inputs": {"golds": g_rec},
+            "outputs": {
+                "out_curate": [_record_file(curate_ids_txt, s_out)],
+                "out_holdout": [_record_file(holdout_ids_txt, s_out)],
+                "out_curate_csv": [_record_file(curate_csv, s_out)],
+                "out_holdout_csv": [_record_file(holdout_csv, s_out)],
+            },
+        })
+
+    # Render context rules file for treatment attribution & index tracking.
+    ctx_parts: list[str] = []
+    if getattr(args, "spec", None):
+        spec_rules_dir = pathlib.Path(args.spec) / "rules"
+        if spec_rules_dir.is_dir():
+            for md in sorted(spec_rules_dir.glob("*.md")):
+                txt = md.read_text(encoding="utf-8").strip()
+                if txt:
+                    ctx_parts.append(txt)
+    if not ctx_parts and getattr(treatment, "system_instruction", ""):
+        ctx_parts.append(treatment.system_instruction.strip())
+    if not ctx_parts:
+        from .runners.prompt import render_arm_schema_and_context
+        _, fallback_ctx = render_arm_schema_and_context(treatment)
+        if fallback_ctx.strip():
+            ctx_parts.append(fallback_ctx.strip())
+    ctx_text = "\n\n".join(ctx_parts) if ctx_parts else f"# {treatment.label}\n"
+
+    tag = result.treatment_arm_id[:8] or "round"
+    ctx_file = arms_dir / f"round_{tag}_context.md"
+    atomic_write_text(ctx_file, ctx_text + "\n", mode=0o600)
+    ctx_sha = sha256_of_file(ctx_file)
+
+    db_spec = str(getattr(args, "db", "") or "")
+    if db_spec.startswith("bq://"):
+        db_rec = {"path": db_spec, "sha256": None, "kind": "bigquery"}
+    elif db_spec and pathlib.Path(db_spec).is_file():
+        db_rec = {"path": db_spec, "sha256": sha256_of_file(db_spec), "bytes": pathlib.Path(db_spec).stat().st_size, "copy": None}
+    else:
+        from .backends_db import parse_db_spec
+        parsed_path = parse_db_spec(db_spec).spec if db_spec else ""
+        if parsed_path and pathlib.Path(parsed_path).is_file():
+            db_rec = {"path": db_spec, "sha256": sha256_of_file(parsed_path), "bytes": pathlib.Path(parsed_path).stat().st_size, "copy": None}
+        else:
+            db_rec = {"path": db_spec, "sha256": None, "kind": "sqlite"}
+
+    runner_name = getattr(runner, "name", None) or getattr(args, "backend", None) or getattr(args, "runner", None) or "ca_api"
+    runner_version = getattr(args, "runner_version", None)
+    model_name = getattr(args, "model", None) or "LATEST_GA_MODEL"
+    k_reps = max(1, int(getattr(args, "k", 1) or 1))
+
+    report_map = {
+        ("curate", "control"): result.curate_control_report,
+        ("curate", "treatment"): result.treatment_report,
+        ("holdout", "control"): result.holdout_control_report,
+        ("holdout", "treatment"): result.holdout_treatment_report,
+    }
+
+    holdout_report_paths: dict[str, list[pathlib.Path]] = {"control": [], "treatment": []}
+
+    for split_name, q_csv in (("curate", curate_csv), ("holdout", holdout_csv)):
+        split_rows = [r for r in result.rows if r.get("split") == split_name]
+        if not split_rows:
+            continue
+        for role, is_treatment in (("control", False), ("treatment", True)):
+            arm_rows = [r for r in split_rows if r.get("arm") == role]
+            if not arm_rows:
+                continue
+            eval_report = report_map.get((split_name, role))
+            res_by_id = {res.id: res for res in eval_report.results} if eval_report else {}
+
+            pred_files: list[pathlib.Path] = []
+            rep_reports: list[tuple[pathlib.Path, pathlib.Path]] = []
+            for rep_idx in range(k_reps):
+                suffix = f"_rep{rep_idx + 1}" if k_reps > 1 else ""
+                pred_path = arms_dir / f"round_{tag}_{split_name}_{role}{suffix}.csv"
+                rep_report_path = reports_dir / f"round_{tag}_{split_name}_{role}{suffix}.json"
+                rep_marker = f"{REPEAT_MARKER}{rep_idx}"
+
+                csv_rows: list[dict] = []
+                qresults: list[QuestionResult] = []
+                for row in arm_rows:
+                    sid = str(row.get("id") or "")
+                    if not sid.endswith(rep_marker):
+                        continue
+                    base_id = sid[: -len(rep_marker)]
+                    csv_rows.append({
+                        "id": base_id,
+                        "question": row.get("question") or "",
+                        "gold_sql": row.get("gold_sql") or "",
+                        "pred_sql": row.get("pred_sql") or "",
+                        "error_class": row.get("error_class") or "",
+                        "note": row.get("note") or "",
+                    })
+                    existing_qr = res_by_id.get(sid)
+                    if existing_qr is not None:
+                        qresults.append(dataclasses.replace(existing_qr, id=base_id))
+                    elif row.get("verdict") is not None:
+                        qresults.append(QuestionResult(
+                            id=base_id,
+                            question=row.get("question") or "",
+                            verdict=str(row["verdict"]),
+                            execution_correct=row.get("correct"),
+                            adjusted_correct=row.get("correct"),
+                            judged=False,
+                            judge_verdict="",
+                            detail=str(row.get("note") or ""),
+                            answer=row.get("pred_sql") or "",
+                        ))
+
+                if not csv_rows:
+                    continue
+                _write_csv(
+                    pred_path,
+                    ["id", "question", "gold_sql", "pred_sql", "error_class", "note"],
+                    csv_rows,
+                )
+                pred_files.append(pred_path)
+                save_report(_report_from_results(qresults), rep_report_path)
+                chmod_600(rep_report_path)
+                rep_reports.append((pred_path, rep_report_path))
+                if split_name == "holdout":
+                    holdout_report_paths[role].append(rep_report_path)
+
+            if not pred_files:
+                continue
+
+            g_id = _next_id("generate")
+            g_dir = runs_dir / g_id
+            g_in = g_dir / "inputs"
+            g_out = g_dir / "outputs"
+            g_ts = _stamp()
+            arm_ctx_sha = ctx_sha if is_treatment else None
+            resolved_arm_id = ws_arm_id(arm_ctx_sha, None, None, runner_version)
+            arm_label = (pathlib.Path(args.spec).name if getattr(args, "spec", None) else treatment.label) if is_treatment else "no context"
+            if runner_version:
+                arm_label = f"{arm_label} ({runner_version})"
+            gen_inputs: dict = {"questions": _record_file(q_csv, g_in)}
+            if is_treatment:
+                gen_inputs["context"] = _record_file(ctx_file, g_in)
+            write_manifest(g_dir, {
+                "schema_version": SCHEMA_VERSION,
+                "run_id": g_id,
+                "command": "generate",
+                "argv": ["generate", "--questions", str(q_csv)],
+                "cwd": os.getcwd(),
+                "started_at": g_ts,
+                "ended_at": g_ts,
+                "duration_seconds": 0.0,
+                "exit_code": 0,
+                "options": {
+                    "model": model_name,
+                    "backend": runner_name,
+                    "runner_version": runner_version,
+                    "reps": len(pred_files),
+                    "source_round": True,
+                },
+                "inputs": gen_inputs,
+                "outputs": {"out": [_record_file(pf, g_out) for pf in pred_files]},
+                "arm": {
+                    "arm_id": resolved_arm_id,
+                    "context_sha256": arm_ctx_sha,
+                    "examples_sha256": None,
+                    "retrieved_sha256": None,
+                    "runner_version": runner_version,
+                    "label": arm_label,
+                },
+            })
+
+            for pf, rf in rep_reports:
+                sc_id = _next_id("score")
+                sc_dir = runs_dir / sc_id
+                sc_in = sc_dir / "inputs"
+                sc_out = sc_dir / "outputs"
+                sc_ts = _stamp()
+                write_manifest(sc_dir, {
+                    "schema_version": SCHEMA_VERSION,
+                    "run_id": sc_id,
+                    "command": "score",
+                    "argv": ["score", "--db", db_spec, "--predictions", str(pf)],
+                    "cwd": os.getcwd(),
+                    "started_at": sc_ts,
+                    "ended_at": sc_ts,
+                    "duration_seconds": 0.0,
+                    "exit_code": 0,
+                    "options": {"confidence": 0.95, "extra_columns": args.extra_columns},
+                    "inputs": {
+                        "db": db_rec,
+                        "predictions": _record_file(pf, sc_in),
+                    },
+                    "outputs": {
+                        "save_report": [_record_file(rf, sc_out)],
+                    },
+                })
+
+    if holdout_report_paths["control"] and holdout_report_paths["treatment"]:
+        base_loaded = [load_report(p) for p in holdout_report_paths["control"]]
+        cand_loaded = [load_report(p) for p in holdout_report_paths["treatment"]]
+        holdout_ablation = ablate(pool(base_loaded), pool(cand_loaded))
+        ab_path = reports_dir / f"round_{tag}_holdout_ablate.json"
+        atomic_write_text(ab_path, _to_json(holdout_ablation), mode=0o600)
+        ab_id = _next_id("ablate")
+        ab_dir = runs_dir / ab_id
+        ab_in = ab_dir / "inputs"
+        ab_out = ab_dir / "outputs"
+        ab_ts = _stamp()
+        write_manifest(ab_dir, {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": ab_id,
+            "command": "ablate",
+            "argv": ["ablate"],
+            "cwd": os.getcwd(),
+            "started_at": ab_ts,
+            "ended_at": ab_ts,
+            "duration_seconds": 0.0,
+            "exit_code": 0,
+            "options": {"confidence": 0.95},
+            "inputs": {
+                "without_report": [_record_file(p, ab_in) for p in holdout_report_paths["control"]],
+                "with_report": [_record_file(p, ab_in) for p in holdout_report_paths["treatment"]],
+            },
+            "outputs": {
+                "save_report": [_record_file(ab_path, ab_out)],
+            },
+        })
+
+
 def _workspace_reserved_ids(args: argparse.Namespace) -> set[str]:
     """Reserved holdout question ids known to the current workspace split."""
     if not getattr(args, "workspace", None):
@@ -2003,8 +2491,14 @@ def _cmd_round(args: argparse.Namespace) -> int:
                                       args.predictions_treatment)
         print("")
         print(runner.coverage([g.id for g in golds]))
+        runner_kind = "csv"
     else:
-        runner = _make_ca_runner(CaApiRunner, args, "the round's chat calls")
+        runner = _make_runner(args, "the round's chat calls")
+        runner_kind = (
+            (getattr(args, "backend", None) or getattr(args, "runner", None) or "ca-api")
+            .strip()
+            .lower()
+        )
     sheet = runner.cost_sheet(n_questions=len(golds), n_arms=2, k=args.k)
     print("")
     print(sheet.line())
@@ -2012,16 +2506,19 @@ def _cmd_round(args: argparse.Namespace) -> int:
         print("\n--dry-run: nothing was asked and nothing was billed")
         return 0
 
-    # The CSV runner makes no chat call, so it needs no billing project. The
-    # gold and predicted SQL still run somewhere, which --db names.
-    if runner.name != "csv":
+    # Only the CA API runner requires a billing project; command, echo,
+    # CSV, and custom runners supply or bill their own calls.
+    if runner_kind in ("ca-api", "ca_api") and getattr(runner, "name", "ca_api") != "csv":
         if not args.project:
             print("round needs --project: the chat calls are billed to it")
             return 2
         from .backends import refuse_forbidden_project
         refuse_forbidden_project(args.project, "the round's chat calls")
 
-    offline_csv = runner.name == "csv" and not is_bigquery(args.db)
+    offline_csv = (
+        (getattr(runner, "name", None) in ("csv", "echo") or runner_kind in ("csv", "echo"))
+        and not is_bigquery(args.db)
+    )
     budget_stop = _check_sheet_budget(args, sheet, "round", is_offline=offline_csv)
     if budget_stop is not None:
         return budget_stop
@@ -2108,8 +2605,11 @@ def _cmd_round(args: argparse.Namespace) -> int:
         if index >= total and beat is not None:
             beat.stop()
 
+    gold_cache_path = args.gold_cache
+    if gold_cache_path is None and getattr(args, "workspace", None):
+        gold_cache_path = str(pathlib.Path(args.workspace) / "cache" / "golds.json")
     gold_cache, save_gold_cache = _open_gold_cache(
-        args.gold_cache,
+        gold_cache_path,
         args.db,
         hash_only=bool(getattr(args, "hash_only_cache", False)),
     )
@@ -2297,6 +2797,16 @@ def _cmd_round(args: argparse.Namespace) -> int:
             "gates": [list(g.as_tuple()) for g in result.gates],
         }, indent=1))
         print(f"\n  wrote {args.out}")
+    if getattr(args, "workspace", None) and result.curate is not None:
+        _record_round_workspace_artifacts(
+            pathlib.Path(args.workspace),
+            args,
+            control,
+            treatment,
+            result,
+            runner,
+            golds,
+        )
     return 0
 
 
@@ -2615,7 +3125,15 @@ def _cmd_classes(args: argparse.Namespace) -> int:
     from .harness import evaluate
     from .leakage import split_golds
     from .round import Gold, _ask_arm, _lookups, _read_checkpoint
-    from .runners.ca_api import CaApiRunner
+
+    if getattr(args, "project", None):
+        from .backends import refuse_forbidden_project
+        refuse_forbidden_project(args.project, "the classes chat calls")
+
+    if not getattr(args, "db", None):
+        print("classes --run needs --db (where gold and predicted SQL execute)")
+        return 2
+    executor = _executor_for(args, args.row_cap)
 
     _require_file(args.golds, "the gold set CSV (--golds)")
     golds = [Gold(row["id"], row["question"], row["gold_sql"])
@@ -2624,7 +3142,7 @@ def _cmd_classes(args: argparse.Namespace) -> int:
                                      args.holdout_share, args.seed)
     subset = [g for g in golds if g.id in set(working_ids)]
 
-    runner = _make_ca_runner(CaApiRunner, args, "the classes chat calls")
+    runner = _make_runner(args, "the classes chat calls", allow_csv=False)
     sheet = runner.cost_sheet(n_questions=len(subset),
                               n_arms=len(removed) + 1, k=1)
     print("")
@@ -2632,19 +3150,19 @@ def _cmd_classes(args: argparse.Namespace) -> int:
     budget_stop = _check_sheet_budget(args, sheet, "classes")
     if budget_stop is not None:
         return budget_stop
+    offline_echo = getattr(runner, "name", None) == "echo" and not is_bigquery(args.db)
     decision = confirm_paid(
         "",
         budget=args.budget,
         yes=args.yes,
         argv=_cli_argv(args),
-        estimated_usd=sheet.usd_estimate,
+        estimated_usd=0.0 if offline_echo else sheet.usd_estimate,
+        offline_replay=offline_echo,
     )
     _record_confirmation(args, decision)
     print(decision.reason)
     if not decision.allowed:
         return 2
-
-    executor = _executor_for(args, args.row_cap)
     done = _read_checkpoint(args.checkpoint)
     if done:
         print(f"  {len(done)} answer(s) already on disk; the full arm's are "
@@ -2685,14 +3203,33 @@ def _cmd_classes(args: argparse.Namespace) -> int:
     # A CA API matchedQuery hit runs a stored example verbatim with pred_sql=None.
     # Dropping those ids from every arm via _lookups() keeps them from being
     # graded as PRED_ERROR and keeps every class on the same paired baseline.
+    def _eval_arm(arm_id: str, arm_rows: list[tuple]):
+        err_classes = {
+            r[0]: str((answers.get((arm_id, r[0])) or {}).get("error_class") or "")
+            for r in arm_rows
+            if (answers.get((arm_id, r[0])) or {}).get("error_class")
+        }
+        err_details = {
+            r[0]: str((answers.get((arm_id, r[0])) or {}).get("note") or "")
+            for r in arm_rows
+            if (answers.get((arm_id, r[0])) or {}).get("note")
+        }
+        return evaluate(
+            executor,
+            arm_rows,
+            gold_cache=cache,
+            error_classes=err_classes or None,
+            error_details=err_details or None,
+        )
+
     scored_full = [r for r in full_rows if r[0] not in looked_up]
-    full = evaluate(executor, scored_full, gold_cache=cache)
+    full = _eval_arm(treatment.arm_id, scored_full)
 
     reports = {}
     for item in removed:
         scored_arm = [r for r in arm_rows_by_name[item.name]
                       if r[0] not in looked_up]
-        reports[item.name] = (evaluate(executor, scored_arm, gold_cache=cache),
+        reports[item.name] = (_eval_arm(item.arm.arm_id, scored_arm),
                               item.held)
 
     print("")
@@ -2775,52 +3312,15 @@ def _class_label(arm_id: str, full_arm, removed) -> str:
 
 
 def _bisect_runner(args: argparse.Namespace):
-    """The Runner a bisect asks, by `--runner`.
-
-    `ca-api` (the default) is the Conversational Analytics API, built through
-    `_make_ca_runner` with its forbidden-project check and byte and price
-    limits. `MODULE:ATTR` names any other Runner: a class with a no-argument
-    constructor, an instance, or a callable that takes the parsed arguments
-    and returns one. The replayed-CSV runner is refused, because it answers
-    every narrowed arm with the same recorded SQL and the search would blame
-    whichever half it tried first.
-    """
-    choice = (getattr(args, "runner", None) or "ca-api").strip()
-    if getattr(args, "project", None):
+    """The Runner a bisect asks, by `--runner` / `--backend`."""
+    backend_choice = (getattr(args, "backend", None) or "").strip()
+    runner_choice = (getattr(args, "runner", None) or "").strip()
+    choice = backend_choice or runner_choice or "ca-api"
+    if choice in ("ca-api", "ca_api") and not getattr(args, "project", None):
         from .backends import refuse_forbidden_project
-        refuse_forbidden_project(args.project, "the bisect chat calls")
-    if choice in ("ca-api", "ca_api"):
-        if not getattr(args, "project", None):
-            raise SystemExit("bisect needs --project with the CA API runner: "
-                             "the chat calls are billed to it")
-        from .runners.ca_api import CaApiRunner
-        return _make_ca_runner(CaApiRunner, args, "the bisect chat calls")
-    if choice == "csv":
-        raise SystemExit(
-            "bisect cannot use the replayed-CSV runner: it answers every "
-            "narrowed arm with the same recorded SQL, so no half could ever "
-            "differ from another. Name a runner that answers live")
-    if ":" not in choice:
-        raise SystemExit(f"--runner takes ca-api or MODULE:ATTR, got {choice!r}")
-    import importlib
-    module_name, _, attr = choice.partition(":")
-    try:
-        target = getattr(importlib.import_module(module_name), attr)
-    except (ImportError, AttributeError) as exc:
-        raise SystemExit(f"--runner {choice}: cannot load it ({exc})") from exc
-    if isinstance(target, type):
-        runner = target()
-    elif hasattr(target, "answer"):
-        runner = target
-    elif callable(target):
-        runner = target(args)
-    else:
-        raise SystemExit(f"--runner {choice} is neither a Runner nor a factory for one")
-    missing = [name for name in ("answer", "cost_sheet") if not hasattr(runner, name)]
-    if missing:
-        raise SystemExit(f"--runner {choice} does not implement the Runner protocol: "
-                         f"no {', '.join(missing)}")
-    return runner
+        raise SystemExit("bisect needs --project with the CA API runner: "
+                         "the chat calls are billed to it")
+    return _make_runner(args, "the bisect chat calls", allow_csv=False)
 
 
 def _cmd_bisect(args: argparse.Namespace) -> int:
@@ -2920,7 +3420,8 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
     if args.estimate_only:
         print("  --estimate-only: nothing was asked")
         return 0
-    budget_stop = _check_sheet_budget(args, sheet, "bisect")
+    offline_echo = getattr(runner, "name", None) == "echo" and not is_bigquery(args.db)
+    budget_stop = _check_sheet_budget(args, sheet, "bisect", is_offline=offline_echo)
     if budget_stop is not None:
         return budget_stop
     decision = confirm_paid(
@@ -2928,7 +3429,8 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
         budget=args.budget,
         yes=args.yes,
         argv=_cli_argv(args),
-        estimated_usd=sheet.usd_estimate,
+        estimated_usd=0.0 if offline_echo else sheet.usd_estimate,
+        offline_replay=offline_echo,
     )
     _record_confirmation(args, decision)
     print(decision.reason)
@@ -3051,6 +3553,9 @@ def _cmd_history(args: argparse.Namespace) -> int:
     """
     from .history import build, lines, write_csv
 
+    if not getattr(args, "workspace", None):
+        print("history needs --workspace DIR (or $CONTEXTLIFT_WORKSPACE)")
+        return 2
     workspace = pathlib.Path(args.workspace)
     if not workspace.is_dir():
         raise SystemExit(f"no workspace at {workspace}")
@@ -6293,18 +6798,26 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     # Hiding is done here, once, rather than at forty-eight call sites. A
     # suppressed verb is left out of the LISTING and stays fully callable,
     # with its own --help; nothing is removed and nothing is renamed.
-    _add_parser = sub.add_parser
-    if not show_all:
-        def _add_parser(name, **kw):  # noqa: F811
-            if name not in CORE_VERBS:
-                # REMOVED, not set to argparse.SUPPRESS. argparse honours
-                # SUPPRESS on a top-level action but not on a subcommand
-                # choice: `add_parser` does `if 'help' in kwargs` and builds
-                # the pseudo-action either way, so SUPPRESS printed as the
-                # literal string `==SUPPRESS==` beside forty verbs.
-                kw.pop("help", None)
-            return sub.__class__.add_parser(sub, name, **kw)
-        sub.add_parser = _add_parser
+    _orig_add_parser = sub.add_parser
+
+    def _wrapped_add_parser(name, **kw):
+        if not show_all and name not in CORE_VERBS:
+            # REMOVED, not set to argparse.SUPPRESS. argparse honours
+            # SUPPRESS on a top-level action but not on a subcommand
+            # choice: `add_parser` does `if 'help' in kwargs` and builds
+            # the pseudo-action either way, so SUPPRESS printed as the
+            # literal string `==SUPPRESS==` beside forty verbs.
+            kw.pop("help", None)
+        p = _orig_add_parser(name, **kw)
+        p.add_argument(
+            "--workspace",
+            default=argparse.SUPPRESS,
+            metavar="DIR",
+            help=argparse.SUPPRESS,
+        )
+        return p
+
+    sub.add_parser = _wrapped_add_parser
 
     demo_p = sub.add_parser(
         "demo",
@@ -7458,6 +7971,18 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         help="allow an arm whose predictions are the gold statement on every "
              "question. Without it such an arm is a copy of the answer key and "
              "the round is INVALID; with it the check passes and says so")
+    round_p.add_argument("--runner", default="ca-api", metavar="ca-api|command|echo|gemini|MODULE:ATTR",
+                         help="runner implementation (default: ca-api)")
+    round_p.add_argument("--backend", default=None, choices=["ca-api", "command", "echo", "gemini"],
+                         help="runner backend alias (overrides --runner)")
+    round_p.add_argument("--command", dest="runner_command", default=None, metavar="PROGRAM",
+                         help="with --backend command / --runner command: external agent executable")
+    round_p.add_argument("--runner-version", default=None, metavar="TEXT",
+                         help="agent version label recorded on workspace arms")
+    round_p.add_argument("--dialect", default=None, help="SQL dialect for prompt runners")
+    round_p.add_argument("--schema", default=None, metavar="FILE",
+                         help="optional schema file for prompt runners")
+    round_p.add_argument("--echo-response", default="", help="fixed SQL for --backend echo")
     round_p.set_defaults(func=_cmd_round)
 
     examples_p = sub.add_parser(
@@ -7615,13 +8140,18 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     classes_p.add_argument("--checkpoint", default=None, metavar="FILE.jsonl",
                            help="answers already paid for; the full arm's are "
                                 "reused from a round's checkpoint")
+    classes_p.add_argument("--runner", default="ca-api", metavar="ca-api|command|echo|gemini|MODULE:ATTR")
+    classes_p.add_argument("--backend", default=None, choices=["ca-api", "command", "echo", "gemini"])
+    classes_p.add_argument("--command", dest="runner_command", default=None, metavar="PROGRAM")
+    classes_p.add_argument("--runner-version", default=None, metavar="TEXT")
+    classes_p.add_argument("--dialect", default=None)
+    classes_p.add_argument("--schema", default=None, metavar="FILE")
+    classes_p.add_argument("--echo-response", default="")
     classes_p.set_defaults(func=_cmd_classes)
 
     history_p = sub.add_parser(
         "history", help="one question across every round: what broke it, and when"
     )
-    history_p.add_argument("--workspace", default=".",
-                           help="the workspace holding the rounds")
     history_p.add_argument("--out", default=None,
                            help="write the full table here as CSV. One row per "
                                 "question, one column per round")
@@ -7762,6 +8292,12 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                           help="measured per-call rate so --budget can bound chat calls")
     bisect_p.add_argument("--budget", type=float, default=None)
     bisect_p.add_argument("--yes", action="store_true")
+    bisect_p.add_argument("--backend", default=None, choices=["ca-api", "command", "echo", "gemini"])
+    bisect_p.add_argument("--command", dest="runner_command", default=None, metavar="PROGRAM")
+    bisect_p.add_argument("--runner-version", default=None, metavar="TEXT")
+    bisect_p.add_argument("--dialect", default=None)
+    bisect_p.add_argument("--schema", default=None, metavar="FILE")
+    bisect_p.add_argument("--echo-response", default="")
     bisect_p.set_defaults(func=_cmd_bisect)
 
     split_p = sub.add_parser("split", help="stable curate/holdout split of a gold set")
@@ -8067,6 +8603,83 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     return parser
 
 
+def _config_has_dest(config: dict, dest: str) -> bool:
+    """True if `config` (contextlift.yaml) supplies a non-None default for `dest`."""
+    from .config import _RUNNER_TO_ARG, _TOP_LEVEL_TO_ARG
+
+    for cfg_key, arg_name in _TOP_LEVEL_TO_ARG.items():
+        if arg_name == dest and config.get(cfg_key) is not None:
+            return True
+    runner = config.get("runner")
+    if isinstance(runner, dict):
+        for r_key, candidates in _RUNNER_TO_ARG.items():
+            if dest in candidates and runner.get(r_key) is not None:
+                return True
+    return False
+
+
+def _parse_with_project_config(parser: argparse.ArgumentParser, given: list[str]) -> argparse.Namespace:
+    """Parse `given` with optional `contextlift.yaml` defaults; CLI flags always win."""
+    from .config import apply_config_defaults, load_project_config
+
+    config = load_project_config()
+    choices = parser._subparsers._group_actions[0].choices
+    subcommand = None
+    skip_next = False
+    for token in given:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--workspace":
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        if token in choices:
+            subcommand = token
+            break
+
+    relaxed: list[argparse.Action] = []
+    subparser = choices.get(subcommand) if subcommand else None
+    if config and subparser is not None and not any(t in ("-h", "--help") for t in given):
+        for action in subparser._actions:
+            if action.required and _config_has_dest(config, action.dest):
+                action.required = False
+                relaxed.append(action)
+
+    try:
+        args = parser.parse_args(given)
+    finally:
+        for action in relaxed:
+            action.required = True
+
+    if config:
+        explicit_keys: set[str] = {"command"}
+        if os.environ.get("CONTEXTLIFT_WORKSPACE"):
+            explicit_keys.add("workspace")
+        opt_map: dict[str, str] = {}
+        for act in parser._actions:
+            for opt in act.option_strings:
+                opt_map[opt] = act.dest
+        chosen_sub = choices.get(getattr(args, "command", None) or "")
+        if chosen_sub is not None:
+            for act in chosen_sub._actions:
+                for opt in act.option_strings:
+                    opt_map[opt] = act.dest
+        for token in given:
+            if not token.startswith("-"):
+                continue
+            flag = token.split("=", 1)[0]
+            if flag in opt_map:
+                explicit_keys.add(opt_map[flag])
+        apply_config_defaults(args, config, explicit_keys=explicit_keys)
+        for action in relaxed:
+            if getattr(args, action.dest, None) is None:
+                opt_label = "/".join(action.option_strings) or action.dest
+                parser.error(f"the following arguments are required: {opt_label}")
+    return args
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse args and dispatch; returns the process exit code.
 
@@ -8074,14 +8687,6 @@ def main(argv: list[str] | None = None) -> int:
     recorded run directory; without it, nothing about a command changes.
     """
     given = list(argv) if argv is not None else sys.argv[1:]
-    if "--workspace" in given and given.index("--workspace") > 0 and given[0] not in ("-h", "--help"):
-        # the global flag after the command is the first thing a new operator
-        # types; argparse's "unrecognized arguments" does not say where it goes
-        at = given.index("--workspace")
-        rest = [a for i, a in enumerate(given) if i not in (at, at + 1)]
-        print("put --workspace DIR before the command: contextlift --workspace DIR "
-              + " ".join(rest), file=sys.stderr)
-        return 2
     if "--help-all" in given:
         parser = _build_parser(show_all=True)
         # Grouped, not a flat list of 48. The families are the answer to "why
@@ -8091,7 +8696,8 @@ def main(argv: list[str] | None = None) -> int:
                          + grouped_verbs(choices))
         parser.print_help()
         return 0
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = _parse_with_project_config(parser, given)
     args._raw_argv = list(given)
     # The command name, onto every BigQuery job this process runs as a
     # label. Taken from the handler rather than from argv because a handler

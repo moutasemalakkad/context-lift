@@ -226,7 +226,23 @@ def make_reproduces(
             row for row in rows
             if not str((answers.get((arm.arm_id, row[0])) or {}).get("matched_example") or "").strip()
         ]
-        scored = evaluate(executor, scored_rows, extra_columns=extra_columns)
+        err_classes = {
+            row[0]: str((answers.get((arm.arm_id, row[0])) or {}).get("error_class") or "")
+            for row in scored_rows
+            if (answers.get((arm.arm_id, row[0])) or {}).get("error_class")
+        }
+        err_details = {
+            row[0]: str((answers.get((arm.arm_id, row[0])) or {}).get("note") or "")
+            for row in scored_rows
+            if (answers.get((arm.arm_id, row[0])) or {}).get("note")
+        }
+        scored = evaluate(
+            executor,
+            scored_rows,
+            extra_columns=extra_columns,
+            error_classes=err_classes or None,
+            error_details=err_details or None,
+        )
         reproduced = report_reproduces_break(scored, gold.id, adjusted=adjusted)
         if on_step is not None:
             on_step(subset, arm, scored, reproduced)

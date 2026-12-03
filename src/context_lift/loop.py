@@ -551,6 +551,19 @@ class Job:
 
 
 JOBS: dict[str, Job] = {}
+_JOBS_LOCK = threading.Lock()
+
+
+def get_job(job_id: str) -> Job | None:
+    """Thread-safe lookup in `JOBS`."""
+    with _JOBS_LOCK:
+        return JOBS.get(job_id)
+
+
+def list_jobs() -> list[Job]:
+    """Thread-safe snapshot of tracked jobs."""
+    with _JOBS_LOCK:
+        return list(JOBS.values())
 
 
 def _inside(workspace: pathlib.Path, path: str) -> bool:
@@ -827,27 +840,32 @@ def start_job(workspace: pathlib.Path, command: str, args: list[str],
         return argv
 
     job = Job(uuid.uuid4().hex[:10], [full(command, args)] + [full(c[0], c[1:]) for c in (then or [])])
-    JOBS[job.id] = job
+    with _JOBS_LOCK:
+        JOBS[job.id] = job
 
     def pump() -> None:
         for number, argv in enumerate(job.argvs):
             if number:
-                job.lines.append(f"--- {number + 1} of {len(job.argvs)}: {shell_line(argv[argv.index('--workspace') + 2:])}")
+                with _JOBS_LOCK:
+                    job.lines.append(f"--- {number + 1} of {len(job.argvs)}: {shell_line(argv[argv.index('--workspace') + 2:])}")
             process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        text=True, bufsize=1, cwd=str(workspace),
                                        env=_subprocess_env())
             assert process.stdout is not None
             for line in process.stdout:
-                job.lines.append(line.rstrip("\n"))
-                # workspace.recorded prints this on stderr (merged here) when
-                # the manifest is written; pin writes pins.json and never does
-                if line.startswith("recorded -> "):
-                    job.run_id = line.split("recorded -> ", 1)[1].strip().rstrip("/").rsplit("/", 1)[-1]
-                    job.run_ids.append(job.run_id)
+                with _JOBS_LOCK:
+                    job.lines.append(line.rstrip("\n"))
+                    # workspace.recorded prints this on stderr (merged here) when
+                    # the manifest is written; pin writes pins.json and never does
+                    if line.startswith("recorded -> "):
+                        job.run_id = line.split("recorded -> ", 1)[1].strip().rstrip("/").rsplit("/", 1)[-1]
+                        job.run_ids.append(job.run_id)
             code = process.wait()
-            if job.exit_code in (None, 0):
-                job.exit_code = code
-        job.done = True
+            with _JOBS_LOCK:
+                if job.exit_code in (None, 0):
+                    job.exit_code = code
+        with _JOBS_LOCK:
+            job.done = True
 
     threading.Thread(target=pump, daemon=True).start()
     return job
@@ -925,6 +943,11 @@ def discover(workspace: pathlib.Path) -> dict:
                 except OSError:
                     continue
                 if "id" in fields and "gold_sql" in fields:
+                    name_lower = path.name.lower()
+                    # Candidate dumps and review sheets are pre-review artifacts;
+                    # reviewed golds/questions CSVs always win over them.
+                    if "candidate" in name_lower or ("keep" in fields and "reason" in fields):
+                        continue
                     csvs.append((0 if "question" in fields else 1, path))
             elif path.suffix in (".sqlite", ".db", ".sqlite3"):
                 dbs.append(path)
@@ -933,7 +956,12 @@ def discover(workspace: pathlib.Path) -> dict:
             elif path.suffix == ".txt" and "schema" in path.name.lower():
                 schemas.append(path)
     if csvs:
-        csvs.sort(key=lambda pair: (pair[0], "question" not in pair[1].name, pair[1].name))
+        csvs.sort(key=lambda pair: (
+            pair[0],
+            "gold" not in pair[1].name.lower(),
+            "question" not in pair[1].name.lower(),
+            pair[1].name,
+        ))
         found["questions"] = str(csvs[0][1].relative_to(workspace))
     if schemas:
         found["schema"] = str(schemas[0].relative_to(workspace))
@@ -978,7 +1006,8 @@ ROUND_STEPS = [("rules", "write the rules"), ("leak", "leak check"),
                ("context arm", "answer with rules"), ("score context", "score with rules"),
                ("compare", "compare")]
 STATE_PHASE = {
-    "need_questions": ("setup", 0), "need_gate": ("setup", 1), "gate_stale": ("setup", 1),
+    "need_questions": ("setup", 0), "need_review": ("setup", 0),
+    "need_gate": ("setup", 1), "gate_stale": ("setup", 1),
     "need_split": ("setup", 2), "need_schema": ("setup", 3),
     "need_baseline": ("setup", 4), "score_baseline": ("setup", 5),
     "baseline_zero": ("round", 0), "need_triage": ("round", 0), "need_rules": ("round", 0),
@@ -1092,6 +1121,97 @@ def shell_line(argv: list[str]) -> str:
     return " ".join(shlex.quote(word) for word in argv)
 
 
+def _discover_candidates_and_sheet(workspace: pathlib.Path, index: dict) -> tuple[str | None, str | None]:
+    """Return `(candidates_rel, review_sheet_rel)` when unreviewed mined candidates exist."""
+    candidates: str | None = None
+    mines = [
+        r for r in index.get("runs", [])
+        if r.get("command") == "mine" and r.get("finished") and r.get("exit_code") == 0
+    ]
+    if mines:
+        newest = max(mines, key=lambda r: r.get("started_at") or "")
+        manifest = _manifest(workspace, newest["run_id"])
+        out_records = manifest.get("outputs", {}).get("out") or []
+        if out_records and out_records[0].get("path"):
+            raw = pathlib.Path(out_records[0]["path"])
+            if not raw.is_absolute():
+                raw = pathlib.Path(manifest["cwd"]) / raw
+            if raw.is_file():
+                candidates = _relative(workspace, str(raw)) or str(raw)
+    if candidates is None:
+        for place in (workspace, workspace / "dataset"):
+            if not place.is_dir():
+                continue
+            for path in sorted(place.iterdir()):
+                if path.suffix == ".csv" and "candidate" in path.name.lower():
+                    candidates = str(path.relative_to(workspace))
+                    break
+            if candidates:
+                break
+
+    sheet: str | None = None
+    for cand in (workspace / "review" / "review.csv", workspace / "review.csv"):
+        if cand.is_file():
+            sheet = str(cand.relative_to(workspace))
+            break
+    if sheet is None:
+        reviews = [
+            r for r in index.get("runs", [])
+            if r.get("command") == "review" and r.get("finished") and r.get("exit_code") == 0
+            and r.get("summary") is None
+        ]
+        if reviews:
+            newest = max(reviews, key=lambda r: r.get("started_at") or "")
+            manifest = _manifest(workspace, newest["run_id"])
+            out_records = manifest.get("outputs", {}).get("out") or []
+            for rec in out_records:
+                p = rec.get("path") or ""
+                if p.endswith(".csv"):
+                    candidate = pathlib.Path(p)
+                    if not candidate.is_absolute():
+                        candidate = pathlib.Path(manifest["cwd"]) / candidate
+                    if candidate.is_file():
+                        sheet = _relative(workspace, str(candidate)) or str(candidate)
+                        break
+    return candidates, sheet
+
+
+def _discover_query_log(workspace: pathlib.Path, index: dict) -> str:
+    """Locate an existing query log CSV in the workspace, or return placeholder."""
+    logs = [
+        r for r in index.get("runs", [])
+        if r.get("command") == "log" and r.get("finished") and r.get("exit_code") == 0
+    ]
+    for r in sorted(logs, key=lambda item: item.get("started_at") or "", reverse=True):
+        manifest = _manifest(workspace, r["run_id"])
+        if manifest.get("options", {}).get("demand"):
+            continue
+        out_records = manifest.get("outputs", {}).get("out") or []
+        if out_records and out_records[0].get("path"):
+            raw = pathlib.Path(out_records[0]["path"])
+            if not raw.is_absolute():
+                raw = pathlib.Path(manifest["cwd"]) / raw
+            if raw.is_file():
+                return _relative(workspace, str(raw)) or str(raw)
+    for place in (workspace, workspace / "dataset"):
+        if not place.is_dir():
+            continue
+        for path in sorted(place.iterdir()):
+            if path.suffix != ".csv":
+                continue
+            low = path.name.lower()
+            if "log" not in low and "queries" not in low:
+                continue
+            try:
+                with open(path, newline="") as handle:
+                    fields = csv.DictReader(handle).fieldnames or []
+            except OSError:
+                continue
+            if "sql" in fields and "gold_sql" not in fields:
+                return str(path.relative_to(workspace))
+    return "<query_log.csv>"
+
+
 def api_next(
     workspace: pathlib.Path,
     *,
@@ -1180,25 +1300,51 @@ def api_next(
                 "blocker_code": blocker_code,
                 **extra}
 
-    if not key["gate"] and not found["questions"]:
-        return step("answer key",
-                    "no questions file yet. Mine candidates from a query log (a CSV with a "
-                    "sql column; the question text is left for you to write), or write "
-                    "dataset/questions.csv by hand with columns id, question, gold_sql",
-                    ["mine", "--db", db, "--queries", "<query_log.csv>",
-                     "--out", "dataset/candidates.csv", "--timeout", "60"],
-                    state="need_questions", label="Copy the mine command", human=True)
-    if not key["gate"]:
+    round_ready = (
+        not key["gate"]
+        and key["split"]
+        and any(r["command"] == "round" and r["finished"] and r["exit_code"] == 0 for r in index["runs"])
+        and index["pins"].get("baseline")
+        and index["pins"].get("candidate")
+    )
+    if not key["gate"] and not round_ready:
+        if not found["questions"]:
+            cand_rel, sheet_rel = _discover_candidates_and_sheet(workspace, index)
+            if cand_rel is not None or sheet_rel is not None:
+                if sheet_rel is not None:
+                    return step("review",
+                                "finish the human review sheet and write curated golds.csv before gating",
+                                ["review", "--sheet", sheet_rel, "--out", "dataset/golds.csv"],
+                                state="need_review", stage="answer key",
+                                label="Finish reviewing candidates", human=True)
+                return step("review",
+                            "mined candidates need human review before becoming a gold answer key",
+                            ["review", "--candidates", cand_rel or "dataset/candidates.csv", "--out", "review"],
+                            state="need_review", stage="answer key",
+                            label="Prepare the candidate review sheet", human=True)
+            scope_flags = (
+                ["--datasets", ",".join(found["datasets"])]
+                if found["datasets"]
+                else ["--all-datasets"]
+            )
+            query_log = _discover_query_log(workspace, index)
+            return step("answer key",
+                        "no questions file yet. Mine candidates from a query log (a CSV with a "
+                        "sql column; the question text is left for you to write), or write "
+                        "dataset/questions.csv by hand with columns id, question, gold_sql",
+                        ["mine", "--db", db, *scope_flags, "--queries", query_log,
+                         "--out", "dataset/candidates.csv", "--timeout", "60"],
+                        state="need_questions", label="Copy the mine command", human=True)
         return step("gate", "audit the answer key before trusting any score",
                     ["gate", "--db", db, "--golds", found["questions"] or "<questions.csv>",
                      "--timeout", "60"], state="need_gate", label="Check the answer key")
-    if key["gate"]["stale"]:
+    if key["gate"] and key["gate"]["stale"]:
         blockers.append("the answer key changed since gate ran")
         return step("gate", "the golds file on disk changed since the last audit",
                     ["gate", "--db", db, "--golds", key["gate"]["path"], "--timeout", "60"],
                     state="gate_stale", label="Check the answer key again",
                     blocker_code="answer_key_changed")
-    gate_manifest = _manifest(workspace, key["gate"]["run_id"])
+    gate_manifest = _manifest(workspace, key["gate"]["run_id"]) if key["gate"] else {"outputs": {}}
     clean_copy = gate_manifest["outputs"].get("clean_out", [{}])[0].get("copy")
     clean_path = f"runs/{key['gate']['run_id']}/{clean_copy}" if clean_copy else "<clean golds.csv>"
     if not key["split"]:
@@ -1552,7 +1698,8 @@ def api_next(
         for run_id in arm["generate_runs"]:
             manifest = _manifest(workspace, run_id)
             for record in manifest.get("outputs", {}).get("out") or []:
-                if record.get("sha256"):
+                path_val = str(record.get("copy") or record.get("path") or "")
+                if record.get("sha256") and not path_val.endswith("_routing.csv"):
                     outputs.append((record["sha256"], absolute(manifest, record["path"])))
         pending: list[str] = []
         for sha in dict.fromkeys(sha for sha, _ in outputs):
@@ -1579,8 +1726,12 @@ def api_next(
 
     pending = unscored(baseline)
     if pending:
-        n_files = sum(len(_manifest(workspace, rid).get("outputs", {}).get("out") or [])
-                      for rid in baseline["generate_runs"])
+        n_files = sum(
+            1
+            for rid in baseline["generate_runs"]
+            for record in (_manifest(workspace, rid).get("outputs", {}).get("out") or [])
+            if not str(record.get("copy") or record.get("path") or "").endswith("_routing.csv")
+        )
         return score_step(baseline, pending,
                           f"execute every baseline query and compare result sets "
                           f"({len(baseline['score_runs'])} of {n_files} runs scored)", "score baseline")
@@ -1773,11 +1924,24 @@ def fingerprint(workspace: pathlib.Path) -> str:
     """Cheap change detector: names and mtimes of run folders, plus the working
     rules file. The chat hashes it to notice work done in another terminal.
     Without the rules it would miss a file the person just saved in an editor.
-    Measured on a 36-run workspace: 0.3 ms, against 15.8 ms to build the index."""
+    Measured on a 36-run workspace: 0.3 ms, against 15.8 ms to build the index.
+    Never mutates index.json.
+    """
     digest = hashlib.sha256()
-    for path in sorted((workspace / "runs").glob("*/manifest.json")):
-        digest.update(f"{path.parent.name}:{path.stat().st_mtime_ns}".encode())
-    working = (api_context(workspace).get("working") or {}).get("sha256") or ""
+    runs_dir = workspace / "runs"
+    if runs_dir.is_dir():
+        for path in sorted(runs_dir.glob("*/manifest.json")):
+            try:
+                digest.update(f"{path.parent.name}:{path.stat().st_mtime_ns}".encode())
+            except OSError:
+                continue
+    working = ""
+    working_path = workspace / "context" / "rules.md"
+    try:
+        if working_path.is_file():
+            working = sha256_of_file(working_path)
+    except OSError:
+        working = ""
     digest.update(working.encode())
     return digest.hexdigest()[:16]
 

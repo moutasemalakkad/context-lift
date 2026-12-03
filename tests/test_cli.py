@@ -2079,10 +2079,10 @@ def test_every_verdict_the_scorer_can_print_has_a_meaning():
     """A code with no meaning is the defect; a meaning with no code is dead
     text. Both directions checked, so neither drifts."""
     from context_lift.harness import (GOLD_ERROR, PRED_ERROR, PRED_ROW_CAP_EXCEEDED,
-                                  ROW_CAP_HIT, VERDICT_MEANINGS)
+                                  REFUSED, ROW_CAP_HIT, VERDICT_MEANINGS)
 
     printable = {"MATCH", "MISMATCH", "EMPTY_ONE", "EMPTY_BOTH", PRED_ERROR,
-                 GOLD_ERROR, ROW_CAP_HIT, PRED_ROW_CAP_EXCEEDED}
+                 GOLD_ERROR, REFUSED, ROW_CAP_HIT, PRED_ROW_CAP_EXCEEDED}
 
     assert set(VERDICT_MEANINGS) == printable
     assert all(VERDICT_MEANINGS[name] for name in printable)

@@ -42,6 +42,7 @@ calls produces a count that is wrong in a way nobody can see.
 """
 from __future__ import annotations
 
+import threading
 from importlib.metadata import PackageNotFoundError, version as _installed_version
 
 # The PUBLISHED name: the string that shows up in Google's request records
@@ -206,16 +207,19 @@ def caller() -> str:
 # is plumbing that gets forgotten at one of them, leaving some jobs labelled
 # and some not. `main` sets it once.
 _stage = ""
+_stage_lock = threading.Lock()
 
 
 def set_stage(stage: str) -> None:
     """Called once, by the CLI, with the subcommand name."""
     global _stage
-    _stage = stage or ""
+    with _stage_lock:
+        _stage = stage or ""
 
 
 def stage() -> str:
-    return _stage
+    with _stage_lock:
+        return _stage
 
 
 def job_labels(stage_name: str | None = None) -> dict[str, str]:
@@ -232,7 +236,9 @@ def job_labels(stage_name: str | None = None) -> dict[str, str]:
     failing the job, because a label is not worth losing a query over.
     """
     labels = {"app": NAME, "caller": caller()}
-    name = _stage if stage_name is None else stage_name
+    with _stage_lock:
+        current = _stage
+    name = current if stage_name is None else stage_name
     cleaned = "".join(c if (c.isalnum() or c in "-_") else "_"
                       for c in (name or "").lower())[:63]
     if cleaned:

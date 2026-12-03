@@ -34,8 +34,44 @@ import traceback
 from collections import Counter
 
 from . import __version__
+from .io_atomic import FileLock, atomic_write_json, locked_json_update
 
 SCHEMA_VERSION = 1
+
+
+class UnsupportedSchemaVersion(ValueError):
+    """Raised when a workspace JSON artifact declares an unsupported schema_version."""
+
+
+def _validate_schema_version(data: dict, source: str | os.PathLike) -> None:
+    """Validate `schema_version` when present on a workspace JSON file."""
+    if not isinstance(data, dict) or "schema_version" not in data:
+        return
+    ver = data["schema_version"]
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver != SCHEMA_VERSION:
+        raise UnsupportedSchemaVersion(
+            f"{source}: unsupported schema_version {ver!r} (expected {SCHEMA_VERSION})"
+        )
+
+
+def _json_safe(value):
+    """Normalize nested dicts/lists so non-JSON scalars serialize deterministically."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return str(value)
+
+
+def _is_routing_sidecar(record: dict) -> bool:
+    """True when a generate output record is a `_routing.csv` sidecar file."""
+    for key in ("copy", "path"):
+        val = str(record.get(key) or "").strip()
+        if val.endswith("_routing.csv"):
+            return True
+    return False
 
 # Flags whose value is a path the command WRITES. Everything else that names
 # an existing file is an input. The `_repK` expansion for `generate --reps`
@@ -156,10 +192,15 @@ def serialize_gold_cache(
     """
     if not hash_only:
         return {
+            "schema_version": SCHEMA_VERSION,
             "db": db,
             "mode": "rows",
             "golds": {
-                sql: {"rows": r.rows, "error": r.error, "truncated": r.truncated}
+                sql: {
+                    "rows": _json_safe(r.rows),
+                    "error": r.error,
+                    "truncated": bool(r.truncated),
+                }
                 for sql, r in cache.items()
             },
         }
@@ -175,6 +216,7 @@ def serialize_gold_cache(
             "truncated": bool(r.truncated),
         }
     return {
+        "schema_version": SCHEMA_VERSION,
         "db": db,
         "mode": "hash-only",
         "golds": entries,
@@ -189,24 +231,54 @@ def write_gold_cache(
     hash_only: bool = False,
     prior_hashes: dict | None = None,
 ) -> None:
-    """Write a gold cache file with 0o600 permissions on POSIX."""
+    """Merge and write a gold cache file atomically under FileLock with 0o600 permissions."""
     file = pathlib.Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        serialize_gold_cache(db, cache, hash_only=hash_only, prior_hashes=prior_hashes),
-        indent=1,
-        default=str,
-        ensure_ascii=False,
+    fresh = _json_safe(
+        serialize_gold_cache(db, cache, hash_only=hash_only, prior_hashes=prior_hashes)
     )
-    file.write_text(payload, encoding="utf-8")
-    chmod_600(file)
+
+    def _merge(current):
+        if not isinstance(current, dict) or not current:
+            return fresh
+        _validate_schema_version(current, file)
+        if current.get("db") != db:
+            return fresh
+        merged_golds: dict = {}
+        existing = current.get("golds") or {}
+        if isinstance(existing, dict):
+            for sql, entry in existing.items():
+                if not isinstance(entry, dict):
+                    continue
+                if hash_only:
+                    if "rows_sha256" in entry:
+                        merged_golds[sql] = entry
+                    elif "rows" in entry:
+                        rows = entry.get("rows") or []
+                        cols = sorted(
+                            {str(k) for row in rows if isinstance(row, dict) for k in row}
+                        )
+                        merged_golds[sql] = {
+                            "rows_sha256": hash_result_rows(rows),
+                            "row_count": len(rows),
+                            "columns": cols,
+                            "error": entry.get("error"),
+                            "truncated": bool(entry.get("truncated")),
+                        }
+                else:
+                    merged_golds[sql] = entry
+        merged_golds.update(fresh.get("golds") or {})
+        fresh["golds"] = merged_golds
+        return fresh
+
+    locked_json_update(file, _merge, mode=0o600, indent=1)
 
 
 def load_gold_cache(
     path: str | os.PathLike,
     db: str | None,
 ) -> tuple[dict, dict, bool, str | None]:
-    """Load an existing gold cache file.
+    """Load an existing gold cache file safely under FileLock.
 
     Returns `(row_cache, hash_entries, db_mismatch, stored_db)`.
     Hash-only entries carry no raw rows and are kept separate from `row_cache`
@@ -217,12 +289,15 @@ def load_gold_cache(
     file = pathlib.Path(path)
     if not file.is_file():
         return {}, {}, False, None
-    try:
-        stored = json.loads(file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}, {}, False, None
+    lock_file = pathlib.Path(f"{file}.lock")
+    with FileLock(lock_file):
+        try:
+            stored = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}, {}, False, None
     if not isinstance(stored, dict):
         return {}, {}, False, None
+    _validate_schema_version(stored, file)
     stored_db = stored.get("db")
     if stored_db != db:
         return {}, {}, True, stored_db
@@ -326,10 +401,13 @@ def input_paths(manifest: dict, flag: str) -> str | None:
 
 def _paths_in(value) -> list[str]:
     """The file paths a flag value may name: a string, a list of strings, or
-    climb's `LABEL=PATH` form."""
+    climb's `LABEL=PATH` form. Ignores OS errors such as ENAMETOOLONG on long CLI strings."""
     if isinstance(value, str):
         candidate = value.partition("=")[2] if "=" in value else value
-        return [candidate] if pathlib.Path(candidate).is_file() else []
+        try:
+            return [candidate] if candidate and pathlib.Path(candidate).is_file() else []
+        except OSError:
+            return []
     if isinstance(value, list):
         return [p for item in value for p in _paths_in(item)]
     return []
@@ -383,8 +461,35 @@ def _now_iso() -> str:
 
 def write_manifest(run_dir: pathlib.Path, manifest: dict) -> None:
     target = run_dir / "manifest.json"
-    target.write_text(json.dumps(manifest, indent=1))
-    chmod_600(target)
+    atomic_write_json(target, _json_safe(manifest), mode=0o600, indent=1)
+
+
+def read_manifest(path: str | os.PathLike) -> dict:
+    """Read and schema-validate a manifest JSON file."""
+    file = pathlib.Path(path)
+    data = json.loads(file.read_text(encoding="utf-8"))
+    _validate_schema_version(data, file)
+    return data
+
+
+def read_index(workspace: str | os.PathLike) -> dict | None:
+    """Read and schema-validate `index.json` if present."""
+    file = pathlib.Path(workspace) / "index.json"
+    if not file.is_file():
+        return None
+    data = json.loads(file.read_text(encoding="utf-8"))
+    _validate_schema_version(data, file)
+    return data
+
+
+def read_workspace_meta(workspace: str | os.PathLike) -> dict | None:
+    """Read and schema-validate `contextlift.json` if present."""
+    file = pathlib.Path(workspace) / "contextlift.json"
+    if not file.is_file():
+        return None
+    data = json.loads(file.read_text(encoding="utf-8"))
+    _validate_schema_version(data, file)
+    return data
 
 
 # What a workspace leaves out of the user's own git repo: run folders and
@@ -403,20 +508,32 @@ def write_manifest(run_dir: pathlib.Path, manifest: dict) -> None:
 WORKSPACE_GITIGNORE = (
     "runs/\narms/\ncache/\n*.sqlite\n*.duckdb\n*.db\n"
     "verdict.*\npseudonyms.json\nholdout_ledger.json\n"
-    ".chat_history\nindex.json\ncontextlift.json\n"
+    ".chat_history\nindex.json\ncontextlift.json\n*.lock\n"
 )
 
 
 def _ensure_workspace(workspace: pathlib.Path) -> None:
     workspace.mkdir(parents=True, exist_ok=True)
     marker = workspace / "contextlift.json"
-    if not marker.exists():
-        marker.write_text(json.dumps({
-            "schema_version": SCHEMA_VERSION,
-            "name": workspace.resolve().name,
-            "created_at": _now_iso(),
-        }, indent=1))
-        chmod_600(marker)
+    with FileLock(workspace / "contextlift.json.lock"):
+        if not marker.exists():
+            atomic_write_json(
+                marker,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "name": workspace.resolve().name,
+                    "created_at": _now_iso(),
+                },
+                mode=0o600,
+                indent=1,
+            )
+        else:
+            try:
+                existing = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                existing = None
+            if isinstance(existing, dict):
+                _validate_schema_version(existing, marker)
     # written once; a person may edit it afterwards and the edit is kept
     gitignore = workspace / ".gitignore"
     if not gitignore.exists():
@@ -614,12 +731,13 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
         (workspace / "cache").mkdir(exist_ok=True)
     runs_dir = workspace / "runs"
     runs_dir.mkdir(exist_ok=True)
-    protect_runs_from_git(runs_dir)
+    with FileLock(workspace / ".runs.lock"):
+        protect_runs_from_git(runs_dir)
+        run_id = new_run_id(runs_dir, args.command)
+        run_dir = runs_dir / run_id
+        (run_dir / "outputs").mkdir(parents=True)
     for line in git_exposure_warning(workspace):
         print(line, file=sys.stderr)
-    run_id = new_run_id(runs_dir, args.command)
-    run_dir = runs_dir / run_id
-    (run_dir / "outputs").mkdir(parents=True)
 
     for flag, name in DEFAULT_OUTPUTS.get(args.command, {}).items():
         if getattr(args, flag, None) is None:
@@ -635,16 +753,26 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
         if key in HASH_ONLY_FLAGS and isinstance(value, str):
             if value.startswith("bq://"):
                 inputs[key] = {"path": value, "sha256": None, "kind": "bigquery"}
-            elif key == "db" or pathlib.Path(value).is_file():
-                # a gold cache that does not exist yet is not an input;
-                # the database is recorded even when the path is wrong
-                inputs[key] = _file_record(value, None, used_names)
+            else:
+                try:
+                    is_file = bool(value) and pathlib.Path(value).is_file()
+                except OSError:
+                    is_file = False
+                if key == "db" or is_file:
+                    # a gold cache that does not exist yet is not an input;
+                    # the database is recorded even when the path is wrong
+                    inputs[key] = _file_record(value, None, used_names)
             continue
-        if key in DIRECTORY_INPUT_FLAGS and isinstance(value, str) and pathlib.Path(value).is_dir():
-            files = [str(f) for f in sorted(pathlib.Path(value).iterdir()) if f.is_file()]
-            inputs[key] = [_file_record(f, run_dir / "inputs", used_names) for f in files]
-            options[key] = value
-            continue
+        if key in DIRECTORY_INPUT_FLAGS and isinstance(value, str):
+            try:
+                is_dir = bool(value) and pathlib.Path(value).is_dir()
+            except OSError:
+                is_dir = False
+            if is_dir:
+                files = [str(f) for f in sorted(pathlib.Path(value).iterdir()) if f.is_file()]
+                inputs[key] = [_file_record(f, run_dir / "inputs", used_names) for f in files]
+                options[key] = value
+                continue
         paths = _paths_in(value)
         if paths:
             records = [_file_record(p, run_dir / "inputs", used_names)
@@ -764,7 +892,9 @@ def read_pins(workspace: str | os.PathLike) -> dict:
     path = pathlib.Path(workspace) / "pins.json"
     pins = {"baseline": None, "candidate": None}
     if path.exists():
-        pins.update(json.loads(path.read_text()))
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        _validate_schema_version(loaded, path)
+        pins.update(loaded)
     return pins
 
 
@@ -852,8 +982,8 @@ def effective_pins(explicit: dict, arms: list[dict]) -> dict:
 
 def write_pins(workspace: str | os.PathLike, pins: dict) -> None:
     target = pathlib.Path(workspace) / "pins.json"
-    target.write_text(json.dumps(pins, indent=1))
-    chmod_600(target)
+    with FileLock(pathlib.Path(f"{target}.lock")):
+        atomic_write_json(target, _json_safe(pins), mode=0o600, indent=1)
 
 
 def _records(value) -> list[dict]:
@@ -1014,10 +1144,11 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
     manifests: list[tuple[pathlib.Path, dict]] = []
     for manifest_path in sorted(runs_dir.glob("*/manifest.json")):
         try:
-            manifests.append((manifest_path.parent,
-                              json.loads(manifest_path.read_text())))
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        _validate_schema_version(loaded, manifest_path)
+        manifests.append((manifest_path.parent, loaded))
 
     # output hash -> the runs that wrote it, oldest first; the basis of every
     # lineage link. Byte-identical outputs (temperature-0 repetitions) share
@@ -1173,8 +1304,10 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
             entry["sets"].append(group)
         group["generate_runs"].append(manifest["run_id"])
         for records in manifest.get("outputs", {}).values():
-            group["predictions"] += [r["sha256"] for r in _records(records)
-                                     if r.get("sha256")]
+            group["predictions"] += [
+                r["sha256"] for r in _records(records)
+                if r.get("sha256") and not _is_routing_sidecar(r)
+            ]
         cost = (manifest.get("telemetry") or {}).get("estimated_cost_usd")
         if cost:
             entry["cost_usd"] = round((entry["cost_usd"] or 0.0) + cost, 4)
@@ -1248,10 +1381,6 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
     # before anything has created the workspace, so make it rather than crash
     # with a FileNotFoundError on the temp file.
     workspace.mkdir(parents=True, exist_ok=True)
-    # unique per call: two threads rebuilding at once (the viewer fetches
-    # two endpoints in parallel) must not race on one temp name
-    temp = workspace / f"index.json.{os.getpid()}.{threading.get_ident()}.tmp"
-    temp.write_text(json.dumps(index, indent=1))
-    chmod_600(temp)
-    os.replace(temp, target)
+    with FileLock(workspace / "index.json.lock"):
+        atomic_write_json(target, _json_safe(index), mode=0o600, indent=1)
     return index

@@ -37,12 +37,14 @@ from typing import Callable
 
 from .compare import compare
 from .executor import ExecResult, Executor
+from .io_atomic import JsonlCheckpoint, atomic_write_json
 from .judge import judge as judge_call
 from .metrics import Proportion, proportion
 
 # Verdicts beyond the comparator's own (MATCH/MISMATCH/EMPTY_ONE/EMPTY_BOTH).
 GOLD_ERROR = "GOLD_ERROR"
 PRED_ERROR = "PRED_ERROR"
+REFUSED = "REFUSED"
 ROW_CAP_HIT = "ROW_CAP_HIT"
 PRED_ROW_CAP_EXCEEDED = "PRED_ROW_CAP_EXCEEDED"
 
@@ -56,6 +58,7 @@ VERDICT_MEANINGS = {
     "EMPTY_ONE": "one side returned no rows and the other returned some",
     "EMPTY_BOTH": "both sides returned no rows, so nothing was measured",
     "PRED_ERROR": "the agent's query did not run",
+    "REFUSED": "the agent refused to answer rather than emitting SQL",
     "GOLD_ERROR": "the answer key's own query did not run",
     "ROW_CAP_HIT": "a row cap cut the answer key, so it cannot be compared",
     "PRED_ROW_CAP_EXCEEDED": "the prediction exceeded the row cap while the answer key did not",
@@ -215,9 +218,7 @@ def save_report(report: EvalReport, path: str | pathlib.Path) -> pathlib.Path:
     the analysis afterwards is free. Persisting the outcome means ablate, climb
     and triage can be re-run, re-pooled and re-read without paying twice.
     """
-    path = pathlib.Path(path)
-    path.write_text(json.dumps(report.to_dict(), indent=1))
-    return path
+    return atomic_write_json(path, report.to_dict(), indent=1)
 
 
 def load_report(path: str | pathlib.Path, confidence: float = 0.95) -> EvalReport:
@@ -226,6 +227,21 @@ def load_report(path: str | pathlib.Path, confidence: float = 0.95) -> EvalRepor
     data = json.loads(pathlib.Path(path).read_text())
     results = [QuestionResult(**r) for r in data["results"]]
     return _report_from_results(results, confidence)
+
+
+def _load_checkpoint_results(checkpoint: str | pathlib.Path) -> dict[str, QuestionResult]:
+    """Load checkpointed results from O(1) JSONL or legacy JSON checkpoint files."""
+    path = pathlib.Path(checkpoint)
+    if not path.exists():
+        return {}
+    allowed_fields = {f.name for f in dataclasses.fields(QuestionResult)}
+    done: dict[str, QuestionResult] = {}
+    for rec in JsonlCheckpoint(path).read_records():
+        if "id" not in rec or "verdict" not in rec:
+            continue
+        clean = {k: v for k, v in rec.items() if k in allowed_fields}
+        done[str(clean["id"])] = QuestionResult(**clean)
+    return done
 
 
 def _needs_judge(result: QuestionResult) -> bool:
@@ -245,7 +261,7 @@ def rows_needing_judge(checkpoint: str | pathlib.Path) -> list[str]:
     path = pathlib.Path(checkpoint)
     if not path.exists():
         return []
-    return [r.id for r in load_report(path).results if _needs_judge(r)]
+    return [r.id for r in _load_checkpoint_results(path).values() if _needs_judge(r)]
 
 
 def _result_col_count(result: ExecResult) -> int:
@@ -329,14 +345,36 @@ class _Answers:
         return found
 
 
+def _prediction_refusal(
+    prediction: tuple,
+    error_classes: dict[str, str] | None = None,
+    error_details: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Return `(is_refused, detail)` when a prediction row represents REFUSED."""
+    id_ = prediction[0]
+    err_class = (
+        (error_classes or {}).get(id_)
+        or (prediction[4] if len(prediction) > 4 else None)
+    )
+    if str(err_class or "").strip().upper() == REFUSED:
+        detail = str((error_details or {}).get(id_) or "").strip()
+        return True, detail or "the agent refused to answer rather than emitting SQL"
+    return False, ""
+
+
 def _evaluate_one(
     answers: _Answers,
     prediction: Prediction,
     judge_backend: Callable[[str], str] | None,
     extra_columns: str = "reject",
+    error_classes: dict[str, str] | None = None,
+    error_details: dict[str, str] | None = None,
 ) -> QuestionResult:
     """Score a single prediction; never raises (errors become verdicts)."""
-    id_, question, gold_sql, pred_sql = prediction
+    id_, question, gold_sql, pred_sql = prediction[:4]
+    is_refused, refusal_detail = _prediction_refusal(
+        prediction, error_classes, error_details
+    )
 
     gold = answers.gold(gold_sql)
     if not gold.ok:
@@ -344,6 +382,18 @@ def _evaluate_one(
         return QuestionResult(
             id_, question, GOLD_ERROR, None, None, False, "",
             f"gold failed: {gold.error}",
+        )
+
+    if is_refused:
+        if gold.truncated:
+            return QuestionResult(
+                id_, question, ROW_CAP_HIT, None, None, False, "",
+                "the row cap cut the answer key, so the two cannot be compared. "
+                "Raise --row-cap or narrow the question",
+            )
+        return QuestionResult(
+            id_, question, REFUSED, False, False, False, "",
+            refusal_detail,
         )
 
     pred = answers.pred(pred_sql)
@@ -439,6 +489,8 @@ def evaluate(
     checkpoint: str | pathlib.Path | None = None,
     extra_columns: str = "reject",
     workers: int = 1,
+    error_classes: dict[str, str] | None = None,
+    error_details: dict[str, str] | None = None,
 ) -> EvalReport:
     """Score every prediction and return an EvalReport.
 
@@ -469,10 +521,10 @@ def evaluate(
     # Checkpointing exists because a six-arm run died with its shell after five
     # arms and threw away work already paid for. Questions already in the file
     # are skipped, so a restart resumes rather than re-executing.
-    done: dict[str, QuestionResult] = {}
-    if checkpoint and pathlib.Path(checkpoint).exists():
-        for item in json.loads(pathlib.Path(checkpoint).read_text())["results"]:
-            done[item["id"]] = QuestionResult(**item)
+    ckpt = JsonlCheckpoint(checkpoint) if checkpoint else None
+    done: dict[str, QuestionResult] = (
+        _load_checkpoint_results(checkpoint) if checkpoint else {}
+    )
     if judge_backend is not None:
         # a checkpointed disagreement no judge saw goes back to the queue:
         # the file has its verdict but not its rows, and a field run that
@@ -488,22 +540,32 @@ def evaluate(
     golds = list(dict.fromkeys(predictions[i][2] for i in todo
                                if not answers.has(predictions[i][2])))
     _run_all(answers.gold, golds, workers)
-    preds = list(dict.fromkeys(predictions[i][3] for i in todo
-                               if not answers.has(predictions[i][3])))
+    preds = list(dict.fromkeys(
+        predictions[i][3] for i in todo
+        if not _prediction_refusal(predictions[i], error_classes, error_details)[0]
+        and predictions[i][3] is not None
+        and not answers.has(predictions[i][3])
+    ))
     _run_all(answers.pred, preds, workers)
 
     save_lock = threading.Lock()
 
     def score(index: int) -> None:
         prediction = predictions[index]
-        scored = _evaluate_one(answers, prediction, judge_backend,
-                               extra_columns=extra_columns)
+        scored = _evaluate_one(
+            answers, prediction, judge_backend,
+            extra_columns=extra_columns,
+            error_classes=error_classes,
+            error_details=error_details,
+        )
         scored = dataclasses.replace(scored, answer=prediction[3])
         with save_lock:
             slots[index] = scored
-            if checkpoint:
-                save_report(_report_from_results(
-                    [r for r in slots if r is not None], confidence), checkpoint)
+            if ckpt is not None:
+                ckpt.append(dataclasses.asdict(scored))
 
     _run_all(score, todo, workers)
-    return _report_from_results([r for r in slots if r is not None], confidence)
+    report = _report_from_results([r for r in slots if r is not None], confidence)
+    if checkpoint and todo and str(checkpoint).lower().endswith(".json"):
+        save_report(report, checkpoint)
+    return report

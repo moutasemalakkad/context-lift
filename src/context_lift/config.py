@@ -456,7 +456,7 @@ _TOP_LEVEL_TO_ARG = {
 _RUNNER_TO_ARG = {
     "backend": ("backend",),
     "model": ("model",),
-    "command": ("command", "runner_command"),
+    "command": ("runner_command", "command"),
     "runner_command": ("runner_command", "command"),
     "runner_version": ("runner_version",),
     "project": ("project",),

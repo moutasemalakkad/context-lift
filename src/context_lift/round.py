@@ -39,8 +39,9 @@ from .power import DEFAULT_TARGET_POINTS
 from .gates import (Gate, answers_with_no_sql, holdout_reads, pasted_sql,
                     stored_example_lookups, template_twins, resolvable_lift)
 from .harness import EvalReport, evaluate
+from .io_atomic import JsonlCheckpoint
 from .leakage import SPLIT_SEED, check_leakage, split_golds
-from .runners import Arm
+from .runners import REFUSED, Arm
 
 # The repeat marker in a scored id. `ablate` already reads this shape to tell
 # repetitions of one question from different questions.
@@ -99,6 +100,9 @@ class RoundResult:
     # Only the working set may guide the next context revision. Keeping its
     # treatment score preserves comparator details for offline triage.
     treatment_report: EvalReport | None = None
+    curate_control_report: EvalReport | None = None
+    holdout_control_report: EvalReport | None = None
+    holdout_treatment_report: EvalReport | None = None
     # Reserved question ids that actually had predictions scored in this round.
     # Empty when the round stopped pre-flight (e.g. gate failure or budget refusal).
     holdout_scored_ids: list[str] = field(default_factory=list)
@@ -438,19 +442,31 @@ def project_mismatches(golds, arm) -> dict[str, tuple[str, str]]:
     return found
 
 
-def _tables_of(gold_sql: str, arm: Arm) -> set[str]:
-    """The tables one gold's SQL reads, in the arm's own key form.
+def _tables_of(gold_sql: str, arm: Arm | None) -> set[str]:
+    """The tables one gold's SQL reads, normalized to the arm's key form.
 
-    A name with one part is a CTE alias, not a table: mining one estate's
-    SQL returned `base_cte` beside real tables, and passing that to the API
-    is a 400. Dropped rather than counted as missing, because a CTE is not
-    something a spec could ever carry.
+    Supports 1-part (`orders`), 2-part (`finance.orders`), and 3-part
+    (`project.dataset.table`) names cleanly. CTE aliases defined in `WITH`
+    clauses are excluded upstream by `mine.tables_named`.
     """
     from .mine import tables_named
+    arm_keys = (
+        {_arm_table_key(t) for t in arm.tables}
+        if (arm is not None and arm.tables)
+        else set()
+    )
     keys = set()
     for name in tables_named(gold_sql):
         key = _arm_table_key(name)
         if "." in key:
+            keys.add(key)
+        elif arm_keys:
+            if key in arm_keys:
+                keys.add(key)
+            else:
+                matches = [ak for ak in arm_keys if ak.endswith(f".{key}")]
+                keys.add(matches[0] if len(matches) == 1 else key)
+        else:
             keys.add(key)
     return keys
 
@@ -458,19 +474,15 @@ def _tables_of(gold_sql: str, arm: Arm) -> set[str]:
 def _read_checkpoint(path) -> dict[tuple[str, str], dict]:
     """Answers already paid for, keyed by (arm, scored id).
 
-    A round is dozens of serial calls over several minutes. The first live
-    round died nine minutes in and lost every answer it had already been given.
-    An answer is worth money and a wait, so it is written down as it arrives
-    and reused on the next attempt.
+    Uses `JsonlCheckpoint` so O(1) appends resume cleanly and a truncated or
+    corrupt trailing line left by a crash is ignored without losing prior rows.
     """
     if path is None or not pathlib.Path(path).is_file():
         return {}
     done: dict[tuple[str, str], dict] = {}
-    for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        done[(row["arm"], row["id"])] = row
+    for row in JsonlCheckpoint(path).read_records():
+        if "arm" in row and "id" in row:
+            done[(row["arm"], row["id"])] = row
     return done
 
 
@@ -493,6 +505,7 @@ def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
     """
     done = done or {}
     answers = answers if answers is not None else {}
+    ckpt = JsonlCheckpoint(checkpoint) if checkpoint is not None else None
     rows = []
     total = len(golds) * k
     for index, gold in enumerate(golds):
@@ -517,9 +530,15 @@ def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
                             )
                         budget_state["spent"] = next_total
                 prediction = ask(scored_id, gold.question, arm)
+                raw_sql = getattr(prediction, "pred_sql", None)
+                err_class = getattr(prediction, "error_class", None)
+                is_refusal = (
+                    raw_sql is None
+                    and str(err_class or "").strip().upper() == REFUSED
+                )
                 record = {
                     "arm": arm.arm_id, "id": scored_id,
-                    "pred_sql": getattr(prediction, "pred_sql", None) or "",
+                    "pred_sql": None if is_refusal else (raw_sql or ""),
                     # Everything the answer carried, not only its SQL. The
                     # worklist is built from these: which items were cited,
                     # which answers were a stored example run as written
@@ -531,11 +550,15 @@ def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
                     "job_id": getattr(prediction, "job_id", None),
                     "thought_chars": getattr(prediction, "thought_chars", 0),
                     "retries": getattr(prediction, "retries", 0),
-                    "error_class": getattr(prediction, "error_class", None),
+                    "error_class": err_class,
+                    "turns": getattr(prediction, "turns", 0),
+                    "tool_calls": list(getattr(prediction, "tool_calls", []) or []),
+                    "clarification_asked": bool(getattr(prediction, "clarification_asked", False)),
+                    "cost_usd": getattr(prediction, "cost_usd", None),
+                    "note": getattr(prediction, "note", "") or "",
                 }
-                if checkpoint is not None:
-                    with open(checkpoint, "a", encoding="utf-8") as handle:
-                        handle.write(json.dumps(record) + "\n")
+                if ckpt is not None:
+                    ckpt.append(record)
                 if progress is not None:
                     progress(arm.label, index * k + repeat + 1, total,
                              scored_id, False)
@@ -543,8 +566,10 @@ def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
             # scored id, and keying by id alone lets the second overwrite the
             # first.
             answers[(arm.arm_id, scored_id)] = record
-            rows.append((scored_id, gold.question, gold.gold_sql,
-                         record.get("pred_sql") or ""))
+            rec_sql = record.get("pred_sql")
+            rec_err = str(record.get("error_class") or "").strip().upper()
+            row_sql = None if (rec_sql is None and rec_err == REFUSED) else (rec_sql or "")
+            rows.append((scored_id, gold.question, gold.gold_sql, row_sql))
     return rows
 
 
@@ -572,9 +597,27 @@ def _lookups(control_rows: list[tuple], treatment_rows: list[tuple],
 
 
 def _score(executor, rows: list[tuple], gold_cache: dict,
-           extra_columns: str) -> EvalReport:
-    return evaluate(executor, rows, gold_cache=gold_cache,
-                    extra_columns=extra_columns)
+           extra_columns: str,
+           answers: dict[tuple[str, str], dict] | None = None,
+           arm_id: str | None = None) -> EvalReport:
+    error_classes: dict[str, str] = {}
+    error_details: dict[str, str] = {}
+    if answers is not None and arm_id is not None:
+        for row in rows:
+            sid = row[0]
+            ans = answers.get((arm_id, sid)) or {}
+            err = ans.get("error_class")
+            if err:
+                error_classes[sid] = str(err)
+            note = ans.get("note")
+            if note:
+                error_details[sid] = str(note)
+    return evaluate(
+        executor, rows, gold_cache=gold_cache,
+        extra_columns=extra_columns,
+        error_classes=error_classes or None,
+        error_details=error_details or None,
+    )
 
 
 def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
@@ -691,6 +734,9 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     lookups: dict[str, list[str]] = {}
     pairs: dict[str, tuple[AblationReport | None, int]] = {}
     working_treatment_report: EvalReport | None = None
+    working_control_report: EvalReport | None = None
+    holdout_control_report: EvalReport | None = None
+    holdout_treatment_report: EvalReport | None = None
     holdout_scored_ids: list[str] = []
     budget_state = (
         {"spent": 0.0, "limit": budget_usd, "per_call": usd_per_call}
@@ -718,9 +764,9 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         scored_treatment = [r for r in treatment_rows if r[0] not in looked_up]
 
         control_report = _score(executor, scored_control, gold_cache,
-                                extra_columns)
+                                extra_columns, answers, control.arm_id)
         treatment_report = _score(executor, scored_treatment, gold_cache,
-                                  extra_columns)
+                                  extra_columns, answers, treatment.arm_id)
         if name == "holdout" and (scored_control or scored_treatment):
             holdout_scored_ids = list(dict.fromkeys(
                 r[0].split(REPEAT_MARKER)[0]
@@ -733,9 +779,13 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         rows.extend(_run_rows(name, "treatment", treatment.arm_id,
                               treatment_rows, treatment_report, answers))
         if name == "curate":
+            working_control_report = control_report
             working_treatment_report = treatment_report
             from .triage import triage
             failure_shapes = dict(triage(treatment_report).counts)
+        elif name == "holdout":
+            holdout_control_report = control_report
+            holdout_treatment_report = treatment_report
         # Both arms answered the same golds in this one process, so a
         # difference in what they SCORED can only be a per-arm exclusion --
         # a prediction that hit the row cap, say. Pair what both scored and
@@ -796,6 +846,9 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         control_arm_id=control.arm_id, treatment_arm_id=treatment.arm_id,
         k_repeats=k, calls=calls, rows=rows, failure_shapes=failure_shapes,
         lookups=lookups, treatment_report=working_treatment_report,
+        curate_control_report=working_control_report,
+        holdout_control_report=holdout_control_report,
+        holdout_treatment_report=holdout_treatment_report,
         holdout_scored_ids=holdout_scored_ids,
         control_rate=control_now, checks=checks)
 
@@ -814,9 +867,10 @@ def _run_rows(split: str, arm: str, arm_id: str, asked: list[tuple],
     for scored_id, question, gold_sql, pred_sql in asked:
         result = verdicts.get(scored_id)
         answer = (answers or {}).get((arm_id, scored_id), {})
+        tool_calls = answer.get("tool_calls") or []
         out.append({
             "id": scored_id, "split": split, "arm": arm, "arm_id": arm_id,
-            "question": question, "gold_sql": gold_sql, "pred_sql": pred_sql,
+            "question": question, "gold_sql": gold_sql, "pred_sql": pred_sql or "",
             "verdict": None if result is None else result.verdict,
             "correct": None if result is None else result.execution_correct,
             # What the answer carried besides its SQL. `citations` is a
@@ -834,6 +888,11 @@ def _run_rows(split: str, arm: str, arm_id: str, asked: list[tuple],
             # had been in memory the whole time. `no_sql_in_answer` is the
             # runner's own word for "the stream came back with nothing".
             "error_class": answer.get("error_class") or "",
+            "turns": answer.get("turns") or 0,
+            "tool_calls": json.dumps(tool_calls) if tool_calls else "",
+            "clarification_asked": bool(answer.get("clarification_asked", False)),
+            "cost_usd": answer.get("cost_usd"),
+            "note": answer.get("note") or "",
         })
     return out
 

@@ -279,6 +279,7 @@ class Runner(Protocol):
 
 
 from .command import CommandRunner, build_agent_payload, parse_agent_response  # noqa: E402
+from .prompt import PromptRunner  # noqa: E402
 
 __all__ = [
     "Arm",
@@ -286,6 +287,7 @@ __all__ = [
     "CostSheet",
     "Example",
     "Prediction",
+    "PromptRunner",
     "REFUSED",
     "Runner",
     "Term",
