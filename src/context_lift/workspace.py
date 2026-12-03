@@ -93,10 +93,10 @@ HASH_ONLY_FLAGS = ("db", "gold_cache", "checkpoint")
 GOLD_CACHE_COMMANDS = ("score", "gate", "ablate", "climb", "triage", "attribute")
 
 # argparse bookkeeping, not facts about the run.
-SKIP_OPTION_KEYS = ("func", "command", "workspace")
+SKIP_OPTION_KEYS = ("func", "command", "workspace", "confirmations", "_raw_argv")
 
 # Commands that only read the workspace; recording them would be noise.
-NOT_RECORDED = ("index", "next", "pin", "bundle", "chat")
+NOT_RECORDED = ("index", "next", "pin", "bundle", "chat", "scan")
 
 # Commands whose predictions define an arm (a set of runs that differ only
 # by context and examples).
@@ -109,6 +109,137 @@ def sha256_of_file(path: str | os.PathLike) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def chmod_600(path: str | os.PathLike) -> None:
+    """Restrict a sensitive local file to owner read/write (0o600) on POSIX."""
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def hash_result_rows(rows: list[dict] | None) -> str:
+    """Canonical SHA-256 digest of query result rows (bag semantics).
+
+    Stores no raw cell values; two result sets with the same multiset of rows
+    produce the same digest regardless of row or key order.
+    """
+    if not rows:
+        return hashlib.sha256(b"[]").hexdigest()
+    normalized = sorted(
+        json.dumps(
+            {str(k): v for k, v in row.items()} if isinstance(row, dict) else row,
+            sort_keys=True,
+            default=str,
+            ensure_ascii=False,
+        )
+        for row in rows
+    )
+    payload = "\n".join(normalized).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def serialize_gold_cache(
+    db: str | None,
+    cache: dict,
+    *,
+    hash_only: bool = False,
+    prior_hashes: dict | None = None,
+) -> dict:
+    """Serialize a gold cache to JSON-ready dict.
+
+    When `hash_only=True`, writes only canonical row digests, row counts, and
+    column names so no raw PII rows are persisted to disk.
+    """
+    if not hash_only:
+        return {
+            "db": db,
+            "mode": "rows",
+            "golds": {
+                sql: {"rows": r.rows, "error": r.error, "truncated": r.truncated}
+                for sql, r in cache.items()
+            },
+        }
+    entries: dict[str, dict] = dict(prior_hashes or {})
+    for sql, r in cache.items():
+        rows = r.rows or []
+        cols = sorted({str(k) for row in rows if isinstance(row, dict) for k in row})
+        entries[sql] = {
+            "rows_sha256": hash_result_rows(rows),
+            "row_count": len(rows),
+            "columns": cols,
+            "error": r.error,
+            "truncated": bool(r.truncated),
+        }
+    return {
+        "db": db,
+        "mode": "hash-only",
+        "golds": entries,
+    }
+
+
+def write_gold_cache(
+    path: str | os.PathLike,
+    db: str | None,
+    cache: dict,
+    *,
+    hash_only: bool = False,
+    prior_hashes: dict | None = None,
+) -> None:
+    """Write a gold cache file with 0o600 permissions on POSIX."""
+    file = pathlib.Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        serialize_gold_cache(db, cache, hash_only=hash_only, prior_hashes=prior_hashes),
+        indent=1,
+        default=str,
+        ensure_ascii=False,
+    )
+    file.write_text(payload, encoding="utf-8")
+    chmod_600(file)
+
+
+def load_gold_cache(
+    path: str | os.PathLike,
+    db: str | None,
+) -> tuple[dict, dict, bool, str | None]:
+    """Load an existing gold cache file.
+
+    Returns `(row_cache, hash_entries, db_mismatch, stored_db)`.
+    Hash-only entries carry no raw rows and are kept separate from `row_cache`
+    so a reader never confuses an omitted row payload with a 0-row result.
+    """
+    from .executor import ExecResult
+
+    file = pathlib.Path(path)
+    if not file.is_file():
+        return {}, {}, False, None
+    try:
+        stored = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}, False, None
+    if not isinstance(stored, dict):
+        return {}, {}, False, None
+    stored_db = stored.get("db")
+    if stored_db != db:
+        return {}, {}, True, stored_db
+    row_cache: dict = {}
+    hash_entries: dict = {}
+    for sql, entry in (stored.get("golds") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        if "rows" in entry:
+            row_cache[sql] = ExecResult(
+                rows=[dict(r) for r in entry.get("rows") or []],
+                error=entry.get("error"),
+                truncated=bool(entry.get("truncated")),
+            )
+        elif "rows_sha256" in entry:
+            hash_entries[sql] = dict(entry)
+    return row_cache, hash_entries, False, stored_db
 
 
 def arm_id(context_sha256: str | None, examples_sha256: str | None,
@@ -179,6 +310,7 @@ def _file_record(path: str, copy_dir: pathlib.Path | None,
     target = copy_dir / name
     if source.resolve() != target.resolve():
         shutil.copyfile(source, target)
+    chmod_600(target)
     record["copy"] = str(target.relative_to(copy_dir.parent))
     return record
 
@@ -250,7 +382,9 @@ def _now_iso() -> str:
 
 
 def write_manifest(run_dir: pathlib.Path, manifest: dict) -> None:
-    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    target = run_dir / "manifest.json"
+    target.write_text(json.dumps(manifest, indent=1))
+    chmod_600(target)
 
 
 # What a workspace leaves out of the user's own git repo: run folders and
@@ -266,8 +400,11 @@ def write_manifest(run_dir: pathlib.Path, manifest: dict) -> None:
 # ignore it either. Safe to ignore: `_ensure_workspace` rewrites it when
 # missing, and `share` is the supported way to hand a run to a colleague,
 # not committing the workspace.
-WORKSPACE_GITIGNORE = ("runs/\narms/\ncache/\n*.sqlite\n*.db\n"
-                       ".chat_history\nindex.json\ncontextlift.json\n")
+WORKSPACE_GITIGNORE = (
+    "runs/\narms/\ncache/\n*.sqlite\n*.duckdb\n*.db\n"
+    "verdict.*\npseudonyms.json\nholdout_ledger.json\n"
+    ".chat_history\nindex.json\ncontextlift.json\n"
+)
 
 
 def _ensure_workspace(workspace: pathlib.Path) -> None:
@@ -279,6 +416,7 @@ def _ensure_workspace(workspace: pathlib.Path) -> None:
             "name": workspace.resolve().name,
             "created_at": _now_iso(),
         }, indent=1))
+        chmod_600(marker)
     # written once; a person may edit it afterwards and the edit is kept
     gitignore = workspace / ".gitignore"
     if not gitignore.exists():
@@ -331,9 +469,30 @@ _ROOT_FILES = {
                      "customer's name often enough to matter",
 }
 
+# Sensitive workspace outputs checked whenever they exist on disk inside a git
+# repository, so existing repos with their own .gitignore are warned before
+# cached rows, predictions, verdict bundles, pseudonym maps, or local databases
+# are committed.
+_SENSITIVE_ARTIFACTS = {
+    "cache/": "cached warehouse results (golds.json), which can hold customer rows",
+    "arms/": "generated SQL predictions and routing sidecars over customer questions",
+    "verdict.*": "verdict HTML and JSON bundles carrying questions, SQL, and row previews",
+    "pseudonyms.json": "real-name to alias lookup map, which undoes pseudonymization if published",
+    "holdout_ledger.json": "reserved-question read counts for this workspace",
+    "*.duckdb": "local DuckDB database file holding table data",
+    "*.sqlite": "local SQLite database file holding table data",
+}
+
+
+def _git_is_ignored(workspace: pathlib.Path, rel_path: str) -> bool:
+    checked = subprocess.run(
+        ["git", "-C", str(workspace), "check-ignore", "-q", rel_path],
+        capture_output=True, text=True, timeout=10)
+    return checked.returncode == 0
+
 
 def git_exposure_warning(workspace: pathlib.Path) -> list[str]:
-    """Warn about root files git would commit. Empty when there are none.
+    """Warn about sensitive workspace files git would commit. Empty when none.
 
     `runs/` protects itself with the `.gitignore` above. These cannot: they
     sit at the workspace root, and the root may be the user's own repository,
@@ -362,22 +521,28 @@ def git_exposure_warning(workspace: pathlib.Path) -> list[str]:
             capture_output=True, text=True, timeout=10)
         if inside.returncode != 0 or inside.stdout.strip() != "true":
             return []
-        exposed = []
+        exposed: list[str] = []
         for name in sorted(_ROOT_FILES):
-            checked = subprocess.run(
-                ["git", "-C", str(workspace), "check-ignore", "-q", name],
-                capture_output=True, text=True, timeout=10)
-            if checked.returncode != 0:      # 0 means ignored
+            if not _git_is_ignored(workspace, name):
                 exposed.append(name)
+        for direct in ("cache/", "arms/", "pseudonyms.json", "holdout_ledger.json"):
+            probe = workspace / direct.rstrip("/")
+            if probe.exists() and not _git_is_ignored(workspace, direct):
+                exposed.append(direct)
+        for pattern in ("verdict.*", "*.duckdb", "*.sqlite"):
+            matches = sorted(workspace.glob(pattern))
+            if any(not _git_is_ignored(workspace, m.name) for m in matches):
+                exposed.append(pattern)
     except (OSError, subprocess.SubprocessError):
         return []   # no git, or it misbehaved; this is advice, not a gate
     if not exposed:
         return []
 
+    descriptions = {**_ROOT_FILES, **_SENSITIVE_ARTIFACTS}
     out = ["warning: this workspace is inside a git repository, and these are "
            "not ignored:"]
     for name in exposed:
-        out.append(f"  {name} -- {_ROOT_FILES[name]}")
+        out.append(f"  {name} -- {descriptions[name]}")
     out += [
         "",
         "  runs/ ignores itself. These cannot, because the workspace root may "
@@ -527,6 +692,8 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
         except Exception as exc:  # recorded, then re-raised below
             traceback.print_exc(file=sys.stderr)
             error = exc
+    chmod_600(run_dir / "stdout.txt")
+    chmod_600(run_dir / "stderr.txt")
 
     outputs: dict = {}
     for flag in OUTPUT_FLAGS:
@@ -554,6 +721,9 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
     telemetry = getattr(args, "telemetry", None)
     if telemetry is not None:
         manifest["telemetry"] = telemetry
+    confirmations = getattr(args, "confirmations", None)
+    if confirmations:
+        manifest["confirmations"] = list(confirmations)
     write_manifest(run_dir, manifest)
     rebuild_index(workspace)
     print(f"recorded -> {run_dir}", file=sys.stderr)
@@ -681,7 +851,9 @@ def effective_pins(explicit: dict, arms: list[dict]) -> dict:
 
 
 def write_pins(workspace: str | os.PathLike, pins: dict) -> None:
-    (pathlib.Path(workspace) / "pins.json").write_text(json.dumps(pins, indent=1))
+    target = pathlib.Path(workspace) / "pins.json"
+    target.write_text(json.dumps(pins, indent=1))
+    chmod_600(target)
 
 
 def _records(value) -> list[dict]:
@@ -1080,5 +1252,6 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
     # two endpoints in parallel) must not race on one temp name
     temp = workspace / f"index.json.{os.getpid()}.{threading.get_ident()}.tmp"
     temp.write_text(json.dumps(index, indent=1))
+    chmod_600(temp)
     os.replace(temp, target)
     return index

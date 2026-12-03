@@ -118,6 +118,8 @@ FIELDS = ["id", "question", "latest", "first_broken_in", "times_broken",
 
 def write_csv(history: dict, path: pathlib.Path) -> int:
     """One row per question, one column per round. Returns the row count."""
+    from .csv_safe import csv_safe_row
+
     numbers = [r["n"] for r in history["rounds"]]
     columns = FIELDS + [f"round_{n}" for n in numbers]
     with open(path, "w", newline="", encoding="utf-8") as handle:
@@ -128,7 +130,7 @@ def write_csv(history: dict, path: pathlib.Path) -> int:
             out["key_flagged"] = "yes" if row["key_flagged"] else ""
             for n in numbers:
                 out[f"round_{n}"] = row["status_by_round"].get(n, "")
-            writer.writerow(out)
+            writer.writerow(csv_safe_row(out))
     return len(history["rows"])
 
 

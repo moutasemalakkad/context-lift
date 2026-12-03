@@ -246,7 +246,7 @@ def judge(
     pred_rows: list[dict],
     backend: Callable[[str], str],
     row_sample: int = _DEFAULT_ROW_SAMPLE,
-    allow_rows: bool = False,
+    allow_rows: bool | None = None,
     budget_usd: float | None = None,
 ) -> JudgeVerdict:
     """Ask `backend` whether the prediction is equivalent to the gold.
@@ -256,13 +256,19 @@ def judge(
     path. Never raises: a backend exception or budget limit becomes an empty,
     non-equivalent verdict (fail-safe), so the caller can keep going.
 
-    `allow_rows` defaults to False so raw query result cells (potential PII)
-    are not sent to an external LLM unless explicitly opted in.
+    `allow_rows` defaults to False (or `bool(getattr(backend, "allow_rows", False))`
+    when omitted) so raw query result cells (potential PII) are not sent to an
+    external LLM unless explicitly opted in.
     """
     stopped = _apply_budget_guard(backend, budget_usd)
     if stopped is not None:
         return stopped
 
+    effective_allow_rows = (
+        bool(getattr(backend, "allow_rows", False))
+        if allow_rows is None
+        else bool(allow_rows)
+    )
     prompt = build_judge_prompt(
         question,
         gold_sql,
@@ -270,7 +276,7 @@ def judge(
         gold_rows,
         pred_rows,
         row_sample=row_sample,
-        allow_rows=allow_rows,
+        allow_rows=effective_allow_rows,
     )
     try:
         raw = backend(prompt)

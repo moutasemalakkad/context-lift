@@ -132,6 +132,9 @@ def fake_bigquery(monkeypatch):
     FakeClient.delay, FakeClient.in_flight, FakeClient.max_in_flight = 0.0, 0, 0
     FakeClient.fail_once_with = None
     monkeypatch.setattr("context_lift.executor._load_bigquery", lambda: FakeBigQuery)
+    # Existing BigQuery mechanic tests run headless; allow confirm_paid TTY prompts
+    # here while dedicated guardrail tests verify non-TTY refusal without mocking.
+    monkeypatch.setattr("context_lift.confirm.ask_tty", lambda _prompt: "RUN")
     return FakeClient
 
 

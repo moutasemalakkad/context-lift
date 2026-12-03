@@ -242,7 +242,7 @@ def confirm_paid(
     budget: float | None = None,
     yes: bool = False,
     argv: list[str] | None = None,
-    ask=ask_tty,
+    ask=None,
     out=None,
     *,
     free: bool = False,
@@ -361,7 +361,8 @@ def confirm_paid(
 
     if out is not None:
         print(cost_line, file=out)
-    typed = ask(f"type {RUN_WORD} to start, or Enter to stop: ")
+    ask_fn = ask_tty if ask is None else ask
+    typed = ask_fn(f"type {RUN_WORD} to start, or Enter to stop: ")
     if typed == RUN_WORD:
         return Decision(
             True,
@@ -392,7 +393,7 @@ def confirm_holdout_read(
     reads_so_far: int,
     force: bool = False,
     argv: list[str] | None = None,
-    ask=ask_tty,
+    ask=None,
     out=None,
     *,
     approval_token: str | None = None,
@@ -470,7 +471,8 @@ def confirm_holdout_read(
             f"training score, permanently.",
             file=out,
         )
-    typed = ask(
+    ask_fn = ask_tty if ask is None else ask
+    typed = ask_fn(
         f"type the workspace name ({workspace_name}) to open them, "
         "or Enter to stop: "
     )

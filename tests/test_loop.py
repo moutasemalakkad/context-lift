@@ -1030,9 +1030,21 @@ def test_the_reserved_twin_carries_the_persons_own_runner(tmp_path):
     assert leak["state"] == "leak_unchecked" and _run_in(ws, leak["command"]) == 0
     arm("ctx", ["--context", str(ws / "context" / "rules.md")])
 
-    nxt = api_next(ws)
+    # By default, untrusted runner_command from manifest.json is never auto-emitted.
+    nxt_default = api_next(ws)
+    assert nxt_default["state"] == "verdict_holdout_ready", (
+        nxt_default["state"], [o["kind"] for o in nxt_default["also"]])
+    default_card = next(o for o in nxt_default["also"] if o["kind"] == "holdout")
+    assert default_card["runnable"] is False
+    for argv in default_card["argvs"]:
+        assert "--command" in argv, argv
+        assert argv[argv.index("--command") + 1] == "<RUNNER_COMMAND>"
+
+    # With explicit allowlist verification, the reserved twin carries the runner.
+    nxt = api_next(ws, allowed_commands=agent)
     assert nxt["state"] == "verdict_holdout_ready", (nxt["state"], [o["kind"] for o in nxt["also"]])
     card = next(o for o in nxt["also"] if o["kind"] == "holdout")
+    assert card["runnable"] is True
 
     for argv in card["argvs"]:
         assert "--command" in argv, argv

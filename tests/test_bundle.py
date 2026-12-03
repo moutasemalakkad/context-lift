@@ -410,8 +410,9 @@ def test_the_bundle_carries_the_slide_sections_and_the_holdout_reading(tmp_path)
     assert "<td class='mono'>WRONG_VALUES</td>" in page and "routing.csv" in page
     assert "mined <b>3</b> candidate shapes" in page and "review kept <b>2</b> of 3" in page
 
-    # a second look turns the label red: the reserved questions are a curate set now
-    assert main(reading) == 0
+    # a second look requires --force (or TTY confirmation), then turns the label red
+    assert main(reading) == 2
+    assert main(reading + ["--force"]) == 0
     assert main(["--workspace", str(workspace), "bundle"]) == 0
     page = (workspace / "verdict.html").read_text()
     assert "<span class='red'><b>read twice: a curate set now</b></span>" in page

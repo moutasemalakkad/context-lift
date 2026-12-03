@@ -183,7 +183,7 @@ context was worth. Eight commands complete one measurement:
 | `next` | read the workspace and print the exact command to run next |
 | `demo` | the whole loop on a toy database, offline |
 
-`contextlift --help` lists those eight. `contextlift --help-all` lists all 48.
+`contextlift --help` lists those eight. `contextlift --help-all` lists all 49.
 
 **Three rules the tool enforces rather than suggests.** *Run every arm more than
 once* — temperature 0 is not reproducible, and on one engagement no single
@@ -268,7 +268,7 @@ make test` is the whole setup.
 ## Repo layout
 
 ```
-src/context_lift/   the package: 48 commands, one per stage of the loop
+src/context_lift/   the package: 49 commands, one per stage of the loop
 tests/              the fast suite — no cloud, no key, no network
 examples/           bird, beaver, thelook: each with its own README and runbook
 docs/               methodology, results, security, and the two guides

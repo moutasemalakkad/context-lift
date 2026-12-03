@@ -184,10 +184,33 @@ def prepare(candidates_path: str | pathlib.Path, out_dir: str | pathlib.Path) ->
                              "sql_sha256": sql_stamp(row.get("gold_sql", ""))})
     counts = _funnel(rows)
     counts["pre_rejected"] = sum(1 for row in rows if _already_refused(row))
+    _sanitize_review_sheet(sheet, columns)
     # Said out loud in the document, because deciding rows for a reviewer
     # without telling them is worse than asking about rows they cannot judge.
     (out_dir / "REVIEW.md").write_text(_document(counts, sheet.name))
     return counts
+
+
+def _sanitize_review_sheet(sheet: pathlib.Path, columns: list[str]) -> None:
+    """Guard spreadsheet-facing cells in review.csv against CSV formula injection.
+
+    Raw SQL in `gold_sql` is preserved verbatim so `sql_stamp` and downstream
+    SQL execution stay exact.
+    """
+    from .csv_safe import csv_safe_row
+
+    with sheet.open(newline="", encoding="utf-8") as handle:
+        existing = list(csv.DictReader(handle))
+    with sheet.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        for row in existing:
+            writer.writerow(
+                csv_safe_row(
+                    {**{c: "" for c in columns}, **row},
+                    skip_columns=("gold_sql",),
+                )
+            )
 
 
 def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict:
@@ -234,19 +257,23 @@ def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict
     asked = [(row["id"], _normalised_question(row)) for row in kept]
     duplicate_questions = _same_question_groups([(i, t) for i, t in asked if t])
     reviewer_models: Counter = Counter()
+    from .csv_safe import strip_csv_guard
+
     out_path = pathlib.Path(out_path)
     with out_path.open("w", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["id", "question", "gold_sql", "table", "source"])
         for row in kept:
-            wording = (row.get("wording") or "").strip()
-            source = (row.get("source") or "mined").strip()
-            if wording and wording != (row.get("question") or "").strip() and source == "mined":
+            wording = strip_csv_guard((row.get("wording") or "").strip())
+            question = strip_csv_guard((row.get("question") or "").strip())
+            source = strip_csv_guard((row.get("source") or "mined").strip())
+            if wording and wording != question and source == "mined":
                 source = "mined_rewritten"
             if source.startswith(MODEL_SOURCE_PREFIX):
                 reviewer_models[source[len(MODEL_SOURCE_PREFIX):]] += 1
-            writer.writerow([row["id"], wording or row.get("question", ""),
-                             row.get("gold_sql", ""), row.get("table", ""), source])
+            writer.writerow([strip_csv_guard(row["id"]), wording or question,
+                             row.get("gold_sql", ""),
+                             strip_csv_guard(row.get("table", "")), source])
     model_reviewed = sum(reviewer_models.values())
     return {"kept": len(kept), "rejected": dict(rejected), "total": len(rows),
             "model_reviewed": model_reviewed,
@@ -472,10 +499,18 @@ def draft(sheet_path: str | pathlib.Path, backend: Callable[[str], str], model: 
         if column not in columns:
             columns.append(column)
     columns = ordered_columns(columns)
+    from .csv_safe import csv_safe_row
+
     with open(sheet_path, "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
-        writer.writerows({**{c: "" for c in columns}, **row} for row in rows)
+        writer.writerows(
+            csv_safe_row(
+                {**{c: "" for c in columns}, **row},
+                skip_columns=("gold_sql",),
+            )
+            for row in rows
+        )
     return {"total": len(rows), "decided": decided, "kept": kept, "rejected": decided - kept,
             "reasons": dict(reasons.most_common()), "undecided": len(undecided) - decided}
 

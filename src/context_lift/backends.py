@@ -183,17 +183,18 @@ def echo_backend(response: str) -> Callable[[str], str]:
             budget = _call.budget_usd
             prices = _call.prices
             if budget is not None:
-                if not _valid_budget(budget) or prices is None:
+                if not _valid_budget(budget):
                     usage["stopped_at_budget"] = True
                     return ""
-                spent_usd = _raw_cost_usd(
-                    prices, usage["prompt_tokens"],
-                    usage["output_tokens"], usage["thought_tokens"],
-                ) or 0.0
-                est_call_usd = _raw_cost_usd(prices, in_tokens, out_tokens, 0) or 0.0
-                if spent_usd + est_call_usd > budget + _BUDGET_EPS:
-                    usage["stopped_at_budget"] = True
-                    return ""
+                if prices is not None:
+                    spent_usd = _raw_cost_usd(
+                        prices, usage["prompt_tokens"],
+                        usage["output_tokens"], usage["thought_tokens"],
+                    ) or 0.0
+                    est_call_usd = _raw_cost_usd(prices, in_tokens, out_tokens, 0) or 0.0
+                    if spent_usd + est_call_usd > budget + _BUDGET_EPS:
+                        usage["stopped_at_budget"] = True
+                        return ""
             usage["calls"] += 1
             usage["prompt_tokens"] += in_tokens
             usage["output_tokens"] += out_tokens

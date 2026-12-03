@@ -577,7 +577,51 @@ def split_flags(args: list[str]) -> list[str]:
     return out
 
 
-def validate_launch(workspace: pathlib.Path, command: str, args: list[str]) -> str | None:
+ALLOWED_RUNNER_COMMANDS_ENV = "CONTEXTLIFT_ALLOWED_COMMANDS"
+
+
+def _env_allowed_runner_commands() -> set[str]:
+    """Optional allowlist of --command values configured via environment."""
+    raw = os.environ.get(ALLOWED_RUNNER_COMMANDS_ENV, "").strip()
+    if not raw:
+        return set()
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return set()
+        if isinstance(parsed, list):
+            return {str(item).strip() for item in parsed if str(item).strip()}
+        return set()
+    return {line.strip() for line in raw.splitlines() if line.strip()}
+
+
+def _is_allowed_runner_command(
+    command_text: str,
+    *,
+    allow_manifest_commands: bool = False,
+    allowed_commands=None,
+) -> bool:
+    """True only when a --command string is explicitly opted in or allowlisted."""
+    candidate = str(command_text or "").strip()
+    if not candidate or (candidate.startswith("<") and candidate.endswith(">")):
+        return False
+    if allow_manifest_commands:
+        return True
+    allowed = _env_allowed_runner_commands()
+    if allowed_commands:
+        allowed |= {str(item).strip() for item in allowed_commands if str(item).strip()}
+    return candidate in allowed
+
+
+def validate_launch(
+    workspace: pathlib.Path,
+    command: str,
+    args: list[str],
+    *,
+    allow_runner_command: bool = False,
+    allowed_commands=None,
+) -> str | None:
     """The reason a launch is refused, or None."""
     args = split_flags(args)
     if command not in ALLOWED_COMMANDS:
@@ -590,6 +634,25 @@ def validate_launch(workspace: pathlib.Path, command: str, args: list[str]) -> s
         if arg in OUTPUT_PATH_FLAGS:
             if i + 1 >= len(args) or not _inside(workspace, args[i + 1]):
                 return f"{arg} must point inside the workspace"
+        if arg == "--command":
+            if i + 1 >= len(args):
+                return "--command requires a runner command"
+            runner_cmd = args[i + 1]
+            if runner_cmd.startswith("<") and runner_cmd.endswith(">"):
+                return (
+                    "untrusted runner_command from manifest.json is not auto-emitted; "
+                    "pass --allow-manifest-commands or configure "
+                    f"{ALLOWED_RUNNER_COMMANDS_ENV}"
+                )
+            if not _is_allowed_runner_command(
+                runner_cmd,
+                allow_manifest_commands=allow_runner_command,
+                allowed_commands=allowed_commands,
+            ):
+                return (
+                    "--command is refused without explicit opt-in or allowlist "
+                    f"verification ({ALLOWED_RUNNER_COMMANDS_ENV})"
+                )
     if any(a.startswith("<") and a.endswith(">") for a in args):
         return "fill in the <placeholders> first"
     return None
@@ -719,7 +782,9 @@ def cost_note(command: str, args: list[str]) -> str:
 
 
 def authorize(workspace: pathlib.Path, commands: list[list[str]], budget: float | None,
-              confirmed: bool, unseal: str | None) -> str | None:
+              confirmed: bool, unseal: str | None, *,
+              allow_runner_command: bool = False,
+              allowed_commands=None) -> str | None:
     """The reason a set of commands may not start, or None.
 
     One place for the three rules, so every caller enforces the same thing: an
@@ -731,7 +796,11 @@ def authorize(workspace: pathlib.Path, commands: list[list[str]], budget: float 
     if not commands or not all(isinstance(c, list) and c for c in commands):
         return "no command given"
     for argv in commands:
-        refusal = validate_launch(workspace, argv[0], argv[1:])
+        refusal = validate_launch(
+            workspace, argv[0], argv[1:],
+            allow_runner_command=allow_runner_command,
+            allowed_commands=allowed_commands,
+        )
         if refusal:
             return refusal
     if any(is_paid(c[0], c[1:]) for c in commands):
@@ -1023,7 +1092,12 @@ def shell_line(argv: list[str]) -> str:
     return " ".join(shlex.quote(word) for word in argv)
 
 
-def api_next(workspace: pathlib.Path) -> dict:
+def api_next(
+    workspace: pathlib.Path,
+    *,
+    allow_manifest_commands: bool = False,
+    allowed_commands=None,
+) -> dict:
     """The one next command, from the files that exist. Placeholders in
     <angle brackets> mark what cannot be worked out from the files; the step is
     not runnable then, and `blockers` says what is missing.
@@ -1057,7 +1131,14 @@ def api_next(workspace: pathlib.Path) -> dict:
                  for i, s in enumerate(stages)]
         commands = commands or ([argv] if argv else [])
         paid = any(is_paid(c[0], c[1:]) for c in commands)
-        refusals = [validate_launch(workspace, c[0], c[1:]) for c in commands]
+        refusals = [
+            validate_launch(
+                workspace, c[0], c[1:],
+                allow_runner_command=allow_manifest_commands,
+                allowed_commands=allowed_commands,
+            )
+            for c in commands
+        ]
         runnable = bool(argv) and all(r is None for r in refusals)
         # the reason a command cannot run is a fact the caller must show; it used
         # to be reduced to a boolean here and the person met it as a traceback
@@ -1269,14 +1350,19 @@ def api_next(workspace: pathlib.Path) -> dict:
         backend = options.get("backend") or "gemini"
         runner = [] if backend == "gemini" else ["--backend", backend]
         if backend == "command":
-            # the person's own agent: same runner, same version, no schema.
-            # `--command` is stored under its argparse dest, and reading
-            # options["command"] found nothing every time: workspace strips
-            # that key as the subcommand name. So the reserved twin was built
-            # with no runner at all and generate exited 2, at the last command
-            # of the loop and straight after the workspace name was typed.
+            # Never auto-emit an untrusted runner_command from manifest.json
+            # without explicit opt-in or allowlist verification: a copied or
+            # tampered workspace manifest must not become command execution.
             if options.get("runner_command"):
-                runner += ["--command", options["runner_command"]]
+                cmd = str(options["runner_command"])
+                if _is_allowed_runner_command(
+                    cmd,
+                    allow_manifest_commands=allow_manifest_commands,
+                    allowed_commands=allowed_commands,
+                ):
+                    runner += ["--command", cmd]
+                else:
+                    runner += ["--command", "<RUNNER_COMMAND>"]
             if options.get("runner_version"):
                 runner += ["--runner-version", options["runner_version"]]
         else:
@@ -1362,7 +1448,14 @@ def api_next(workspace: pathlib.Path) -> dict:
             argvs = [reading] if reading and not refusal else []
             note = refusal or ("one look: the two reserved arms, one ablate, no --ids. "
                                "There is no undo.")
-        refusals = [validate_launch(workspace, argv[0], argv[1:]) for argv in argvs]
+        refusals = [
+            validate_launch(
+                workspace, argv[0], argv[1:],
+                allow_runner_command=allow_manifest_commands,
+                allowed_commands=allowed_commands,
+            )
+            for argv in argvs
+        ]
         stopper = next((r for r in refusals if r), None)
         paid = any(is_paid(argv[0], argv[1:]) for argv in argvs)
         runnable = bool(argvs) and stopper is None

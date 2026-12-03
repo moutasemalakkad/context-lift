@@ -178,14 +178,34 @@ class Observation:
         return bool(self.places)
 
 
-def probe(mats: list[Material], ask) -> list[Observation]:
+def probe(
+    mats: list[Material],
+    ask,
+    *,
+    budget_usd: float | None = None,
+    usd_per_call: float | None = None,
+) -> list[Observation]:
     """Ask each material's question and record where its marker appeared.
 
     `ask(question) -> list[dict]` is the answer's messages. Injected, so the
-    whole decision is testable with no call.
+    whole decision is testable with no call. When `budget_usd` and
+    `usd_per_call` are set, stops calling before the cumulative estimate would
+    exceed `budget_usd`.
     """
     observations = []
+    spent = 0.0
     for material in mats:
+        if budget_usd is not None and usd_per_call is not None:
+            if spent + usd_per_call > budget_usd + 1e-12:
+                observations.append(
+                    Observation(
+                        material,
+                        [],
+                        note=f"stopped at budget limit (${budget_usd:.4f})",
+                    )
+                )
+                continue
+            spent += usd_per_call
         try:
             messages = ask(material.question)
         except Exception as error:                  # a refusal is a result

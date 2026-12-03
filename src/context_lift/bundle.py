@@ -708,6 +708,7 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
 
 _PAGE = string.Template("""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
 <title>$headline</title>
 <style>
   body{max-width:960px;margin:32px auto;padding:0 20px;background:#FAFAF8;color:#1A1A18;
@@ -1000,7 +1001,7 @@ def _rounds_html(rounds: list[dict]) -> str:
 
 def _routing_html(routing: list[dict]) -> str:
     rows = "".join(
-        f"<tr><td>{_e(g['label'])}{' <span class=dim>(' + g['role'] + ')</span>' if g.get('role') else ''}</td>"
+        f"<tr><td>{_e(g['label'])}{' <span class=dim>(' + _e(g['role']) + ')</span>' if g.get('role') else ''}</td>"
         f"<td class='mono'>{len(g['runs'])}</td><td class='mono'>{_e(g['rate_text'])}</td>"
         f"<td class='mono'>{g['k']} of {g['n']}</td>"
         f"<td class='dim'>{_e(g['low_text'])}&ndash;{_e(g['high_text'])}</td></tr>"
@@ -1217,7 +1218,7 @@ def render(verdict: dict) -> str:
         # the same sentences the terminal prints after the ruling, under the word
         verdict_sentences="".join(
             f"<div class='dim' style='margin-top:6px'>{_e(sentence)}</div>"
-            for sentence in ([f"difference {_e(verdict['lift_interval_text'])} at 95%"]
+            for sentence in ([f"difference {verdict['lift_interval_text']} at 95%"]
                              if verdict.get("lift_interval_text") else [])
             + list(verdict.get("verdict_sentences") or [])),
         slide_sections=_slide_sections_html(verdict),
@@ -1264,10 +1265,14 @@ def bundle_inventory(verdict: dict) -> dict:
 def write_bundle(workspace: str | pathlib.Path, out: str | None = None,
                  baseline: str | None = None, candidate: str | None = None,
                  include_rows: bool = True) -> tuple[pathlib.Path, pathlib.Path]:
+    from .workspace import chmod_600
+
     workspace = pathlib.Path(workspace)
     verdict = collect(workspace, baseline, candidate, include_rows=include_rows)
     html_path = pathlib.Path(out) if out else workspace / "verdict.html"
     json_path = html_path.with_suffix(".json")
     json_path.write_text(json.dumps(verdict, indent=1, default=str))
+    chmod_600(json_path)
     html_path.write_text(render(verdict))
+    chmod_600(html_path)
     return html_path, json_path

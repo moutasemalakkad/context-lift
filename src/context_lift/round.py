@@ -99,6 +99,9 @@ class RoundResult:
     # Only the working set may guide the next context revision. Keeping its
     # treatment score preserves comparator details for offline triage.
     treatment_report: EvalReport | None = None
+    # Reserved question ids that actually had predictions scored in this round.
+    # Empty when the round stopped pre-flight (e.g. gate failure or budget refusal).
+    holdout_scored_ids: list[str] = field(default_factory=list)
 
     def gap(self) -> tuple[float, float, float] | None:
         """The generalization gap in points, with its interval: point, low, high.
@@ -450,10 +453,15 @@ def _read_checkpoint(path) -> dict[tuple[str, str], dict]:
     return done
 
 
+class BudgetExceeded(RuntimeError):
+    """Raised when the next model call would exceed the approved USD budget."""
+
+
 def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
              progress=None, checkpoint=None,
              done: dict[tuple[str, str], dict] | None = None,
-             answers: dict[tuple[str, str], dict] | None = None) -> list[tuple]:
+             answers: dict[tuple[str, str], dict] | None = None,
+             budget_state: dict | None = None) -> list[tuple]:
     """Every question to one arm, K times, as scoring tuples.
 
     The id carries the repetition, because `ablate` collapses repetitions of
@@ -476,6 +484,17 @@ def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
                     progress(arm.label, index * k + repeat + 1, total,
                              scored_id, True)
             else:
+                if budget_state is not None:
+                    limit = budget_state.get("limit")
+                    per_call = budget_state.get("per_call")
+                    if limit is not None and per_call is not None:
+                        next_total = float(budget_state.get("spent", 0.0)) + float(per_call)
+                        if next_total > float(limit) + 1e-12:
+                            raise BudgetExceeded(
+                                f"stopped at budget limit (${float(limit):.4f}): "
+                                f"next call would reach ${next_total:.4f}"
+                            )
+                        budget_state["spent"] = next_total
                 prediction = ask(scored_id, gold.question, arm)
                 record = {
                     "arm": arm.arm_id, "id": scored_id,
@@ -541,13 +560,17 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         k: int = 1, holdout_fraction: float = 0.3, seed: str = SPLIT_SEED,
         target_pp: float = 10.0, allow_sql: bool = False,
         holdout_reads_so_far: int = 0,
-    target_lift: float = DEFAULT_TARGET_POINTS,
-    force_underpowered: bool = False, extra_gates: list[Gate] | None = None,
+        target_lift: float = DEFAULT_TARGET_POINTS,
+        force_underpowered: bool = False, extra_gates: list[Gate] | None = None,
         progress=None, checkpoint=None,
         split: tuple[list[str], list[str]] | None = None,
         extra_columns: str = "reject",
         external_context: str = "",
-        gold_cache: dict | None = None) -> RoundResult:
+        gold_cache: dict | None = None,
+        force_holdout: bool = False,
+        budget_usd: float | None = None,
+        usd_per_call: float | None = None,
+        on_holdout_scored=None) -> RoundResult:
     """Run one round and return its verdict.
 
     `ask(question_id, question, arm)` returns anything with a `pred_sql`. The
@@ -606,7 +629,7 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     # The gates defend the held-out questions. The curate set is allowed to be
     # in the context, and is where worked examples come from.
     gates = free_gates(golds, treatment, allow_sql=allow_sql, protect=holdout)
-    gates.append(holdout_reads(holdout_reads_so_far + 1))
+    gates.append(holdout_reads(holdout_reads_so_far + 1, forced=force_holdout))
     # Arithmetic about the design, so it is checked before anything is bought.
     # Five paid rounds on one estate could not have produced a verdict and
     # nothing said so.
@@ -638,14 +661,20 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     lookups: dict[str, list[str]] = {}
     pairs: dict[str, tuple[AblationReport | None, int]] = {}
     working_treatment_report: EvalReport | None = None
+    holdout_scored_ids: list[str] = []
+    budget_state = (
+        {"spent": 0.0, "limit": budget_usd, "per_call": usd_per_call}
+        if budget_usd is not None and usd_per_call is not None
+        else None
+    )
     for name, subset in (("curate", curate), ("holdout", holdout)):
         if not subset:
             pairs[name] = (None, 0)
             continue
         control_rows = _ask_arm(subset, control, ask, k, progress,
-                                checkpoint, done, answers)
+                                checkpoint, done, answers, budget_state)
         treatment_rows = _ask_arm(subset, treatment, ask, k, progress,
-                                  checkpoint, done, answers)
+                                  checkpoint, done, answers, budget_state)
         calls += len(control_rows) + len(treatment_rows)
 
         # A stored-example lookup is not a text-to-SQL answer, so it leaves
@@ -662,6 +691,13 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
                                 extra_columns)
         treatment_report = _score(executor, scored_treatment, gold_cache,
                                   extra_columns)
+        if name == "holdout" and (scored_control or scored_treatment):
+            holdout_scored_ids = list(dict.fromkeys(
+                r[0].split(REPEAT_MARKER)[0]
+                for r in (scored_control + scored_treatment)
+            ))
+            if on_holdout_scored is not None and holdout_scored_ids:
+                on_holdout_scored(list(holdout_scored_ids))
         rows.extend(_run_rows(name, "control", control.arm_id,
                               control_rows, control_report, answers))
         rows.extend(_run_rows(name, "treatment", treatment.arm_id,
@@ -709,7 +745,8 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         external_context=external_context,
         control_arm_id=control.arm_id, treatment_arm_id=treatment.arm_id,
         k_repeats=k, calls=calls, rows=rows, failure_shapes=failure_shapes,
-        lookups=lookups, treatment_report=working_treatment_report)
+        lookups=lookups, treatment_report=working_treatment_report,
+        holdout_scored_ids=holdout_scored_ids)
 
 
 def _run_rows(split: str, arm: str, arm_id: str, asked: list[tuple],

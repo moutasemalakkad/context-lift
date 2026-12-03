@@ -344,8 +344,11 @@ def test_an_ablate_over_the_split_holdout_ids_counts_as_one_look(tmp_path):
     assert index["holdout_looks"] == 1
     ablates = [r for r in index["runs"] if r["command"] == "ablate"]
     assert [r["on_holdout"] for r in ablates] == [False, True]
+    # A second holdout reading without --force is refused by confirm_holdout_read.
     assert main(W + ["ablate", "--without-report", report, "--with-report", report,
-                     "--ids", str(tmp_path / "holdout_ids.txt")]) == 0
+                     "--ids", str(tmp_path / "holdout_ids.txt")]) == 2
+    assert main(W + ["ablate", "--without-report", report, "--with-report", report,
+                     "--ids", str(tmp_path / "holdout_ids.txt"), "--force"]) == 0
     assert rebuild_index(workspace)["holdout_looks"] == 2          # read twice: a curate set now
 
 

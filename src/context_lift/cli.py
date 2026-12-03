@@ -240,13 +240,37 @@ def _metadata_scope(args: argparse.Namespace, executor, command: str,
     of the scope when the command must stop."""
     tables, datasets = _tables_scope(args)
     if not is_bigquery(args.db):
+        if getattr(args, "estimate_only", False):
+            print("no estimate: a local database run costs nothing")
+            return 0
         return tables, datasets, 1
     if not parse_db_spec(args.db).dataset and not datasets:
         print(NEEDS_DATASET.format(command=command))
         return 2
     read = datasets_to_read(executor, tables, datasets, command=command)
+    n_queries = views * len(read)
+    # BigQuery on-demand bills at least 10 MB per metadata query.
+    est_bytes = n_queries * 10_000_000
+    est_usd = round(bigquery_usd(est_bytes), 6)
     print(f"reading {views} INFORMATION_SCHEMA views x {len(read)} datasets = "
-          f"{views * len(read)} metadata queries")
+          f"{n_queries} metadata queries (~${est_usd:.4f} on-demand minimum)")
+    if getattr(args, "estimate_only", False):
+        return 0
+    budget = getattr(args, "budget", None)
+    if budget is not None:
+        from .confirm import validate_budget
+        try:
+            clean_budget = validate_budget(budget)
+        except ValueError as exc:
+            print(exc)
+            return 2
+        if est_usd > clean_budget + 1e-12:
+            print(f"refusing to start {command}: minimum metadata estimate "
+                  f"${est_usd:.4f} is above the budget ${clean_budget:.4f}")
+            return 2
+    stop = _paid_gate(args, f"{command} on BigQuery", estimated_usd=est_usd)
+    if stop is not None:
+        return stop
     return tables, datasets, len(read)
 
 
@@ -447,32 +471,51 @@ BIGQUERY_DEFAULT_TIMEOUT = 60.0
 SQLITE_DEFAULT_TIMEOUT = 60.0
 
 
-def _executor_for(args: argparse.Namespace, row_cap: int | None = None,
-                  use_query_cache: bool = True):
-    """The executor `--db` names: SQLite for a path, BigQuery for bq://.
+_UNSET = object()
 
-    On BigQuery an unset --timeout becomes 60 s and says so once. Predicted
-    SQL is untrusted model output; on a warehouse a query that never
-    finishes holds a worker and bills while it waits, and 60 s is the bound
-    every walkthrough asked for by hand. Commands with no --timeout flag
-    (schema, profile) keep no bound: their statements are the tool's own.
+
+def _executor_for(args: argparse.Namespace, row_cap: int | None | object = _UNSET,
+                  use_query_cache: bool = True):
+    """The executor `--db` names: SQLite for a path, DuckDB for duckdb://,
+    or BigQuery for bq://.
+
+    Enforces DEFAULT_ROW_CAP, timeout_seconds (60 s default unless --timeout 0),
+    max_result_bytes (DEFAULT_MAX_RESULT_BYTES), and maximum_bytes_billed
+    uniformly across every SQL-executing command.
     """
+    from .executor import DEFAULT_MAX_RESULT_BYTES
+
+    if row_cap is _UNSET:
+        raw_cap = getattr(args, "row_cap", DEFAULT_ROW_CAP)
+        effective_row_cap = None if raw_cap == 0 else (DEFAULT_ROW_CAP if raw_cap is None else raw_cap)
+    else:
+        effective_row_cap = None if row_cap == 0 else row_cap
+
     timeout = getattr(args, "timeout", None)
     if timeout == 0:
-        timeout = args.timeout = None            # asked for, on purpose: no bound
-    elif timeout is None and hasattr(args, "timeout"):
+        timeout = None            # asked for, on purpose: no bound
+        if hasattr(args, "timeout"):
+            args.timeout = None
+    elif timeout is None:
         on_warehouse = is_bigquery(args.db)
         timeout = BIGQUERY_DEFAULT_TIMEOUT if on_warehouse else SQLITE_DEFAULT_TIMEOUT
-        args.timeout = timeout
-        where = ("BigQuery (job_timeout_ms is set too)" if on_warehouse
-                 else "this database")
-        print(f"--timeout unset: each statement is bounded at {timeout:g} s on {where}; "
-              "pass --timeout to change it, or --timeout 0 for no bound", file=sys.stderr)
+        if hasattr(args, "timeout"):
+            args.timeout = timeout
+            where = ("BigQuery (job_timeout_ms is set too)" if on_warehouse
+                     else "this database")
+            print(f"--timeout unset: each statement is bounded at {timeout:g} s on {where}; "
+                  "pass --timeout to change it, or --timeout 0 for no bound", file=sys.stderr)
+    max_bytes = (
+        getattr(args, "max_bytes", None)
+        or getattr(args, "max_billed_bytes", None)
+        or DEFAULT_MAX_BYTES
+    )
     try:
         return make_executor(
-            args.db, timeout_seconds=timeout, row_cap=row_cap,
-            maximum_bytes_billed=getattr(args, "max_bytes", None) or DEFAULT_MAX_BYTES,
-            use_query_cache=use_query_cache)
+            args.db, timeout_seconds=timeout, row_cap=effective_row_cap,
+            maximum_bytes_billed=max_bytes,
+            use_query_cache=use_query_cache,
+            max_result_bytes=DEFAULT_MAX_RESULT_BYTES)
     except ImportError:
         raise SystemExit(f"--db {args.db}: the [bigquery] extra is not installed in "
                          f"this Python ({sys.executable}): uv pip install -e '.[bigquery]'")
@@ -851,8 +894,11 @@ def _cmd_score(args: argparse.Namespace) -> int:
               "comparator marks wrong; the model's own price is not in the estimate below")
     # the cache is opened before pricing: an answer it holds is neither
     # dry-run nor counted, and the estimate says how many those were
-    gold_cache, save_gold_cache = _open_gold_cache(getattr(args, "gold_cache", None),
-                                                   getattr(args, "db", None))
+    gold_cache, save_gold_cache = _open_gold_cache(
+        getattr(args, "gold_cache", None),
+        getattr(args, "db", None),
+        hash_only=bool(getattr(args, "hash_only_cache", False)),
+    )
     stop = _cost_before_sql(args, executor, [sql for row in to_run for sql in (row[2], row[3])],
                             labels=[f"{row[0]} {kind}" for row in to_run
                                     for kind in ("gold", "prediction")],
@@ -861,12 +907,35 @@ def _cmd_score(args: argparse.Namespace) -> int:
                             unit=("predictions", "a gold or to another prediction"))
     if stop is not None:
         return stop
+    pred_base_ids = list(dict.fromkeys(str(r[0]).split("#rep")[0] for r in predictions if r[0]))
+    reserved = _workspace_reserved_ids(args)
+    touched_reserved = (
+        [qid for qid in pred_base_ids if qid in reserved]
+        if reserved
+        else (pred_base_ids if getattr(args, "holdout_ledger", None) else [])
+    )
+    extra_reads = 0
+    if (
+        touched_reserved
+        and not getattr(args, "holdout_ledger", None)
+        and set(pred_base_ids) <= reserved
+        and _unread_holdout_arm_count(getattr(args, "workspace", None)) >= 2
+    ):
+        extra_reads = 1
+    h_stop, ledger_path, holdout_ledger, _reads_before, _forced = _holdout_gate(
+        args, "score", touched_reserved, extra_prior_reads=extra_reads,
+    )
+    if h_stop is not None:
+        return h_stop
     backend = None
     if args.judge_gemini:
         # Imported lazily so the default (no-judge) path never needs the extra.
         from .backends import gemini_backend
 
         backend = gemini_backend(model=args.judge_model, project=args.judge_project)
+        backend.allow_rows = bool(getattr(args, "judge_allow_rows", False))
+        if args.budget is not None:
+            backend.budget_usd = args.budget
     if backend is not None:
         stop = _paid_gate(args, "the judge")
         if stop is not None:
@@ -877,6 +946,14 @@ def _cmd_score(args: argparse.Namespace) -> int:
         checkpoint=getattr(args, "checkpoint", None), workers=workers,
     )
     save_gold_cache()
+    if getattr(args, "holdout_ledger", None) and ledger_path is not None and touched_reserved:
+        scored_ids = [
+            qid for qid in dict.fromkeys(str(r.id).split("#rep")[0] for r in report.results)
+            if qid in set(touched_reserved)
+        ]
+        if scored_ids:
+            from .ledger import record_reads
+            record_reads(ledger_path, scored_ids, holdout_ledger, scored=True)
     if args.extra_columns == "tolerate":
         tolerated = sum(1 for r in report.results if r.verdict == "MATCH_EXTRA_COLUMNS")
         strict = sum(1 for r in report.results if r.execution_correct) - tolerated
@@ -958,8 +1035,12 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     # the gate runs every gold against the live database (that is its job)
     # and keeps the rows for score, which would otherwise fetch them again;
     # opened before pricing so the estimate can say what the cache holds
-    gold_cache, save_gold_cache = _open_gold_cache(getattr(args, "gold_cache", None),
-                                                   getattr(args, "db", None), reads=False)
+    gold_cache, save_gold_cache = _open_gold_cache(
+        getattr(args, "gold_cache", None),
+        getattr(args, "db", None),
+        reads=False,
+        hash_only=bool(getattr(args, "hash_only_cache", False)),
+    )
     held = sum(1 for _, sql in golds if sql in (gold_cache or {}))
     notes = ([f"the gold cache holds {held} of these answers; gate runs them anyway "
               "(it is the check that they run)"] if held else [])
@@ -969,6 +1050,14 @@ def _cmd_gate(args: argparse.Namespace) -> int:
                             notes=notes, rejected_note="a rejected gold is flagged EXEC_FAIL")
     if stop is not None:
         return stop
+    if is_bigquery(args.db):
+        stop = _paid_gate(
+            args,
+            "gate on BigQuery",
+            estimated_usd=(getattr(args, "sql_estimate", None) or {}).get("usd"),
+        )
+        if stop is not None:
+            return stop
     # The context the agent will be handed, when the caller says where it is.
     # Only the MISSING_LITERAL warning reads it, and only to tell a documented
     # business code from a question parameter nobody can guess.
@@ -1065,7 +1154,8 @@ def _cmd_gate(args: argparse.Namespace) -> int:
 
 
 def _open_gold_cache(path: str | None, db: str | None,
-                     reads: bool = True) -> tuple[dict | None, object]:
+                     reads: bool = True,
+                     hash_only: bool = False) -> tuple[dict | None, object]:
     """A gold cache that survives between commands, and a function to save it.
 
     The answer key runs unchanged in every arm and every repetition, so on a
@@ -1082,37 +1172,32 @@ def _open_gold_cache(path: str | None, db: str | None,
 
     `reads=False` is for a command that only adds to the file (gate runs
     every gold regardless), so the "reused" line is not printed for it.
+    `hash_only=True` writes canonical SHA-256 row digests, row counts, and
+    column names instead of raw result rows so no PII rows persist on disk.
     """
     if not path:
         return None, (lambda: None)
-    from .executor import ExecResult
-    cache: dict = {}
-    stored: dict = {}
-    file = pathlib.Path(path)
-    if file.is_file():
-        try:
-            stored = json.loads(file.read_text())
-        except ValueError:
-            stored = {}
-        if stored.get("db") != db:
-            print(f"gold cache {path}: recorded for a different database "
-                  f"({stored.get('db')!r}), starting empty")
-            stored = {}
-        for sql, row in (stored.get("golds") or {}).items():
-            cache[sql] = ExecResult(rows=[dict(r) for r in row.get("rows") or []],
-                                    error=row.get("error"),
-                                    truncated=bool(row.get("truncated")))
-        if cache and reads:
-            print(f"gold cache {path}: {len(cache)} answer(s) reused, not executed")
+    from .workspace import load_gold_cache, write_gold_cache
+
+    cache, hash_entries, mismatch, stored_db = load_gold_cache(path, db)
+    if mismatch:
+        print(f"gold cache {path}: recorded for a different database "
+              f"({stored_db!r}), starting empty")
+    if cache and reads:
+        print(f"gold cache {path}: {len(cache)} answer(s) reused, not executed")
 
     def save() -> None:
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(json.dumps({
-            "db": db,
-            "golds": {sql: {"rows": r.rows, "error": r.error, "truncated": r.truncated}
-                      for sql, r in cache.items()},
-        }, indent=1, default=str))
-        print(f"gold cache -> {path}  ({len(cache)} answer(s))")
+        write_gold_cache(
+            path,
+            db,
+            cache,
+            hash_only=hash_only,
+            prior_hashes=hash_entries if hash_only else None,
+        )
+        if hash_only:
+            print(f"gold cache -> {path}  ({len(cache)} answer hash(es), hash-only)")
+        else:
+            print(f"gold cache -> {path}  ({len(cache)} answer(s))")
 
     return cache, save
 
@@ -1500,7 +1585,28 @@ def _cmd_arms(args: argparse.Namespace) -> int:
     return 0
 
 
-def _paid_gate(args: argparse.Namespace, what: str) -> int | None:
+def _cli_argv(args: argparse.Namespace) -> list[str]:
+    raw = getattr(args, "_raw_argv", None)
+    return list(raw) if raw is not None else list(sys.argv[1:])
+
+
+def _record_confirmation(args: argparse.Namespace, decision) -> None:
+    """Attach a Decision.manifest_entry() onto args so record_run persists it."""
+    entries = getattr(args, "confirmations", None)
+    if entries is None:
+        entries = []
+        args.confirmations = entries
+    entries.append(decision.manifest_entry())
+
+
+def _paid_gate(
+    args: argparse.Namespace,
+    what: str,
+    *,
+    estimated_usd: float | None = None,
+    free: bool = False,
+    offline_replay: bool = False,
+) -> int | None:
     """The confirmation, right before a verb spends. None means go ahead.
 
     One helper rather than six copies. Every paid verb asks the same question
@@ -1511,11 +1617,177 @@ def _paid_gate(args: argparse.Namespace, what: str) -> int | None:
     host agent on auto-approve cannot answer on the caller's behalf.
     """
     from .confirm import confirm_paid
-    decision = confirm_paid("", budget=getattr(args, "budget", None),
-                            yes=getattr(args, "yes", False),
-                            argv=list(sys.argv[1:]))
+    decision = confirm_paid(
+        "",
+        budget=getattr(args, "budget", None),
+        yes=getattr(args, "yes", False),
+        argv=_cli_argv(args),
+        estimated_usd=estimated_usd,
+        free=free,
+        offline_replay=offline_replay,
+    )
+    _record_confirmation(args, decision)
     print(f"{what}: {decision.reason}")
     return None if decision.allowed else 2
+
+
+def _check_sheet_budget(
+    args: argparse.Namespace,
+    sheet,
+    what: str,
+    *,
+    is_offline: bool = False,
+) -> int | None:
+    """Validate and enforce --budget against a runner's CostSheet before spending."""
+    budget = getattr(args, "budget", None)
+    if budget is None:
+        return None
+    from .confirm import _validate_non_negative_usd, validate_budget
+    if is_offline:
+        try:
+            _validate_non_negative_usd(budget, "--budget")
+        except ValueError as exc:
+            print(exc)
+            return 2
+        return None
+    try:
+        clean_budget = validate_budget(budget)
+    except ValueError as exc:
+        print(exc)
+        return 2
+    est = getattr(sheet, "usd_estimate", None)
+    calls = int(getattr(sheet, "calls", 0) or 0)
+    if est is not None:
+        if est > clean_budget + 1e-12:
+            print(f"refusing to start {what}: estimate ${est:.4f} is above "
+                  f"the budget ${clean_budget:.4f}")
+            return 2
+    elif calls > 0:
+        print(f"refusing to start {what}: --budget requires a per-call price "
+              f"(--usd-per-call) to enforce a ceiling on {calls} call(s)")
+        return 2
+    return None
+
+
+def _make_ca_runner(runner_cls, args: argparse.Namespace, what: str):
+    """Construct CaApiRunner with forbidden-project check and uniform limits."""
+    import inspect
+
+    if getattr(args, "project", None):
+        from .backends import refuse_forbidden_project
+        refuse_forbidden_project(args.project, what)
+    params = set(inspect.signature(runner_cls.__init__).parameters)
+    kwargs: dict[str, object] = {
+        "project": getattr(args, "project", None),
+        "location": getattr(args, "location", "global"),
+    }
+    max_billed = getattr(args, "max_billed_bytes", None) or getattr(args, "max_bytes", None)
+    if "max_billed_bytes" in params and max_billed is not None:
+        kwargs["max_billed_bytes"] = max_billed
+    usd_per_call = getattr(args, "usd_per_call", None)
+    if "usd_per_call" in params and usd_per_call is not None:
+        kwargs["usd_per_call"] = usd_per_call
+    return runner_cls(**kwargs)
+
+
+def _workspace_reserved_ids(args: argparse.Namespace) -> set[str]:
+    """Reserved holdout question ids known to the current workspace split."""
+    if not getattr(args, "workspace", None):
+        return set()
+    ws = pathlib.Path(args.workspace)
+    if not (ws / "runs").is_dir():
+        return set()
+    from .loop import holdout_ids
+    return holdout_ids(ws)
+
+
+def _ids_from_report_or_csv(path: str) -> list[str]:
+    """Base question ids in a score report JSON or predictions/questions CSV."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return []
+    if _is_saved_report(path):
+        try:
+            loaded = load_report(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
+        return list(dict.fromkeys(str(r.id).split("#rep")[0] for r in loaded.results if r.id))
+    try:
+        with p.open(newline="", encoding="utf-8") as handle:
+            return list(dict.fromkeys(
+                str(row["id"]).split("#rep")[0]
+                for row in csv.DictReader(handle)
+                if row.get("id")
+            ))
+    except (OSError, ValueError):
+        return []
+
+
+def _unread_holdout_arm_count(workspace: str | None) -> int:
+    """Distinct arms that already have a finished exit-0 score run over holdout."""
+    if not workspace:
+        return 0
+    ws = pathlib.Path(workspace)
+    if not (ws / "runs").is_dir():
+        return 0
+    from .workspace import rebuild_index
+    index = rebuild_index(ws)
+    by_id = {r["run_id"]: r for r in index.get("runs", [])}
+    scored_arms = 0
+    for arm in index.get("arms", []):
+        for group in arm.get("sets") or []:
+            if group.get("on_holdout") and any(
+                by_id.get(rid, {}).get("exit_code") == 0
+                for rid in (group.get("score_runs") or [])
+            ):
+                scored_arms += 1
+                break
+    return scored_arms
+
+
+def _holdout_gate(
+    args: argparse.Namespace,
+    verb: str,
+    touched_ids: list[str],
+    *,
+    extra_prior_reads: int = 0,
+) -> tuple[int | None, pathlib.Path | None, dict[str, int], int, bool]:
+    """Check holdout ledger and call confirm_holdout_read() before touching reserved ids.
+
+    Returns `(stop_code, ledger_path, ledger_dict, reads_before, forced)`.
+    """
+    from .confirm import confirm_holdout_read
+    from .ledger import prior_reads, read_ledger, reads_note, workspace_ledger_path
+
+    ledger_path = workspace_ledger_path(
+        getattr(args, "workspace", None),
+        getattr(args, "holdout_ledger", None),
+    )
+    if not touched_ids:
+        return None, ledger_path, {}, 0, False
+    holdout_ledger = read_ledger(ledger_path)
+    reads_before = max(prior_reads(holdout_ledger, touched_ids), extra_prior_reads)
+    warning = reads_note(holdout_ledger, touched_ids)
+    if warning:
+        print(f"  holdout: {warning}")
+    ws_label = (
+        pathlib.Path(args.workspace).resolve().name
+        if getattr(args, "workspace", None)
+        else (ledger_path.stem if ledger_path is not None else "holdout")
+    )
+    decision = confirm_holdout_read(
+        ws_label,
+        reads_so_far=reads_before,
+        force=bool(getattr(args, "force", False)),
+        argv=_cli_argv(args),
+    )
+    _record_confirmation(args, decision)
+    if reads_before > 0 or not decision.allowed:
+        print(f"holdout ({verb}): {decision.reason}")
+    if not decision.allowed:
+        return 2, ledger_path, holdout_ledger, reads_before, False
+    forced = bool(decision.waived or getattr(args, "force", False))
+    return None, ledger_path, holdout_ledger, reads_before, forced
 
 
 def _cmd_round(args: argparse.Namespace) -> int:
@@ -1682,8 +1954,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
         print("")
         print(runner.coverage([g.id for g in golds]))
     else:
-        runner = CaApiRunner(project=args.project, location=args.location,
-                             max_billed_bytes=args.max_billed_bytes)
+        runner = _make_ca_runner(CaApiRunner, args, "the round's chat calls")
     sheet = runner.cost_sheet(n_questions=len(golds), n_arms=2, k=args.k)
     print("")
     print(sheet.line())
@@ -1700,11 +1971,46 @@ def _cmd_round(args: argparse.Namespace) -> int:
         from .backends import refuse_forbidden_project
         refuse_forbidden_project(args.project, "the round's chat calls")
 
-    decision = confirm_paid("", budget=args.budget, yes=args.yes,
-                            argv=["round"] + sys.argv[2:])
+    offline_csv = runner.name == "csv" and not is_bigquery(args.db)
+    budget_stop = _check_sheet_budget(args, sheet, "round", is_offline=offline_csv)
+    if budget_stop is not None:
+        return budget_stop
+
+    decision = confirm_paid(
+        "",
+        budget=args.budget,
+        yes=args.yes,
+        argv=_cli_argv(args),
+        estimated_usd=0.0 if offline_csv else sheet.usd_estimate,
+        offline_replay=offline_csv,
+    )
+    _record_confirmation(args, decision)
     print(decision.reason)
     if not decision.allowed:
         return 2
+
+    # Resolve the split BEFORE reading the holdout ledger so default splits
+    # never fall through with reserved_ids == [].
+    if chosen_split is None:
+        from .leakage import split_golds
+        chosen_split = split_golds(
+            [g.id for g in golds],
+            args.holdout_share,
+            args.seed,
+            external_context=args.external_context,
+        )
+
+    # How many times these reserved questions have been scored BEFORE this
+    # round. The gate that uses it took a number nothing ever supplied, so it
+    # saw 1 on every round and never fired. Reads the ledger before the round
+    # and records this round's read ONLY once holdout predictions are scored.
+    from .ledger import record_reads
+    reserved_ids = list(chosen_split[1]) if chosen_split else []
+    h_stop, ledger_path, holdout_ledger, reads_before, force_holdout = _holdout_gate(
+        args, "round", reserved_ids,
+    )
+    if h_stop is not None:
+        return h_stop
 
     # One throttled line per arm, not one line per call. A round is 400 calls
     # and three hours on a real estate, and a line each buried the verdict
@@ -1752,19 +2058,27 @@ def _cmd_round(args: argparse.Namespace) -> int:
         if index >= total and beat is not None:
             beat.stop()
 
-    # How many times these reserved questions have been scored BEFORE this
-    # round. The gate that uses it took a number nothing ever supplied, so it
-    # saw 1 on every round and never fired. Reads the ledger before the round
-    # and records this round's read after it.
-    from .ledger import prior_reads, read_ledger, record_reads, reads_note
-    holdout_ledger = read_ledger(args.holdout_ledger)
-    reserved_ids = list(chosen_split[1]) if chosen_split else []
-    reads_before = prior_reads(holdout_ledger, reserved_ids)
-    warning = reads_note(holdout_ledger, reserved_ids)
-    if warning:
-        print(f"  holdout: {warning}")
+    gold_cache, save_gold_cache = _open_gold_cache(
+        args.gold_cache,
+        args.db,
+        hash_only=bool(getattr(args, "hash_only_cache", False)),
+    )
+    per_call_usd = (
+        getattr(args, "usd_per_call", None)
+        or (sheet.usd_estimate / sheet.calls
+            if sheet.usd_estimate is not None and sheet.calls else None)
+    )
+    scored_holdout_ids: list[str] = []
+    ledger_recorded = False
 
-    gold_cache, save_gold_cache = _open_gold_cache(args.gold_cache, args.db)
+    def _on_holdout_scored(scored_ids: list[str]) -> None:
+        nonlocal ledger_recorded
+        scored_holdout_ids.extend(scored_ids)
+        if ledger_path is not None and scored_ids and not ledger_recorded:
+            record_reads(ledger_path, scored_ids, holdout_ledger, scored=True)
+            ledger_recorded = True
+
+    from .round import BudgetExceeded
     try:
         result = run(golds, control, treatment, runner.answer,
                      _executor_for(args, args.row_cap or None), k=args.k,
@@ -1778,18 +2092,25 @@ def _cmd_round(args: argparse.Namespace) -> int:
                      gold_cache=gold_cache,
                      target_lift=(args.target_lift
                                   if args.target_lift is not None
-                                  else DEFAULT_TARGET_POINTS))
+                                  else DEFAULT_TARGET_POINTS),
+                     force_holdout=force_holdout,
+                     budget_usd=(None if offline_csv else args.budget),
+                     usd_per_call=(None if offline_csv else per_call_usd),
+                     on_holdout_scored=_on_holdout_scored)
+    except BudgetExceeded as exc:
+        print(f"round stopped: {exc}")
+        return 2
     finally:
         # Scoring happens after the last answer and takes minutes of its own.
         # A heartbeat still ticking there would say "still on 18/18", which
         # is true and useless.
         for beat in beating.values():
             beat.stop()
-        # The read happened whether or not the round reached a verdict, so it
-        # is recorded in the `finally`. A read that goes unrecorded is the
-        # leak this ledger exists to stop.
-        if args.holdout_ledger and reserved_ids:
-            record_reads(args.holdout_ledger, reserved_ids, holdout_ledger)
+        # Record ONLY when holdout predictions were actually scored; a 0-call
+        # pre-flight refusal or INVALID gate failure never burns the ledger.
+        if ledger_path is not None and scored_holdout_ids and not ledger_recorded:
+            record_reads(ledger_path, scored_holdout_ids, holdout_ledger, scored=True)
+            ledger_recorded = True
         # In the `finally`, not after it. A round already crashed once on its
         # final CSV write, after 74 minutes of paid calls, and only
         # --checkpoint saved the answers. The gold cache is worth about $4 a
@@ -1862,9 +2183,14 @@ def _cmd_round(args: argparse.Namespace) -> int:
             seen = {key for row in result.rows for key in row}
             fields = ([k for k in leading if k in seen]
                       + sorted(seen - set(leading)))
+            from .csv_safe import csv_safe_row
+
             writer = csv.DictWriter(handle, fieldnames=fields)
             writer.writeheader()
-            writer.writerows(result.rows)
+            writer.writerows(
+                csv_safe_row(row, skip_columns=("gold_sql", "pred_sql"))
+                for row in result.rows
+            )
         print(f"  wrote {out} ({len(result.rows)} scored rows)")
     if args.out:
         pathlib.Path(args.out).write_text(json.dumps({
@@ -1889,8 +2215,8 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 # The real count, or null when no ledger was given. Null is
                 # "not tracked"; the literal 1 that used to sit here was a
                 # made-up number that made a re-read look like a first read.
-                "holdout_reads": (None if not args.holdout_ledger
-                                  else reads_before + 1),
+                "holdout_reads": (None if not args.holdout_ledger and ledger_path is None
+                                  else (reads_before + 1 if scored_holdout_ids else reads_before)),
                 # The working-set lift minus the held-out one, with the
                 # interval of the difference. The one number that names a fit
                 # to the questions the context was written from.
@@ -2234,39 +2560,63 @@ def _cmd_classes(args: argparse.Namespace) -> int:
                                      args.holdout_share, args.seed)
     subset = [g for g in golds if g.id in set(working_ids)]
 
-    runner = CaApiRunner(project=args.project, location=args.location)
+    runner = _make_ca_runner(CaApiRunner, args, "the classes chat calls")
     sheet = runner.cost_sheet(n_questions=len(subset),
                               n_arms=len(removed) + 1, k=1)
     print("")
     print(sheet.line())
-    decision = confirm_paid("", budget=args.budget, yes=args.yes,
-                            argv=["classes"] + sys.argv[2:])
+    budget_stop = _check_sheet_budget(args, sheet, "classes")
+    if budget_stop is not None:
+        return budget_stop
+    decision = confirm_paid(
+        "",
+        budget=args.budget,
+        yes=args.yes,
+        argv=_cli_argv(args),
+        estimated_usd=sheet.usd_estimate,
+    )
+    _record_confirmation(args, decision)
     print(decision.reason)
     if not decision.allowed:
         return 2
 
-    executor = _executor_for(args)
+    executor = _executor_for(args, args.row_cap)
     done = _read_checkpoint(args.checkpoint)
     if done:
         print(f"  {len(done)} answer(s) already on disk; the full arm's are "
               "reused rather than paid for twice")
     answers, cache = {}, {}
+    per_call_usd = (
+        getattr(args, "usd_per_call", None)
+        or (sheet.usd_estimate / sheet.calls
+            if sheet.usd_estimate is not None and sheet.calls else None)
+    )
+    budget_state = (
+        {"spent": 0.0, "limit": args.budget, "per_call": per_call_usd}
+        if args.budget is not None and per_call_usd is not None
+        else None
+    )
 
     def progress(label, index, total, scored_id, reused):
         print(f"  [{label}] {'cached' if reused else 'asked '} "
               f"{index}/{total} {scored_id}", flush=True)
 
-    full_rows = _ask_arm(subset, treatment, runner.answer, 1, progress,
-                         args.checkpoint, done, answers)
+    from .round import BudgetExceeded
+    try:
+        full_rows = _ask_arm(subset, treatment, runner.answer, 1, progress,
+                             args.checkpoint, done, answers, budget_state)
 
-    arm_rows_by_name = {}
-    looked_up: set[str] = set()
-    for item in removed:
-        arm_rows = _ask_arm(subset, item.arm, runner.answer, 1, progress,
-                            args.checkpoint, done, answers)
-        arm_rows_by_name[item.name] = arm_rows
-        looked_up |= _lookups(full_rows, arm_rows, answers,
-                              treatment.arm_id, item.arm.arm_id)
+        arm_rows_by_name = {}
+        looked_up: set[str] = set()
+        for item in removed:
+            arm_rows = _ask_arm(subset, item.arm, runner.answer, 1, progress,
+                                args.checkpoint, done, answers, budget_state)
+            arm_rows_by_name[item.name] = arm_rows
+            looked_up |= _lookups(full_rows, arm_rows, answers,
+                                  treatment.arm_id, item.arm.arm_id)
+    except BudgetExceeded as exc:
+        print(f"classes stopped: {exc}")
+        return 2
 
     # A CA API matchedQuery hit runs a stored example verbatim with pred_sql=None.
     # Dropping those ids from every arm via _lookups() keeps them from being
@@ -2423,7 +2773,7 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
         print(f"  not in {args.golds}: {', '.join(missing)}")
         return 2
 
-    runner = CaApiRunner(project=args.project, location=args.location)
+    runner = _make_ca_runner(CaApiRunner, args, "the bisect chat calls")
     sheet = runner.cost_sheet(n_questions=len(wanted),
                               n_arms=per_question + 1, k=1)
     print("")
@@ -2431,15 +2781,34 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
     if args.estimate_only:
         print("  --estimate-only: nothing was asked")
         return 0
-    decision = confirm_paid("", budget=args.budget, yes=args.yes,
-                            argv=["bisect"] + sys.argv[2:])
+    budget_stop = _check_sheet_budget(args, sheet, "bisect")
+    if budget_stop is not None:
+        return budget_stop
+    decision = confirm_paid(
+        "",
+        budget=args.budget,
+        yes=args.yes,
+        argv=_cli_argv(args),
+        estimated_usd=sheet.usd_estimate,
+    )
+    _record_confirmation(args, decision)
     print(decision.reason)
     if not decision.allowed:
         return 2
 
-    executor = _executor_for(args)
+    executor = _executor_for(args, args.row_cap)
     _control, _full = build_arms(spec, args.tables, args.model)
     asked = {"arms": 0}
+    per_call_usd = (
+        getattr(args, "usd_per_call", None)
+        or (sheet.usd_estimate / sheet.calls
+            if sheet.usd_estimate is not None and sheet.calls else None)
+    )
+    budget_state = (
+        {"spent": 0.0, "limit": args.budget, "per_call": per_call_usd}
+        if args.budget is not None and per_call_usd is not None
+        else None
+    )
 
     def reproduces_for(question: str):
         """True when `question` is still wrong with only `subset` in context.
@@ -2457,7 +2826,8 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
             print(f"  [{question}] arm {arm.arm_id} with "
                   f"{len(subset)} rule(s)", flush=True)
             scored = evaluate(executor,
-                              _ask_arm([gold], arm, runner.answer, 1))
+                              _ask_arm([gold], arm, runner.answer, 1,
+                                       budget_state=budget_state))
             # `broke` means the question is WRONG with the context, so a
             # subset reproduces the break when the answer is still wrong.
             right = any(entry.get("execution_correct")
@@ -2469,8 +2839,13 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
         return reproduces
 
     print("")
-    results = [find(question, rules, reproduces_for(question))
-               for question in wanted]
+    from .round import BudgetExceeded
+    try:
+        results = [find(question, rules, reproduces_for(question))
+                   for question in wanted]
+    except BudgetExceeded as exc:
+        print(f"bisect stopped: {exc}")
+        return 2
     print("")
     for result in results:
         print(result.line())
@@ -2668,7 +3043,10 @@ def _cmd_next(args: argparse.Namespace) -> int:
         print("next needs --workspace DIR (or $CONTEXTLIFT_WORKSPACE)")
         return 2
     from .loop import api_next, shell_line
-    nxt = api_next(pathlib.Path(args.workspace))
+    nxt = api_next(
+        pathlib.Path(args.workspace),
+        allow_manifest_commands=bool(getattr(args, "allow_manifest_commands", False)),
+    )
     if args.json:
         print(json.dumps(nxt, indent=1))
         return 0
@@ -2736,6 +3114,25 @@ def _cmd_evalroom(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_scan(args: argparse.Namespace) -> int:
+    """Scan git diffs, history, or tracked files against customer secret patterns."""
+    from .secret_scan import default_patterns_path, run_scan
+
+    repo = pathlib.Path(args.repo).resolve() if args.repo else pathlib.Path.cwd()
+    patterns = (
+        pathlib.Path(args.patterns)
+        if args.patterns
+        else default_patterns_path(repo)
+    )
+    return run_scan(
+        repo,
+        patterns,
+        scan_all=bool(args.all),
+        since=args.since,
+        tree=bool(args.tree),
+    )
+
+
 def _cmd_sentinel(args: argparse.Namespace) -> int:
     from .sentinel import materials, plan, probe, report
     mats = materials(args.table, column=args.column, join_partner=args.join_partner)
@@ -2752,18 +3149,31 @@ def _cmd_sentinel(args: argparse.Namespace) -> int:
     refuse_forbidden_project(args.project, "the sentinel's chat calls")
     from .runners import Arm
     from .runners.ca_api import CaApiRunner
-    runner = CaApiRunner(project=args.project, location=args.location,
-                         max_billed_bytes=args.max_billed_bytes)
+    runner = _make_ca_runner(CaApiRunner, args, "the sentinel's chat calls")
     bare = Arm(label="bare", tables=[args.table], model_alias=args.model)
     if not bare.is_bare():
         raise AssertionError("the probe's arm must carry table references and nothing else")
     print(f"asking {len(mats)} question(s) against a bare arm over {args.table}")
-    print(runner.cost_sheet(n_questions=len(mats), n_arms=1, k=1).line())
-    stop = _paid_gate(args, "the sentinel probe")
+    sheet = runner.cost_sheet(n_questions=len(mats), n_arms=1, k=1)
+    print(sheet.line())
+    budget_stop = _check_sheet_budget(args, sheet, "sentinel")
+    if budget_stop is not None:
+        return budget_stop
+    stop = _paid_gate(args, "the sentinel probe", estimated_usd=sheet.usd_estimate)
     if stop is not None:
         return stop
+    per_call_usd = (
+        getattr(args, "usd_per_call", None)
+        or (sheet.usd_estimate / sheet.calls
+            if sheet.usd_estimate is not None and sheet.calls else None)
+    )
     print("")
-    print(report(probe(mats, lambda question: runner.ask(question, bare))))
+    print(report(probe(
+        mats,
+        lambda question: runner.ask(question, bare),
+        budget_usd=args.budget,
+        usd_per_call=per_call_usd,
+    )))
     return 0
 
 
@@ -3971,10 +4381,13 @@ def _cmd_log(args: argparse.Namespace) -> int:
                             drop_machine_sql=not args.keep_machine_sql,
                             only_accounts=only_accounts or None,
                             labels=labels or None)
+    from .executor import DEFAULT_MAX_RESULT_BYTES
     try:
         executor = make_executor(args.db, timeout_seconds=args.timeout,
+                                 row_cap=DEFAULT_ROW_CAP,
                                  maximum_bytes_billed=args.max_bytes, location=args.region,
-                                 refuse_on_dry_run=False)
+                                 refuse_on_dry_run=False,
+                                 max_result_bytes=DEFAULT_MAX_RESULT_BYTES)
     except ImportError:
         print(f"the [bigquery] extra is not installed in this Python ({sys.executable}): "
               "uv pip install -e '.[bigquery]'")
@@ -3994,7 +4407,7 @@ def _cmd_log(args: argparse.Namespace) -> int:
     # the dry run on the job-history view is a ceiling, not a price: on one
     # estate it said 266 GB ($1.51) for a job that then billed 29 GB ($0.17).
     # BigQuery enforces --max-bytes on the real bytes and fails the job free
-    # above it, so nothing is refused on the dry-run figure
+    # above it.
     args.sql_estimate = estimate
     print(f"dry-run ceiling: {estimate['bytes'] / 1e9:.3f} GB "
           f"(~${bigquery_usd(estimate['bytes']):.4f}); on the job-history view the dry run "
@@ -4002,6 +4415,24 @@ def _cmd_log(args: argparse.Namespace) -> int:
           f"{args.max_bytes / 1e9:g} GB by BigQuery itself and fails free above it")
     if args.estimate_only:
         return 0
+    capped_bytes = min(int(estimate["bytes"]), int(args.max_bytes)) if args.max_bytes else int(estimate["bytes"])
+    worst_case_usd = round(bigquery_usd(capped_bytes), 6)
+    budget = getattr(args, "budget", None)
+    if budget is not None:
+        from .confirm import validate_budget
+        try:
+            clean_budget = validate_budget(budget)
+        except ValueError as exc:
+            print(exc)
+            return 2
+        if worst_case_usd > clean_budget + 1e-12:
+            print(f"refusing to start log: worst-case cost ${worst_case_usd:.4f} "
+                  f"(at --max-bytes {args.max_bytes / 1e9:g} GB) is above the "
+                  f"budget ${clean_budget:.4f}")
+            return 2
+    stop = _paid_gate(args, "log on BigQuery", estimated_usd=worst_case_usd)
+    if stop is not None:
+        return stop
     result = executor.execute(sql)
     if not result.ok:
         print(f"log query failed: {result.error}")
@@ -4011,7 +4442,9 @@ def _cmd_log(args: argparse.Namespace) -> int:
         _record_sql_spend(args, executor)
         return 0
     out = args.out or "query_log.csv"
-    n = write_query_log(result.rows, out)
+    from .csv_safe import csv_safe_row
+    safe_rows = [csv_safe_row(r, skip_columns=("sql",)) for r in result.rows]
+    n = write_query_log(safe_rows, out)
     print(f"log -> {out}  ({n} query shapes over {args.days} days; give it to mine --queries)")
     print("  " + _service_account_line(args))
     if args.hash_accounts:
@@ -4486,10 +4919,31 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
               "skip execution)")
         return 2
     # before the dry run: an ablation over ids no arm answered measures nothing
-    unheld = _refuse_unheld_ids(args, (args.without_report or []) + (args.with_report or [])
-                                + (args.without_context or []) + (args.with_context or []))
+    arm_paths = ((args.without_report or []) + (args.with_report or [])
+                 + (args.without_context or []) + (args.with_context or []))
+    unheld = _refuse_unheld_ids(args, arm_paths)
     if unheld is not None:
         return unheld
+    only = _ids_in(args.ids) if getattr(args, "ids", None) else None
+    reserved = _workspace_reserved_ids(args)
+    if reserved:
+        if only is not None:
+            touched_reserved = sorted(set(only) & reserved)
+        else:
+            seen_ids = {qid for p in arm_paths for qid in _ids_from_report_or_csv(p)}
+            touched_reserved = sorted(seen_ids & reserved)
+    elif getattr(args, "holdout_ledger", None):
+        if only is not None:
+            touched_reserved = sorted(set(only))
+        else:
+            touched_reserved = sorted({qid for p in arm_paths for qid in _ids_from_report_or_csv(p)})
+    else:
+        touched_reserved = []
+    h_stop, ledger_path, holdout_ledger, _reads_before, _forced = _holdout_gate(
+        args, "ablate", touched_reserved,
+    )
+    if h_stop is not None:
+        return h_stop
     cache: dict = {}
     save_cache = lambda: None  # noqa: E731
     executor = None
@@ -4497,15 +4951,17 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
     if args.without_context or args.with_context:
         executor = _executor_for(args, args.row_cap)
         workers = _resolve_workers(args)
-        cache, save_cache = _open_gold_cache(getattr(args, "gold_cache", None), args.db)
+        cache, save_cache = _open_gold_cache(
+            getattr(args, "gold_cache", None),
+            args.db,
+            hash_only=bool(getattr(args, "hash_only_cache", False)),
+        )
         cache = cache if cache is not None else {}
         stop = _cost_before_sql(args, executor, _sqls_of_predictions(
             (args.without_context or []) + (args.with_context or [])),
             reused=frozenset(cache), workers=workers)
         if stop is not None:
             return stop
-
-    only = _ids_in(args.ids) if getattr(args, "ids", None) else None
 
     def _arm(paths: list[str] | None, reports: list[str] | None):
         scored = [load_report(p, args.confidence) for p in (reports or [])]
@@ -4519,6 +4975,9 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
     with_ = _arm(args.with_context, args.with_report)
     save_cache()
     report = ablate(without, with_, adjusted=args.adjusted)
+    if ledger_path is not None and touched_reserved and report.n_paired > 0:
+        from .ledger import record_reads
+        record_reads(ledger_path, touched_reserved, holdout_ledger, scored=True)
     if only is not None:
         print(f"restricted to {len(only)} ids from {args.ids}: {without.n_scored} scored per arm\n")
     if executor is not None:
@@ -4610,7 +5069,11 @@ def _cmd_attribute(args: argparse.Namespace) -> int:
             return 2
         executor = _executor_for(args, args.row_cap)
         workers = _resolve_workers(args)
-        cache, save_cache = _open_gold_cache(getattr(args, "gold_cache", None), args.db)
+        cache, save_cache = _open_gold_cache(
+            getattr(args, "gold_cache", None),
+            args.db,
+            hash_only=bool(getattr(args, "hash_only_cache", False)),
+        )
         cache = cache if cache is not None else {}
         stop = _cost_before_sql(args, executor, _sqls_of_predictions(
             args.without_context + args.with_context),
@@ -4782,6 +5245,18 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         print(_format_estimate(estimate, args.model))
     if args.estimate_only:
         return 0
+    reserved = _workspace_reserved_ids(args)
+    row_base_ids = list(dict.fromkeys(str(qid).split("#rep")[0] for qid, _, _ in rows if qid))
+    touched_reserved = (
+        [qid for qid in row_base_ids if qid in reserved]
+        if reserved
+        else (row_base_ids if getattr(args, "holdout_ledger", None) else [])
+    )
+    h_stop, _ledger_path, _holdout_ledger, _reads_before, _forced = _holdout_gate(
+        args, "generate", touched_reserved,
+    )
+    if h_stop is not None:
+        return h_stop
     if args.budget is not None:
         if estimate["estimated_cost_usd"] is None:
             print(f"--budget needs a price and {args.model} has none in the "
@@ -4803,9 +5278,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         if not args.db:
             print("--retry needs --db (the SQL must run somewhere)")
             return 2
+        from .executor import DEFAULT_MAX_RESULT_BYTES
         retry_executor = make_executor(
             args.db, timeout_seconds=args.timeout, row_cap=5,
             maximum_bytes_billed=args.max_bytes,
+            max_result_bytes=DEFAULT_MAX_RESULT_BYTES,
         )
 
     all_reps: list = []
@@ -4992,11 +5469,31 @@ def _cmd_climb(args: argparse.Namespace) -> int:
         if label not in labelled:
             order.append(label)
         labelled.setdefault(label, []).append(path)
-    csv_paths = [p for paths in labelled.values() for p in paths if not _is_saved_report(p)]
-    unheld = _refuse_unheld_ids(args, [p for paths in labelled.values() for p in paths])
+    all_round_paths = [p for paths in labelled.values() for p in paths]
+    csv_paths = [p for p in all_round_paths if not _is_saved_report(p)]
+    unheld = _refuse_unheld_ids(args, all_round_paths)
     if unheld is not None:
         return unheld
     only = _ids_in(args.ids) if getattr(args, "ids", None) else None
+    reserved = _workspace_reserved_ids(args)
+    if reserved:
+        if only is not None:
+            touched_reserved = sorted(set(only) & reserved)
+        else:
+            seen_ids = {qid for p in all_round_paths for qid in _ids_from_report_or_csv(p)}
+            touched_reserved = sorted(seen_ids & reserved)
+    elif getattr(args, "holdout_ledger", None):
+        if only is not None:
+            touched_reserved = sorted(set(only))
+        else:
+            touched_reserved = sorted({qid for p in all_round_paths for qid in _ids_from_report_or_csv(p)})
+    else:
+        touched_reserved = []
+    h_stop, ledger_path, holdout_ledger, _reads_before, _forced = _holdout_gate(
+        args, "climb", touched_reserved,
+    )
+    if h_stop is not None:
+        return h_stop
     executor = None
     cache: dict = {}
     save_cache = lambda: None  # noqa: E731
@@ -5008,7 +5505,11 @@ def _cmd_climb(args: argparse.Namespace) -> int:
             return 2
         executor = _executor_for(args, args.row_cap)
         workers = _resolve_workers(args)
-        cache, save_cache = _open_gold_cache(getattr(args, "gold_cache", None), args.db)
+        cache, save_cache = _open_gold_cache(
+            getattr(args, "gold_cache", None),
+            args.db,
+            hash_only=bool(getattr(args, "hash_only_cache", False)),
+        )
         cache = cache if cache is not None else {}
         stop = _cost_before_sql(args, executor, _sqls_of_predictions(csv_paths),
                                 reused=frozenset(cache), workers=workers)
@@ -5026,6 +5527,9 @@ def _cmd_climb(args: argparse.Namespace) -> int:
     rounds = [(label, _round(labelled[label])) for label in order]
     save_cache()
     report = climb(rounds, adjusted=args.adjusted, holdout_used=args.holdout)
+    if ledger_path is not None and touched_reserved and any(r.n_scored > 0 for _, r in rounds):
+        from .ledger import record_reads
+        record_reads(ledger_path, touched_reserved, holdout_ledger, scored=True)
     if executor is not None:
         _record_sql_spend(args, executor)
     if _emit_json(args, report):
@@ -5084,7 +5588,11 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     elif args.db and args.predictions:
         executor = _executor_for(args, args.row_cap)
         workers = _resolve_workers(args)
-        cache, save_cache = _open_gold_cache(getattr(args, "gold_cache", None), args.db)
+        cache, save_cache = _open_gold_cache(
+            getattr(args, "gold_cache", None),
+            args.db,
+            hash_only=bool(getattr(args, "hash_only_cache", False)),
+        )
         stop = _cost_before_sql(args, executor, _sqls_of_predictions([args.predictions]),
                                 reused=frozenset(cache or ()), workers=workers)
         if stop is not None:
@@ -5135,6 +5643,10 @@ def _add_run_flags(command_parser: argparse.ArgumentParser) -> None:
              "which database it belongs to and starts empty on a mismatch. Opt-in: only "
              "you know whether the data changed since it was written; under --workspace "
              "defaults to WORKSPACE/cache/golds.json")
+    command_parser.add_argument(
+        "--hash-only-cache", action="store_true",
+        help="store canonical SHA-256 digests and column metadata instead of raw "
+             "result rows in the gold cache so no PII rows persist on disk")
     command_parser.add_argument(
         "--json", action="store_true",
         help="print the report as JSON instead of prose")
@@ -5566,7 +6078,7 @@ VERB_GROUPS: dict[str, tuple[str, ...]] = {
     "look at the warehouse": ("schema", "profile", "sentinel"),
     "retrieval, when context is chosen per question": (
         "routing-gate", "score-routing"),
-    "keep a record": ("index", "pin", "share"),
+    "keep a record": ("index", "pin", "share", "scan"),
 }
 
 
@@ -5651,7 +6163,25 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     next_p = sub.add_parser(
         "next", help="where the loop stands in --workspace, and the one command to run next")
     next_p.add_argument("--json", action="store_true", help="the whole state as JSON")
+    next_p.add_argument(
+        "--allow-manifest-commands", action="store_true",
+        help="explicit opt-in to emit runner_command strings recorded in workspace manifests")
     next_p.set_defaults(func=_cmd_next)
+
+    scan_p = sub.add_parser(
+        "scan",
+        help="scan git diffs, history, or tracked files against customer secret patterns")
+    scan_p.add_argument("--repo", default=None, metavar="DIR",
+                        help="git repository root to scan (default: current directory)")
+    scan_p.add_argument("--patterns", default=None, metavar="FILE",
+                        help="pattern file with one regex per line (default: _personal/secret_patterns.txt)")
+    scan_p.add_argument("--tree", action="store_true",
+                        help="scan every tracked file in the working tree")
+    scan_p.add_argument("--all", action="store_true",
+                        help="scan the entire git commit history")
+    scan_p.add_argument("--since", default=None, metavar="REF",
+                        help="scan commits reachable from HEAD since REF")
+    scan_p.set_defaults(func=_cmd_scan)
 
     room_p = sub.add_parser(
         "eval-room",
@@ -5694,6 +6224,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                             help="the model alias; the preview alias moves under you")
     sentinel_p.add_argument("--max-billed-bytes", type=int, default=None,
                             help="a ceiling on the bytes any query the agent runs may scan")
+    sentinel_p.add_argument("--usd-per-call", type=float, default=None, metavar="USD",
+                            help="measured per-call rate so --budget can bound this probe")
     sentinel_p.add_argument("--budget", type=float, default=None, metavar="USD",
                             help="the ceiling this probe may spend; --yes needs it, "
                                  "because a yes with no ceiling is a blank cheque")
@@ -5767,7 +6299,9 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                            help="skip columns with more distinct values than this")
     _add_dataset_scope_flags(profile_p)
     profile_p.add_argument("--timeout", type=float, default=60.0)
-    _add_warehouse_flags(profile_p, estimate=False)
+    _add_warehouse_flags(profile_p, estimate=True)
+    profile_p.add_argument("--yes", action="store_true",
+                           help="BigQuery: confirm billed metadata queries without a TTY; needs --budget")
     profile_p.set_defaults(func=_cmd_profile)
 
     schema_p = sub.add_parser(
@@ -5780,7 +6314,9 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                                "read, or `dataset.orders` in that one")
     _add_dataset_scope_flags(schema_p)
     schema_p.add_argument("--timeout", type=float, default=60.0)
-    _add_warehouse_flags(schema_p, estimate=False)
+    _add_warehouse_flags(schema_p, estimate=True)
+    schema_p.add_argument("--yes", action="store_true",
+                          help="BigQuery: confirm billed metadata queries without a TTY; needs --budget")
     schema_p.set_defaults(func=_cmd_schema)
 
     draft_p = sub.add_parser(
@@ -5797,7 +6333,9 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                          help="dataset.table.md (default) or dataset__table.md, the entry "
                               "id shape a catalog push may need")
     draft_p.add_argument("--timeout", type=float, default=60.0)
-    _add_warehouse_flags(draft_p, estimate=False)
+    _add_warehouse_flags(draft_p, estimate=True)
+    draft_p.add_argument("--yes", action="store_true",
+                         help="BigQuery: confirm billed metadata queries without a TTY; needs --budget")
     draft_p.set_defaults(func=_cmd_draft_context)
 
     pull_p = sub.add_parser(
@@ -6137,6 +6675,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
              "any table")
     log_p.add_argument("--estimate-only", action="store_true",
                        help="dry-run, print the ceiling and its price, pull nothing")
+    log_p.add_argument("--budget", type=float, default=None, metavar="USD",
+                       help="BigQuery: refuse to start when the capped worst-case cost is above this")
+    log_p.add_argument("--yes", action="store_true",
+                       help="BigQuery: confirm billed log scan without a TTY; needs --budget")
     log_p.add_argument("--hash-accounts", action="store_true",
                        help="store TO_HEX(MD5(LOWER(user_email))) in ran_by instead of the "
                             "address, one hash per account: the MD5 of the LOWER-CASED "
@@ -6207,6 +6749,14 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
              "defaults into the run directory; pass that path to resume.")
     score.add_argument("--judge-model", default="gemini-2.5-pro")
     score.add_argument("--judge-project", default=None)
+    score.add_argument(
+        "--judge-allow-rows", action="store_true",
+        help="explicit opt-in to send raw query result rows to the external LLM judge "
+             "(default: withhold raw cell values and send only SQL and column metadata)")
+    score.add_argument("--holdout-ledger", default=None, metavar="FILE",
+                       help="JSON file counting how many times reserved questions were read")
+    score.add_argument("--force", action="store_true",
+                       help="override a second holdout read guard; recorded in the manifest")
     _add_run_flags(score)
     score.add_argument("--yes", action="store_true",
                        help="say yes in writing instead of typing RUN at a "
@@ -6270,6 +6820,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         "--flagged-out", default=None,
         help="write the flagged golds to this CSV, for the human fixing them")
     _add_run_flags(gate_p)
+    gate_p.add_argument("--yes", action="store_true",
+                        help="BigQuery: confirm billed gold execution without a TTY; needs --budget")
     gate_p.set_defaults(func=_cmd_gate)
 
     gate_p.add_argument(
@@ -6657,6 +7209,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     round_p.add_argument("--yes", action="store_true",
                          help="say yes in writing instead of typing RUN; needs --budget")
     round_p.add_argument("--budget", type=float, default=None, metavar="USD")
+    round_p.add_argument("--usd-per-call", type=float, default=None, metavar="USD",
+                         help="measured per-call rate so --budget can bound chat calls")
+    round_p.add_argument("--force", action="store_true",
+                         help="override a second holdout read guard; recorded in the manifest")
     round_p.add_argument("--max-billed-bytes", type=int, default=None)
     round_p.add_argument("--max-bytes", type=_byte_size, default=None,
                          metavar="SIZE",
@@ -6666,6 +7222,9 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     round_p.add_argument(
         "--gold-cache", metavar="FILE",
         help="reuse answer-key results between scoring arms, keyed by gold SQL")
+    round_p.add_argument(
+        "--hash-only-cache", action="store_true",
+        help="store canonical SHA-256 row digests instead of raw rows in the gold cache")
     round_p.add_argument(
         "--extra-columns", choices=["reject", "tolerate"], default="reject",
         help="tolerate prediction columns beyond the gold columns, as score does")
@@ -6870,6 +7429,15 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     classes_p.add_argument("--db", default=None,
                            help="where the gold and predicted SQL run")
     classes_p.add_argument("--location", default="global")
+    classes_p.add_argument("--row-cap", type=int, default=DEFAULT_ROW_CAP, metavar="N",
+                           help=f"max rows fetched per query (default {DEFAULT_ROW_CAP:,}; 0 for no cap)")
+    classes_p.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                           help="per-statement timeout in seconds (unset: 60 s; 0 for no bound)")
+    classes_p.add_argument("--max-bytes", type=_byte_size, default=None, metavar="SIZE",
+                           help="byte ceiling for warehouse queries")
+    classes_p.add_argument("--max-billed-bytes", type=int, default=None)
+    classes_p.add_argument("--usd-per-call", type=float, default=None, metavar="USD",
+                           help="measured per-call rate so --budget can bound chat calls")
     classes_p.add_argument("--budget", type=float, default=None)
     classes_p.add_argument("--yes", action="store_true")
     classes_p.add_argument("--checkpoint", default=None, metavar="FILE.jsonl",
@@ -6993,6 +7561,11 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                                "half for good")
     bisect_p.add_argument("--estimate-only", action="store_true",
                           help="price it and stop")
+    bisect_p.add_argument("--max-bytes", type=_byte_size, default=None, metavar="SIZE",
+                          help="byte ceiling for warehouse queries")
+    bisect_p.add_argument("--max-billed-bytes", type=int, default=None)
+    bisect_p.add_argument("--usd-per-call", type=float, default=None, metavar="USD",
+                          help="measured per-call rate so --budget can bound chat calls")
     bisect_p.add_argument("--budget", type=float, default=None)
     bisect_p.add_argument("--yes", action="store_true")
     bisect_p.set_defaults(func=_cmd_bisect)
@@ -7056,6 +7629,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     ablate_p.add_argument(
         "--show", action="store_true",
         help="name every question the context broke or fixed")
+    ablate_p.add_argument("--holdout-ledger", default=None, metavar="FILE",
+                          help="JSON file counting how many times reserved questions were read")
+    ablate_p.add_argument("--force", action="store_true",
+                          help="override a second holdout read guard; recorded in the manifest")
     _add_run_flags(ablate_p)
     ablate_p.set_defaults(func=_cmd_ablate)
 
@@ -7172,6 +7749,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                          help="say yes in writing instead of typing RUN at a "
                               "terminal; needs --budget, and is recorded with "
                               "the argv that carried it")
+    generate_p.add_argument("--holdout-ledger", default=None, metavar="FILE",
+                            help="JSON file counting how many times reserved questions were read")
+    generate_p.add_argument("--force", action="store_true",
+                            help="override a second holdout read guard; recorded in the manifest")
     generate_p.set_defaults(func=_cmd_generate)
 
     curate_p = sub.add_parser(
@@ -7220,6 +7801,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     climb_p.add_argument(
         "--show", action="store_true",
         help="name what each round broke and fixed vs the round before")
+    climb_p.add_argument("--holdout-ledger", default=None, metavar="FILE",
+                         help="JSON file counting how many times reserved questions were read")
+    climb_p.add_argument("--force", action="store_true",
+                         help="override a second holdout read guard; recorded in the manifest")
     _add_run_flags(climb_p)
     climb_p.set_defaults(func=_cmd_climb)
 
@@ -7302,6 +7887,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
     args = _build_parser().parse_args(argv)
+    args._raw_argv = list(given)
     # The command name, onto every BigQuery job this process runs as a
     # label. Taken from the handler rather than from argv because a handler
     # has exactly one name and argv has global flags in front of it. See
