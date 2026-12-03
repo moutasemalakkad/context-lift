@@ -115,6 +115,13 @@ class RoundResult:
     # in `gates`, where a failure makes the word INVALID; kept apart here so a
     # page can print them, passed or failed, after the verdict.
     checks: list[Gate] = field(default_factory=list)
+    # The lint refusals this round ran with, as dicts, and whether a person
+    # waived them with --allow-lint-refusals. Empty and False on a round whose
+    # context linted clean or was not linted. A waiver is recorded rather than
+    # silent, because a number measured on a context that failed its own
+    # checks has to say so wherever it travels.
+    lint_refusals: list[dict] = field(default_factory=list)
+    allow_lint_refusals: bool = False
 
     def gap(self) -> tuple[float, float, float] | None:
         """The generalization gap in points, with its interval: point, low, high.
@@ -285,6 +292,34 @@ class RoundResult:
             out.append("what to write next, from the working questions:")
             out += [f"  {line}" for line in suggest(self.failure_shapes)]
         return out
+
+
+def lint_gate(report, allow: bool = False) -> Gate:
+    """The free linter as a gate: a hard REFUSE stops the round before
+    anything is paid for.
+
+    `report` is a `lint.LintReport`. Warnings never fail the gate; they are
+    judgement calls and `contextlift lint` prints them. `allow` is
+    --allow-lint-refusals: the gate passes, names what it waived, and the
+    round records the waiver so the number cannot travel without it.
+    """
+    refusals = list(report.refusals)
+    warnings = len(report.findings) - len(refusals)
+    if not refusals:
+        return Gate("lint", True,
+                    f"{report.rules_seen} rule line(s), no refusals"
+                    + (f", {warnings} warning(s) for `contextlift lint` to show"
+                       if warnings else ""))
+    named = "; ".join(f"{f.check} at {f.where}" for f in refusals[:3])
+    more = f" and {len(refusals) - 3} more" if len(refusals) > 3 else ""
+    if allow:
+        return Gate("lint", True,
+                    f"{len(refusals)} refusal(s) waived by --allow-lint-refusals: "
+                    f"{named}{more}. The waiver is recorded with the round")
+    return Gate("lint", False,
+                f"{len(refusals)} refusal(s): {named}{more}. Each was measured to "
+                "cost more than it takes to fix. Fix them (`contextlift lint` names "
+                "each one), or pass --allow-lint-refusals to record a waiver and run")
 
 
 def free_gates(golds: list[Gold], treatment: Arm,
@@ -636,7 +671,9 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         usd_per_call: float | None = None,
         on_holdout_scored=None,
         control_before: ControlRate | None = None,
-        allow_answer_key: bool = False) -> RoundResult:
+        allow_answer_key: bool = False,
+        lint_report=None,
+        allow_lint_refusals: bool = False) -> RoundResult:
     """Run one round and return its verdict.
 
     `ask(question_id, question, arm)` returns anything with a `pred_sql`. The
@@ -655,6 +692,11 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     deliberate positive-control arm), and when `control_before` carries an
     earlier round's control rate, the model canary compares this round's
     control arm against it.
+
+    `lint_report`, when given, is the free linter's verdict on the written
+    context. It is a gate like the others, checked before any call: a hard
+    refusal makes the round INVALID at no cost unless `allow_lint_refusals`
+    waives it, and a waiver is recorded on the result.
     """
     if not golds:
         raise SystemExit("no golds: a round with no questions has no verdict")
@@ -709,6 +751,12 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     gates.append(resolvable_lift(len(holdout_ids), target_lift,
                                  forced=force_underpowered))
     gates.extend(extra_gates or [])
+    lint_refusals = ([{"check": f.check, "severity": f.severity, "where": f.where,
+                       "detail": f.detail, "basis": f.basis}
+                      for f in lint_report.refusals] if lint_report is not None else [])
+    waived = bool(lint_refusals) and allow_lint_refusals
+    if lint_report is not None:
+        gates.append(lint_gate(lint_report, allow=allow_lint_refusals))
 
     # INVALID before anything is paid for. The scores are not computed at all,
     # rather than computed and withheld, because a number that exists gets
@@ -719,7 +767,7 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
             verdict=verdict(_empty_report(), gates=[g.as_tuple() for g in gates]),
             gates=gates, curate_ids=curate_ids, holdout_ids=holdout_ids,
             control_arm_id=control.arm_id, treatment_arm_id=treatment.arm_id,
-            k_repeats=k)
+            k_repeats=k, lint_refusals=lint_refusals, allow_lint_refusals=waived)
 
     rows: list[dict] = []
     failure_shapes: dict[str, int] = {}
@@ -850,7 +898,8 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         holdout_control_report=holdout_control_report,
         holdout_treatment_report=holdout_treatment_report,
         holdout_scored_ids=holdout_scored_ids,
-        control_rate=control_now, checks=checks)
+        control_rate=control_now, checks=checks,
+        lint_refusals=lint_refusals, allow_lint_refusals=waived)
 
 
 def _run_rows(split: str, arm: str, arm_id: str, asked: list[tuple],

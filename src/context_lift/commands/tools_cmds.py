@@ -199,3 +199,37 @@ def _cmd_spec_schema(args: argparse.Namespace) -> int:
         argv.extend(["--search-projects", args.search_projects])
     return spec_schema_main(argv)
 
+
+
+def _cmd_pr_summary(args: argparse.Namespace) -> int:
+    """One pull-request comment from the saved outputs of a run: the verdict,
+    safety, strict against tolerant accuracy, the Conflict Radar, cost per
+    correct answer and the rules behind the change. Free: it reads files the
+    other commands already wrote and runs nothing."""
+    from ..pr_summary import format_pr_summary, load_pr_summary_inputs
+
+    for flag, value in (("--report", args.report), ("--tolerate-report", args.tolerate_report),
+                        ("--lint", args.lint), ("--attribution", args.attribution),
+                        ("--cost", args.cost), ("--safety", args.safety)):
+        if value and not pathlib.Path(value).is_file():
+            print(f"pr-summary: {flag} {value} does not exist", file=sys.stderr)
+            return 2
+    summary = load_pr_summary_inputs(
+        report_path=args.report,
+        tolerate_report_path=args.tolerate_report,
+        lint_path=args.lint,
+        attribution_path=args.attribution,
+        cost_path=args.cost,
+        safety_path=args.safety,
+        domain=args.domain,
+    )
+    fmt = "json" if getattr(args, "json", False) else args.fmt
+    rendered = format_pr_summary(summary, fmt=fmt)
+    if args.out:
+        pathlib.Path(args.out).write_text(rendered, encoding="utf-8")
+        print(f"pr summary -> {args.out}", file=sys.stderr if fmt == "json" else sys.stdout)
+        if fmt == "json":
+            sys.stdout.write(rendered if rendered.endswith("\n") else rendered + "\n")
+        return 0
+    sys.stdout.write(rendered if rendered.endswith("\n") else rendered + "\n")
+    return 0

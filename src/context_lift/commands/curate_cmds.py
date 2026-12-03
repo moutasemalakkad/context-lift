@@ -635,6 +635,15 @@ def _draft_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _steward_html_beside(sheet_path: str | pathlib.Path) -> pathlib.Path:
+    """Write the Business Steward review pack next to a review sheet: one
+    offline HTML file, no script from anywhere else and no network, that a
+    steward fills in and downloads as decisions.json."""
+    from ..steward_review import render_steward_review_html
+    sheet = pathlib.Path(sheet_path)
+    return render_steward_review_html(sheet, sheet.with_name("steward_review.html"))
+
+
 def _cmd_review(args: argparse.Namespace) -> int:
     """The human step between mine and gate, as a stage: prepare the sheet and
     the document, or finish it into golds. Refuses to finish while any row is
@@ -648,6 +657,31 @@ def _cmd_review(args: argparse.Namespace) -> int:
         rows = list(csv.DictReader(open(args.sheet, newline="")))
         print(agreement_text(agreement(rows)))
         return 0
+    if getattr(args, "import_decisions", None):
+        # A steward's decisions.json back into the sheet: approve becomes
+        # keep yes, a wrong definition becomes keep no with the steward's
+        # note in `comment`, and every imported row is marked reviewed by a
+        # person, so --agreement and --harvest read it as a human decision.
+        if not args.sheet:
+            print("review --import-decisions needs --sheet review.csv")
+            return 2
+        from ..steward_review import import_steward_decisions
+        _require_file(args.import_decisions, "the steward decisions (--import-decisions)")
+        try:
+            imported = import_steward_decisions(args.sheet, args.import_decisions)
+        except ValueError as refused:
+            print(f"review --import-decisions refused: {refused}")
+            return 2
+        print(f"decisions -> {imported['sheet_path']}   ({imported['updated']} row(s) "
+              f"updated: {imported['approved']} approved, {imported['wrong_definition']} "
+              f"wrong definition, {imported['not_a_question']} not a question; "
+              f"{imported['comments_added']} comment(s) for --harvest)")
+        if imported["unknown_ids"]:
+            print(f"  {len(imported['unknown_ids'])} decision(s) name ids that are not in "
+                  f"the sheet and were skipped: {', '.join(imported['unknown_ids'][:5])}")
+        print("  next: review --sheet with --out golds.csv to finish, or --harvest to "
+              "turn the comments into candidate rules")
+        return 0
     if getattr(args, "harvest", False):
         if not args.sheet:
             print("review --harvest needs --sheet review.csv")
@@ -658,6 +692,11 @@ def _cmd_review(args: argparse.Namespace) -> int:
             print("review --draft needs --sheet review.csv (the sheet prepare wrote)")
             return 2
         return _draft_review(args)
+    if getattr(args, "html", False) and args.sheet and not args.out:
+        page = _steward_html_beside(args.sheet)
+        print(f"steward review pack -> {page}   (open it offline; it saves decisions.json "
+              "for review --import-decisions)")
+        return 0
     if bool(args.candidates) == bool(args.sheet):
         print("review needs exactly one of --candidates (prepare) or --sheet (finish), "
               "or --sheet with --draft")
@@ -673,6 +712,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
               f"(read {doc_path} first)")
         print(f"  {counts['candidates']} candidates, {counts['clean']} gate-clean, over "
               f"{counts['tables']} tables; fill wording, keep and reason for every row")
+        if getattr(args, "html", False):
+            page = _steward_html_beside(sheet_path)
+            print(f"  steward review pack -> {page}   (the same rows for a business "
+                  "steward; it saves decisions.json for review --import-decisions)")
         return 0
     try:
         result = finish(args.sheet, args.out)
@@ -1198,8 +1241,14 @@ def _cmd_context_write(args: argparse.Namespace) -> int:
 
 
 def _cmd_curate_examples(args: argparse.Namespace) -> int:
+    from ..examples import load_targets
     pool = _load_question_rows(args.pool)
-    targets = _load_question_rows(args.targets)
+    # The targets are the questions that will be SCORED with this bank in
+    # the prompt, usually the sealed holdout. A sealed file carries only id
+    # and question, and requiring its gold_sql would mean unsealing the
+    # answers just to keep them out of the bank. The template-twin and
+    # verbatim-question bans need only the question text.
+    targets = load_targets(args.targets)
     bank = build_example_bank(
         pool, targets, per_question=args.per_question
     )

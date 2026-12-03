@@ -43,7 +43,12 @@ Gotchas on this machine:
 ## Architecture
 
 src layout; the package is `src/context_lift/`. Entry points: the `contextlift`
-console script and `python -m context_lift`, both `cli.py:main`.
+console script and `python -m context_lift`, both `cli.py:main`. Since v0.2.0
+`cli.py` is a thin facade: the handlers live in `src/context_lift/commands/`
+(`eval_cmds.py`, `curate_cmds.py`, `catalog_cmds.py`, `workspace_cmds.py`,
+`tools_cmds.py`) and the parser in `commands/parser.py`. Every command accepts
+`--json`, `--workspace` goes before or after the command name, and a
+`contextlift.yaml` supplies defaults that a flag on the command line overrides.
 
 **Core is pure stdlib on purpose.** `dependencies = []` in pyproject. SQLite,
 the comparator, metrics, and the gate run from a fresh clone with no
@@ -59,7 +64,9 @@ inside the function that needs it. Keep new dependencies behind extras too.
 | `semantic` | semantic.py | what rules did the BI model already write down? |
 | `mine` | mine.py | where does a gold set come from? (candidates, not golds) |
 | `rewrite-questions` | cli.py | the key was mined before a check existed: redraft its questions from the same SQL, no warehouse, no re-mining |
-| `review` | review.py | the human step between mine and gate, as a stage (refuses while undecided); `--draft` lets a model accept or reject rows, and the verdict says so until a person re-reviews |
+| `review` | review.py | the human step between mine and gate, as a stage (refuses while undecided); `--draft` lets a model accept or reject rows, and the verdict says so until a person re-reviews; `--html` writes a steward pack (steward_review.py) and `--import-decisions` reads the steward's decisions back as person-reviewed rows |
+| `lint` | lint.py | does the written context have a defect somebody could have seen? (`--db` checks enum literals against live values, `--domain` scopes one domain, the Conflict Radar names contradictions) |
+| `round` | round.py | two arms, the same questions, one verdict; lints the spec first and refuses on a hard refusal unless `--allow-lint-refusals` records a waiver |
 | `gate` | gate.py | is the answer key itself sound? |
 | `routing-gate` | routing.py | is the routing answer key worth spending on? (one gold taking most questions, golds with one question, golds outside the catalog) |
 | `split` | leakage.py | stable curate/holdout split (hash per id, not shuffle) |
@@ -85,7 +92,8 @@ inside the function that needs it. Keep new dependencies behind extras too.
 | `next` | loop.py | where does the loop stand, and what is the one command to run next? |
 | `index` | workspace.py | rebuild index.json from the run folders on disk |
 | `pin` | workspace.py | override which arm counts as the baseline and which as the candidate |
-| `bundle` | bundle.py | the pinned comparison as one static verdict.html, no script |
+| `bundle` | bundle.py | the pinned comparison as one static verdict.html, no script: a summary, a steward view and folded engineer forensics |
+| `pr-summary` | pr_summary.py | one pull-request comment from a run's saved outputs |
 
 `contextlift next` gives the run order and why it matters (baseline before
 curation; holdout scored once at the end).
@@ -106,7 +114,7 @@ Design constraints to preserve:
   only raise a score, never lower it. Documented in `docs/METHODOLOGY.md`.
 - The comparator ignores column order by default (Spider/BIRD comparability).
   `column_order_matters=True` exists for business reporting. Do not "fix"
-  this asymmetry; a past bug came from sorting cells within each row —
+  this asymmetry; a past bug came from sorting cells within each row:
   compare whole-column arrangements, not per-row multisets.
 - Predicted SQL is untrusted model output; executors enforce a read-only
   rail. Keep that in any new backend.
@@ -124,6 +132,17 @@ README blocks and re-run the notebook tests.
 
 `_personal/` is gitignored private notes; never commit it or quote it in
 committed files.
+
+## Three things only a person decides
+
+The human-only Red Zones. Code and agents prepare the material; a person
+decides, and nothing marks it decided on their behalf:
+
+1. **Gold truth**: which SQL answers a question.
+2. **Business definitions**: what a term means, and which drafted rule
+   becomes context.
+3. **Holdout unseal and production promotion**: reading the reserved
+   questions, and shipping the context that won.
 
 ## Tests
 

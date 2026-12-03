@@ -59,7 +59,7 @@ Do that. On 2026-09-10 it changed the answer completely. The count said write
     model:    department, returned, non_cancelled, return_pct
 
 Every rate question returned the answer AND the numerator and denominator it
-came from. One convention, one written rule line - not sixteen examples.
+came from. One convention, one written rule line, not sixteen examples.
 
 So before writing anything, read the failing pairs and ask: **is there one
 cause behind many of these?** A host agent handed "write 16 examples" will
@@ -95,11 +95,12 @@ what the last run said.
 The stages, in order:
 
 1. `contextlift mine` or write questions, then `contextlift review` them into a gold set
-2. `contextlift gate --db ... --golds golds.csv` — audit the answer key. Read the flagged rows.
-3. `contextlift split --golds golds.csv` — seal the reserved set
-4. `contextlift round --golds ... --spec ... --db ...` — two arms, one verdict
-5. `contextlift worklist --run RUN.csv --spec DIR` — which context item to look at first
-6. `contextlift classes --spec DIR --golds ...` — what a whole class of context is worth
+2. `contextlift gate --db ... --golds golds.csv`: audit the answer key. Read the flagged rows.
+3. `contextlift split --golds golds.csv`: seal the reserved set
+4. `contextlift round --golds ... --spec ... --db ...`: two arms, one verdict. It runs
+   `contextlift lint` on the spec first and stops, at no cost, on a hard refusal
+5. `contextlift worklist --run RUN.csv --spec DIR`: which context item to look at first
+6. `contextlift classes --spec DIR --golds ...`: what a whole class of context is worth
 7. `contextlift build-examples` if the lever says worked examples
 8. write context, `git commit`, go back to 4
 
@@ -117,6 +118,52 @@ Always read three lines together, not the lift alone:
 - **lookups**. If answers "ran a stored example instead of writing SQL" they are
   excluded, and a large count means the arm was not measured as a text-to-SQL
   system at all.
+
+## Three things only a person decides
+
+These are the human-only Red Zones. A host agent may prepare the material for
+each one and must stop there:
+
+1. **Gold truth.** Which SQL is the right answer to a question. A model may
+   draft a review (`review --draft`), and the verdict then carries the caveat
+   until a person checks the rows and sets their `source` to `reviewed`. Never
+   write or edit gold SQL, and never mark a row reviewed on a person's behalf.
+2. **Business definitions.** What "revenue", "active" or "churned" means. Draft
+   rules (`draft-rules`, `review --harvest`) are drafts; a person reads them
+   before `context-write` installs them. A steward's decisions come back
+   through `review --import-decisions`, not through an agent's guess.
+3. **Holdout unseal and production promotion.** Reading the reserved questions
+   and shipping the context that won. The second holdout read and every paid
+   run already need a person at `/dev/tty`; promoting a context to a catalog or
+   to production is a person's call too, whatever the verdict says.
+
+## The v0.2.0 command surface
+
+- Every command accepts `--json` and prints one JSON document on stdout, so
+  read fields, never the prose.
+- `--workspace DIR` goes before or after the command name, and `round` inside
+  a workspace writes the same arms, reports and manifests `next`, `bundle`,
+  `history`, `climb` and `triage` read.
+- A `contextlift.yaml` beside the work supplies defaults (`db`, `spec`,
+  `golds`, `budget`, `reps`, ...); a flag on the command line always wins.
+- `--db` takes a SQLite path, `duckdb://FILE` or a bare `.duckdb` file, or
+  `bq://BILLING[/PROJECT.DATASET]`.
+- `contextlift lint --db SPEC` checks every quoted enum literal in the rules
+  against the live column values; `--domain NAME` lints one domain of a
+  multi-domain spec repo and the Conflict Radar names peer domains that
+  define a term differently. `round --domain NAME` measures that scope.
+- `contextlift round` lints its spec first and refuses on a hard lint refusal.
+  `--allow-lint-refusals` runs anyway and records the waiver; only pass it
+  when the person asked for it in this conversation.
+- `contextlift review --html` writes `steward_review.html` for a business
+  steward, and `review --import-decisions decisions.json` reads their
+  decisions back as person-reviewed rows.
+- `contextlift pr-summary --format markdown` turns a run's saved outputs into
+  one pull-request comment.
+- Free, offline tools: `contextlift scan` (secrets in the repo),
+  `contextlift estate-shape`, `contextlift doc-coverage`,
+  `contextlift resolvable-lift`, and `contextlift spec-schema` (reads
+  INFORMATION_SCHEMA on BigQuery, so it needs a project).
 
 ## Never do these
 

@@ -186,9 +186,12 @@ def test_an_unknown_column_is_kept_rather_than_dropped():
 def test_agreement_counts_only_rows_where_both_decided():
     """A row the model never saw is not agreement. Counting it as one pushes
     the rate toward 100% exactly as a reviewer does less work."""
-    rows = [{"keep": "yes", "model_keep": "yes"},
-            {"keep": "no", "model_keep": "yes"},
-            {"keep": "yes", "model_keep": ""},
+    # `source` is `reviewed` on the rows a person decided: since M5 only those
+    # count, because `draft` copies the model's answer into `keep` and an
+    # untouched draft agreeing with itself read as 100% agreement.
+    rows = [{"keep": "yes", "model_keep": "yes", "source": "reviewed"},
+            {"keep": "no", "model_keep": "yes", "source": "reviewed"},
+            {"keep": "yes", "model_keep": "", "source": "reviewed"},
             {"keep": "", "model_keep": "no"}]
 
     found = agreement(rows)
@@ -210,8 +213,8 @@ def test_nobody_has_checked_is_not_zero_agreement():
 def test_the_rate_names_the_disagreements_as_the_rows_worth_reading():
     """The whole point of the number: the disagreements are where the model's
     error rate lives, and a rate alone sends nobody to look at them."""
-    text = agreement_text(agreement([{"keep": "yes", "model_keep": "no"},
-                                     {"keep": "yes", "model_keep": "yes"}]))
+    text = agreement_text(agreement([{"keep": "yes", "model_keep": "no", "source": "reviewed"},
+                                     {"keep": "yes", "model_keep": "yes", "source": "reviewed"}]))
 
     assert "1 of 2 rows (50%)" in text
     assert "worth reading" in text
@@ -220,8 +223,8 @@ def test_the_rate_names_the_disagreements_as_the_rows_worth_reading():
 def test_yes_and_no_are_read_the_way_the_sheet_writes_them():
     """A spreadsheet turns "yes" into "TRUE" often enough that a strict
     comparison would call it a disagreement."""
-    found = agreement([{"keep": "TRUE", "model_keep": "yes"},
-                       {"keep": "0", "model_keep": "no"}])
+    found = agreement([{"keep": "TRUE", "model_keep": "yes", "source": "reviewed"},
+                       {"keep": "0", "model_keep": "no", "source": "reviewed"}])
 
     assert found["agreed"] == 2
 

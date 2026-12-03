@@ -1341,6 +1341,15 @@ def _default_spec_for(args: argparse.Namespace):
         if not args.spec:
             raise SystemExit("give --spec DIR, or --catalog to read the context "
                              "out of Knowledge Catalog")
+        # --domain scopes a multi-domain spec repo: org rules plus one
+        # domain's rules, with peer domains left out, so one team's "revenue"
+        # cannot silently clobber another's.
+        if getattr(args, "domain", None):
+            from ..lint import load_domain_spec
+            try:
+                return load_domain_spec(args.spec, domain=args.domain)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
         return read_spec(args.spec)
 
     if not args.tables:

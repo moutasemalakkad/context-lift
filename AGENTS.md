@@ -9,8 +9,10 @@ interface. The next command to run: `contextlift next`.
 
 - Always pass `--workspace DIR` (or export `CONTEXTLIFT_WORKSPACE`) so every
   run is recorded: argv, input hashes, output copies, stdout, exit code. It
-  is a global flag and goes BEFORE the command name (`contextlift --workspace
-  DIR next`); after the command name every subparser exits 2.
+  goes before or after the command name (`contextlift --workspace DIR next`
+  and `contextlift next --workspace DIR` are the same run), and `round` inside
+  a workspace writes the same arms, reports and manifests the other commands
+  read.
   `DIR/index.json` then says which generate run produced which score run
   and which context version each arm used; do not keep that in file names.
 - Always pass `--timeout 60` to commands that execute SQL on SQLite (gate,
@@ -19,10 +21,18 @@ interface. The next command to run: `contextlift next`.
   run. On BigQuery an unset `--timeout` is already 60 s (the command says
   so on stderr); pass it only to change the bound.
 - Pass `--json` when a program (including you) reads the output, and never
-  parse the prose reports. Ten commands take the flag: `score`, `gate`,
-  `triage`, `ablate`, `climb`, `attribute`, `score-routing`, `routing-gate`,
-  `next`, and `generate` (there only with `--estimate-only`). The other 21
-  exit 2 on an unrecognized `--json`; read the files they write instead.
+  parse the prose reports. Every command takes the flag (v0.2.0) and prints
+  one JSON document on stdout.
+- A `contextlift.yaml` beside the work supplies defaults (`db`, `spec`,
+  `golds`, `budget`, `reps`, `timeout`, ...). A flag on the command line
+  always wins, so state the flags that matter in the command you show.
+- `round` lints its spec first (`contextlift lint`) and refuses, at no cost,
+  on a hard refusal. Fix the finding; pass `--allow-lint-refusals` only when
+  the person asked for it in this conversation. The waiver and the refused
+  findings are recorded in the run manifest and the round's `--out` file.
+  `lint --db SPEC` adds the live enum-literal check, and `--domain NAME`
+  (on `lint` and `round`) scopes a multi-domain spec repo to one domain while
+  the Conflict Radar still names peer domains that disagree.
 - Score each predictions file once with `score --save-report FILE.json`,
   then give ablate/climb the reports (`--without-report/--with-report`).
   Scoring executes SQL and is slow; the paired analysis is free. Under a
@@ -130,6 +140,24 @@ interface. The next command to run: `contextlift next`.
   one is refused while the first is alive.
 - The trap each stage prevents: the verb's own `--help`.
 
+## Three things only a person decides
+
+These are the human-only Red Zones. Prepare the material for each one and
+stop; do not decide it, and do not mark it decided on a person's behalf.
+
+1. **Gold truth.** Which SQL answers a question. `review --draft` may accept
+   or reject rows with a reason; a person checks them and sets `source` to
+   `reviewed`. Never write or edit gold SQL.
+2. **Business definitions.** What a term means. `draft-rules`,
+   `review --harvest` and `review --html` produce drafts and a steward pack;
+   a person decides, the decisions come back through
+   `review --import-decisions decisions.json`, and `context-write` installs
+   only what a person read.
+3. **Holdout unseal and production promotion.** The reserved questions are
+   read once, at the end, by the person who owns the result, and the second
+   read needs them at the terminal. Pushing the winning context to a catalog
+   or to production is their decision too, whatever the verdict says.
+
 ## The loop, in order
 
 Every line is one command under `contextlift --workspace WS`. `contextlift next`
@@ -148,6 +176,8 @@ mine      --db $DB --queries log.csv --datasets A,B --out candidates.csv --write
                                                                    # candidate golds, round-robin across tables, scoped; --queries repeats for several logs
 review    --candidates candidates.csv --out review/               # the sheet + REVIEW.md: the human rewrites the questions
 review    --draft --sheet review/review.csv --estimate-only      # no reviewer yet: a model accepts or rejects rows; priced first, the verdict carries a caveat
+review    --sheet review/review.csv --html                        # steward_review.html: the same rows for a business steward
+review    --sheet review/review.csv --import-decisions decisions.json   # the steward's decisions, as person-reviewed rows
 review    --sheet review/review.csv --out golds.csv               # refuses while any row is undecided
 gate      --db $DB --golds golds.csv                              # audit the answer key FIRST; the clean key is recorded, no --clean-out needed
 routing-gate --golds runs/<gate>/outputs/golds_clean.csv --catalog catalog.txt     # can the key be routed to at all (free)
@@ -165,6 +195,7 @@ draft-rules --report reports/base_rep1.json --predictions arms/base_rep1.csv --i
 context-write --source-file context/rules_draft.md --to context/rules.md      # installed with history (v1, v2, ...)
                                                                    # round 2 onward: add --add, or this round replaces the last one
 leak      --predictions holdout.csv --context context/rules.md    # the answers must not be inside
+lint      --spec spec/ --golds curate.csv                         # free; round runs it too and refuses on a hard refusal
 generate  --questions curate.csv --schema schema.txt --context context/rules.md --out arms/rules.csv --reps 3
 score     ... --save-report reports/rules_rep1.json   (x3)
 ablate    --without-report reports/base_rep{1,2,3}.json --with-report reports/rules_rep{1,2,3}.json --ids curate_ids.txt --show
@@ -205,7 +236,13 @@ curate-examples --pool curate.csv --targets holdout.csv --out bank.json   # the 
                                                                           # example, so pool == targets builds an empty bank and says so. To build one
                                                                           # for curate-set iteration, split curate again and pool from one half.
 attribute     --context context/rules.md ...                              # which rule broke or fixed which question
+pr-summary    --report ablate.json --lint lint.json --format markdown       # one pull-request comment from saved outputs (free)
+scan          --tree                                                        # customer secrets in the repository (free)
+estate-shape  golds.csv                                                     # question and table redundancy (free); also doc-coverage, resolvable-lift
 ```
+
+`--db` takes a SQLite path, `duckdb://FILE` or a bare `.duckdb` file, or
+`bq://BILLING[/DATA_PROJECT.DATASET]`, everywhere.
 
 ## Reading results for the user
 

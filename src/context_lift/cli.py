@@ -207,6 +207,7 @@ from .commands.workspace_cmds import (
 from .commands.tools_cmds import (
     _cmd_doc_coverage,
     _cmd_estate_shape,
+    _cmd_pr_summary,
     _cmd_resolvable_lift,
     _cmd_scan,
     _cmd_spec_schema,

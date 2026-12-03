@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "contextlift"
-version = "0.1.0"
+version = "0.2.0"
 description = "Measure whether curated business context makes a data agent more accurate: mine a gold set, gate it, baseline it, triage the failures, and track each round of enrichment with a guard against climbing on noise."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -1064,6 +1064,23 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 f"could not be read ({type(unreadable).__name__}), so a mined "
                 "join cannot be ruled out. Printed rather than passed quietly"))
     from ..gates import summary as gate_summary
+    # The free linter, fail closed: a context with a defect somebody could
+    # have seen is refused here, before a single paid call, unless a person
+    # waives it with --allow-lint-refusals (recorded in the run manifest and
+    # the round's --out file). It reads the spec as authored, before any
+    # evaluation-room renaming; a context served by the catalog is prose,
+    # not a spec repo, so there is nothing for it to read.
+    lint_report = None
+    allow_lint = bool(getattr(args, "allow_lint_refusals", False))
+    if args.spec and not getattr(args, "served", False) and not getattr(args, "catalog", False):
+        from ..lint import lint as _lint
+        from ..round import lint_gate
+        authored = _spec_for(args)
+        lint_report = _lint(authored, [g.gold_sql for g in golds])
+        gates.append(lint_gate(lint_report, allow=allow_lint))
+        if lint_report.refusals:
+            print("")
+            print(lint_report.summary())
     print("")
     print(gate_summary(gates))
     if any(not g.passed for g in gates):
@@ -1241,7 +1258,9 @@ def _cmd_round(args: argparse.Namespace) -> int:
                      usd_per_call=(None if offline_csv else per_call_usd),
                      on_holdout_scored=_on_holdout_scored,
                      control_before=control_before,
-                     allow_answer_key=bool(getattr(args, "positive_control", False)))
+                     allow_answer_key=bool(getattr(args, "positive_control", False)),
+                     lint_report=lint_report,
+                     allow_lint_refusals=allow_lint)
     except BudgetExceeded as exc:
         print(f"round stopped: {exc}")
         return 2
@@ -1262,6 +1281,12 @@ def _cmd_round(args: argparse.Namespace) -> int:
         # run by `_open_gold_cache`'s own measurement, so losing it to an
         # exception costs more than the model spend it exists to protect.
         save_gold_cache()
+    if result.lint_refusals:
+        # Into the run manifest, merged with whatever else the run recorded:
+        # the waiver is part of what this run was.
+        args.telemetry = {**(getattr(args, "telemetry", None) or {}),
+                          "allow_lint_refusals": result.allow_lint_refusals,
+                          "lint_refusals": result.lint_refusals}
     if args.save_report and result.treatment_report is not None:
         save_report(result.treatment_report, args.save_report)
         print(f"report -> {args.save_report}")
@@ -1386,6 +1411,11 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 # --canary-baseline reads this to see whether the model moved.
                 "control_rate": (None if result.control_rate is None
                                  else result.control_rate.as_dict()),
+                # The lint refusals the round ran with, and whether a person
+                # waived them. A number measured on a context that failed its
+                # own checks says so in the file that carries it.
+                "lint": {"allow_lint_refusals": result.allow_lint_refusals,
+                         "refusals": result.lint_refusals},
             },
             "gates": [list(g.as_tuple()) for g in result.gates],
         }, indent=1))
@@ -2366,16 +2396,20 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     only knowable by measurement, which is what `round` is for. This stops
     you paying for a round whose context has a visible fault.
     """
-    from ..export import read_spec
-    from ..lint import lint
+    from ..lint import lint, lint_with_db
 
-    spec = read_spec(args.spec)
+    spec = _spec_for(args)
     gold_sql = None
     if args.golds:
         _require_file(args.golds, "the gold set CSV (--golds)")
         gold_sql = [row["gold_sql"]
                     for row in csv.DictReader(open(args.golds, newline=""))]
-    report = lint(spec, gold_sql)
+    # --db adds the live enum-literal check; without it lint stays free and
+    # offline, which is the whole reason the two are separate functions.
+    if getattr(args, "db", None):
+        report = lint_with_db(spec, gold_sql=gold_sql, db=args.db)
+    else:
+        report = lint(spec, gold_sql)
     if getattr(args, "json", False):
         print(json.dumps({
             "passed": report.passed,

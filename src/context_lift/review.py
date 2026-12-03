@@ -564,12 +564,13 @@ def _same_question_groups(asked: list[tuple[str, str]]) -> list[list[str]]:
 
 
 def _reads_the_same(left: str, right: str) -> bool:
-    if left == right:
-        return True
-    shorter, longer = sorted((len(left), len(right)))
-    if not longer or shorter / longer < NEAR_DUPLICATE_RATIO:
-        return False
-    return difflib.SequenceMatcher(None, left, right).ratio() >= NEAR_DUPLICATE_RATIO
+    """Two questions that ask the same thing. Delegates to
+    `steward_review.questions_are_near_duplicates`, which refuses to merge
+    questions that differ on a qualifier that changes the answer: "Net MRR"
+    and "Gross MRR" read 90% alike and are different questions, and folding
+    them together dropped a real gold."""
+    from .steward_review import questions_are_near_duplicates
+    return questions_are_near_duplicates(left, right, ratio=NEAR_DUPLICATE_RATIO)
 
 
 def _read_sheet(sheet_path: str | pathlib.Path) -> tuple[list[str], list[dict]]:
@@ -620,13 +621,17 @@ def answer_key_caveat(summary: dict | None, agent_models: list[str] | None = Non
 
 
 def _funnel(rows: list[dict]) -> dict:
-    status = Counter()
-    for row in rows:
-        for defect in (row.get("gate_status") or "ok").split("+"):
-            status[defect] += 1
+    """What the gate let through, counted. The clean and failed counts come
+    from `steward_review.parse_gate_pass_funnel`, which reads every spelling
+    of a clean row ("", "ok", " OK ", "ok (...)") as clean and counts a row
+    with two defects as one failed row, instead of leaking "OK" into the
+    defect list and double counting."""
+    from .steward_review import parse_gate_pass_funnel
+    funnel = parse_gate_pass_funnel(rows)
     tables = Counter(row.get("table") or "(unknown table)" for row in rows)
-    return {"candidates": len(rows), "clean": status.get("ok", 0),
-            "defects": {k: v for k, v in status.items() if k != "ok"},
+    return {"candidates": funnel["candidates"], "clean": funnel["clean"],
+            "failed": funnel.get("failed", 0),
+            "defects": dict(funnel["defects"]),
             "tables": len(tables), "largest": tables.most_common(3)}
 
 
@@ -684,6 +689,10 @@ taught the agent what "sold" and "order state" mean.
 - `wording`: the question in your words. Leave empty to keep the draft.
 - `keep`: yes or no, for every row. Nothing is deleted, so rejections stay countable.
 - `reason`: for every no, a few words (filter dropdown, lookup, not a business question, ...).
+- `comment`: optional, in your own words: what the business means by a term,
+  which rows should count, why a definition is wrong. `contextlift review
+  --harvest --sheet {sheet_name}` turns these comments into candidate rule
+  lines for a person to approve; nothing becomes context on its own.
 - `source`: `mined` unless the question came from somewhere else (`spreadsheet_human`, ...).
 
 Then: `contextlift review --sheet {sheet_name} --out golds.csv`. It refuses while
@@ -739,25 +748,25 @@ def agreement(rows: list[dict]) -> dict:
     Only rows where BOTH columns are filled count. A row the model never saw
     is not agreement, and counting it as one would push the rate toward 100%
     exactly as a reviewer does less work.
+
+    And only rows a PERSON decided (`source` is `reviewed`). `draft` copies
+    the model's answer into `keep`, so an untouched draft has both columns
+    filled with the same value: counted, it read as 100% agreement when no
+    person had looked at anything. Delegates to
+    `steward_review.compute_human_model_agreement`, which reports
+    `human_reviewed = 0` and a rate of None for that sheet.
     """
-    both = [r for r in rows
-            if (r.get("keep") or "").strip() and (r.get("model_keep") or "").strip()]
-    agreed = [r for r in both
-              if _yes_no(r.get("keep")) == _yes_no(r.get("model_keep"))]
-    return {
-        "compared": len(both),
-        "agreed": len(agreed),
-        "disagreed": len(both) - len(agreed),
-        # None, not 0.0: "nobody has checked" and "they never agree" are
-        # different facts and a rate of 0% reads as the second.
-        "rate": (len(agreed) / len(both)) if both else None,
-        "person_kept": sum(1 for r in both if _yes_no(r.get("keep")) == "yes"),
-        "model_kept": sum(1 for r in both if _yes_no(r.get("model_keep")) == "yes"),
-    }
+    from .steward_review import compute_human_model_agreement
+    return compute_human_model_agreement(rows)
 
 
 def agreement_text(found: dict) -> str:
     if not found["compared"]:
+        if found.get("human_reviewed", 0) == 0 and found.get("untouched_model_drafts"):
+            return (f"  agreement: 0 human-reviewed rows. "
+                    f"{found['untouched_model_drafts']} row(s) carry only a model's "
+                    "draft, and a draft agreeing with itself is not agreement. Check "
+                    f"some rows by hand and set their source to {PERSON_SOURCE}")
         return ("  agreement: no row has both a person's decision and a "
                 "model's, so there is nothing to compare. Draft a sheet, then "
                 "correct some rows by hand")

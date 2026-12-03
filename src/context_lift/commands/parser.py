@@ -56,7 +56,7 @@ from .catalog_cmds import _cmd_catalog_list, _stored_overview_of, _cmd_catalog_p
 from .workspace_cmds import *
 from .workspace_cmds import _cmd_demo, _cmd_doctor, _cmd_next, _cmd_bundle, _cmd_import, _cmd_history, _cmd_worklist, _cmd_share, _print_index, _cmd_index, _cmd_pin
 from .tools_cmds import *
-from .tools_cmds import _cmd_doc_coverage, _cmd_estate_shape, _cmd_resolvable_lift, _cmd_scan, _cmd_spec_schema
+from .tools_cmds import _cmd_doc_coverage, _cmd_estate_shape, _cmd_pr_summary, _cmd_resolvable_lift, _cmd_scan, _cmd_spec_schema
 
 
 
@@ -110,7 +110,7 @@ VERB_GROUPS: dict[str, tuple[str, ...]] = {
     "look at the warehouse": ("schema", "profile", "sentinel", "spec-schema"),
     "retrieval, when context is chosen per question": (
         "routing-gate", "score-routing"),
-    "keep a record": ("index", "pin", "share", "scan"),
+    "keep a record": ("index", "pin", "share", "scan", "pr-summary"),
 }
 
 
@@ -477,9 +477,24 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
              "that quotes one")
     review_p.add_argument(
         "--agreement", action="store_true",
-        help="print how often the person and the model agreed, on rows where "
-             "both decided. On one estate two models kept 25.4%% and 53.1%% of "
-             "the same candidates; only a person correcting rows settles which")
+        help="print how often the person and the model agreed, on rows a person "
+             "decided (source reviewed) and the model drafted. On one estate two "
+             "models kept 25.4%% and 53.1%% of the same candidates; only a person "
+             "correcting rows settles which. Untouched drafts report 0 "
+             "human-reviewed rows, never a rate")
+    review_p.add_argument(
+        "--html", action="store_true",
+        help="also write steward_review.html beside the sheet: one offline file a "
+             "business steward reads (the answer in plain words, a masked preview, "
+             "the SQL folded away) and fills in, saving decisions.json. With "
+             "--candidates it is written at prepare time; with --sheet alone it is "
+             "written for an existing sheet")
+    review_p.add_argument(
+        "--import-decisions", default=None, metavar="decisions.json",
+        help="read a steward's decisions.json back into --sheet: approve becomes "
+             "keep yes, a wrong definition becomes keep no with the steward's note "
+             "in comment, and every imported row is marked reviewed by a person, so "
+             "--agreement and --harvest read it")
     review_p.add_argument("--draft", action="store_true",
                           help="a model decides the empty keep rows of --sheet, accept or reject "
                                "with a reason, never the SQL or the question; the sheet is "
@@ -1362,6 +1377,16 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     round_p.add_argument("--schema", default=None, metavar="FILE",
                          help="optional schema file for prompt runners")
     round_p.add_argument("--echo-response", default="", help="fixed SQL for --backend echo")
+    round_p.add_argument(
+        "--allow-lint-refusals", action="store_true",
+        help="run even when `contextlift lint` refuses the spec. Off by default: "
+             "a round lints its context first and stops, at no cost, on a hard "
+             "refusal. The waiver and the refused findings are recorded in the "
+             "run manifest and the --out file")
+    round_p.add_argument(
+        "--domain", default=None, metavar="NAME",
+        help="scope a multi-domain spec repo to spec/domains/NAME: the org rules "
+             "plus that domain's rules, with peer domains left out")
     round_p.set_defaults(func=_cmd_round)
 
     examples_p = sub.add_parser(
@@ -1939,6 +1964,16 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         help="the gold set CSV. Without it the checks that need to know what "
              "the questions touch are SKIPPED and the report says so, rather "
              "than passing by default")
+    lint_p.add_argument(
+        "--domain", default=None, metavar="NAME",
+        help="lint one domain of a multi-domain spec repo (spec/domains/NAME) "
+             "together with the org rules it inherits; the Conflict Radar still "
+             "warns about peer domains that define the same term differently")
+    lint_p.add_argument(
+        "--db", default=None, metavar="SPEC",
+        help="also check every quoted enum literal in the rules against the live "
+             "column values (SQLite, DuckDB or bq://). Off by default, so plain "
+             "lint stays free and offline")
     lint_p.add_argument("--json", action="store_true")
     lint_p.set_defaults(func=_cmd_lint)
 
@@ -2024,6 +2059,32 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         help="comma-separated projects to look a two-part name up in, in order. Defaults to --project alone",
     )
     spec_schema_p.set_defaults(func=_cmd_spec_schema)
+
+    pr_summary_p = sub.add_parser(
+        "pr-summary",
+        help="one pull-request comment from a run's saved outputs: verdict, safety, "
+             "strict against tolerant accuracy, conflicts, cost per correct answer",
+    )
+    pr_summary_p.add_argument("--format", dest="fmt", choices=("markdown", "json"),
+                              default="markdown",
+                              help="markdown for a PR comment (default), or json")
+    pr_summary_p.add_argument("--report", default=None, metavar="FILE",
+                              help="a saved ablate or round JSON report, scored strictly")
+    pr_summary_p.add_argument("--tolerate-report", default=None, metavar="FILE",
+                              help="the same comparison scored with --extra-columns tolerate")
+    pr_summary_p.add_argument("--lint", default=None, metavar="FILE",
+                              help="saved `contextlift lint --json` output (the Conflict Radar)")
+    pr_summary_p.add_argument("--attribution", default=None, metavar="FILE",
+                              help="saved `contextlift attribute --json` output")
+    pr_summary_p.add_argument("--cost", default=None, metavar="FILE",
+                              help="JSON with baseline and candidate spend and correct counts")
+    pr_summary_p.add_argument("--safety", default=None, metavar="FILE",
+                              help="JSON with leak, gate and holdout safety metadata")
+    pr_summary_p.add_argument("--domain", default=None, metavar="NAME",
+                              help="the domain this pull request changes")
+    pr_summary_p.add_argument("--out", default=None, metavar="FILE",
+                              help="write the summary here instead of standard output")
+    pr_summary_p.set_defaults(func=_cmd_pr_summary)
 
     for _subparser in sub.choices.values():
         if not any("--json" in _act.option_strings for _act in _subparser._actions):
