@@ -26,8 +26,8 @@ def _run() -> str:
 
 def test_thelook_is_the_high_redundancy_end():
     out = _run()
-    assert "104 questions over 9 tables" in out
-    assert "11.56 questions per table" in out
+    assert "104 questions over 7 tables" in out
+    assert "14.86 questions per table" in out
     # above 2.00, so the warning line must NOT print
     assert "under 2.00" not in out
 

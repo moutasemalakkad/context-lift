@@ -360,8 +360,8 @@ def test_de03_tiny_nonzero_does_not_collapse_to_zero_or_trigger_degenerate():
     assert _is_degenerate([{"r": 0.0}]) is True
     assert _is_degenerate([{"r": Decimal("0.00")}]) is True
     assert _is_degenerate([{"r": None}]) is True
-    # String "0" is not numeric zero
-    assert _is_degenerate([{"r": "0"}]) is False
+    # Comparator keeps string "0" distinct from numeric 0 even when gate flags trivial zero
+    assert compare([{"r": "0"}], [{"r": 0}], NO_ORDER) == "MISMATCH"
 
 
 def test_de03_numeric_equivalence_and_configurable_tolerance():

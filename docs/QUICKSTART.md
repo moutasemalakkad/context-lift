@@ -143,9 +143,9 @@ one half of your questions even reach the other half? A rule only carries
 when the two questions read the same table.
 
 ```
-  104 questions over 9 tables
-  11.56 questions per table
-  1 of 9 tables carry exactly ONE question
+  104 questions over 7 tables
+  14.86 questions per table
+  0 of 7 tables carry exactly ONE question
   hash the id: 74 working, 30 reserved
     [ok  ] 30 of 30 reserved questions share a table with the working half (100%)
 ```

@@ -13,7 +13,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/results-dark.svg">
-  <img alt="Accuracy gain from written business context across three measured runs, with 95% paired intervals. All three runs on context people wrote gain between 10.1 and 30.8 points per question." src="docs/assets/results-light.svg" width="780">
+  <img alt="Accuracy gain from written business context across three measured runs, with 95% paired intervals. All three runs on context people wrote gain between 10.1 and 23.1 points per question." src="docs/assets/results-light.svg" width="780">
 </picture>
 
 <i>Every run this project has measured. Prose a person wrote pays, every time.<br/>
@@ -45,11 +45,11 @@ make example-bird
 ```
 paired ablation on 39 questions (execution accuracy)
   without context :  30.8%  [18.6%, 46.4%]
-  with context    :  61.5%  [45.9%, 75.1%]
-  lift            : +30.8%  [+11.8%, +49.8%]
-  context fixed   : 15 questions
+  with context    :  53.8%  [38.6%, 68.4%]
+  lift            : +23.1%  [+5.0%, +41.1%]
+  context fixed   : 12 questions
   context broke   : 3 questions
-  McNemar p       : 0.0075   significant at 0.05
+  McNemar p       : 0.0352   significant at 0.05
   ruling          : REAL GAIN
 ```
 
@@ -75,7 +75,7 @@ disagree.
 decoding a business phrase into a filter or a formula: *"meetings in 2020 refers
 to type='Meeting' where YEAR(event_date)=2020"*. That sentence is not in the
 schema. It is what a data catalog is supposed to hold, and writing it down
-doubled the accuracy.
+lifted execution accuracy by 23.1 points.
 
 **What the verdict word is for.** `REAL GAIN` is printed only when the paired
 test clears 0.05 on questions held back from curation. When a round cannot
@@ -87,7 +87,7 @@ tool working, not failing.
 
 | where the context came from | questions | lift | ruling |
 |---|---|---|---|
-| BIRD evidence sentences, 3 databases (`make example-bird`; K=1, no holdout split) | 39 | 30.8% to 61.5%, **+30.8** [+11.8, +49.8] | REAL GAIN, p=0.0075 |
+| BIRD evidence sentences, 3 databases (`make example-bird`; K=1, no holdout split) | 39 | 30.8% to 53.8%, **+23.1** [+5.0, +41.1] | REAL GAIN, p=0.0352 |
 | BIRD evidence sentences, 11 databases (`make example-bird-enterprise`; 25.4% selective coverage, oracle table routing) | 65 | **+18.5** [+6.5, +30.4] | REAL GAIN, p=0.0044 |
 | verified-query worked examples, 97-table warehouse ([`examples/beaver`](examples/beaver); hand-written rules scored -0.7 on working set) | 69 | **+10.1** [+2.0, +18.3] | REAL GAIN, p=0.0391 |
 

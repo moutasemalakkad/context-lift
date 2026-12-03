@@ -52,13 +52,13 @@
       "written_by": "people",
       "questions": 39,
       "without_percent": 30.8,
-      "with_percent": 61.5,
-      "lift_points": 30.8,
+      "with_percent": 53.8,
+      "lift_points": 23.1,
       "lift_ci_points": [
-        11.8,
-        49.8
+        5.0,
+        41.1
       ],
-      "mcnemar_p": 0.0075,
+      "mcnemar_p": 0.0352,
       "level": "question",
       "verdict": "REAL GAIN",
       "boundary_note": "K=1 (single repetition), no holdout split.",

@@ -246,15 +246,31 @@ def rows_needing_judge(checkpoint: str | pathlib.Path) -> list[str]:
     return [r.id for r in load_report(path).results if _needs_judge(r)]
 
 
-def _shape_note(gold_rows: list[dict], pred_rows: list[dict]) -> str:
+def _result_col_count(result: ExecResult) -> int:
+    """Actual projected column count, preserving duplicate column names."""
+    if result.positional_rows:
+        return len(result.positional_rows[0])
+    if result.columns:
+        return len(result.columns)
+    return len(result.rows[0]) if result.rows else 0
+
+
+def _shape_note(
+    gold_rows: list[dict],
+    pred_rows: list[dict],
+    gold_cols: int | None = None,
+    pred_cols: int | None = None,
+) -> str:
     """How the two result sets differ in shape, in words.
 
     Recorded even when no judge runs, so triage can name a failure offline.
     Shape is a fact the comparator already established; leaving detail empty
     threw that away and every judge-less failure came back UNCLASSIFIED.
     """
-    gold_cols = len(gold_rows[0]) if gold_rows else 0
-    pred_cols = len(pred_rows[0]) if pred_rows else 0
+    if gold_cols is None:
+        gold_cols = len(gold_rows[0]) if gold_rows else 0
+    if pred_cols is None:
+        pred_cols = len(pred_rows[0]) if pred_rows else 0
     if len(gold_rows) != len(pred_rows):
         return (f"different row count: gold {len(gold_rows)}, "
                 f"prediction {len(pred_rows)}")
@@ -351,12 +367,12 @@ def _evaluate_one(
             "Raise --row-cap or narrow the question",
         )
 
-    verdict = compare(gold.rows, pred.rows, gold_sql, extra_columns=extra_columns)
+    verdict = compare(gold, pred, gold_sql, extra_columns=extra_columns)
 
     if verdict == "MATCH_EXTRA_COLUMNS":
         # correct under the tolerant option only; the verdict keeps the name so
         # a report can print the strict count beside it
-        extra = len(pred.rows[0]) - len(gold.rows[0])
+        extra = _result_col_count(pred) - _result_col_count(gold)
         return QuestionResult(id_, question, verdict, True, True, False, "",
                               f"matched after ignoring {extra} extra column(s)")
     if verdict == "EMPTY_BOTH":
@@ -372,7 +388,13 @@ def _evaluate_one(
     if judge_backend is None:
         return QuestionResult(
             id_, question, verdict, False, False, False, "",
-            _shape_note(gold.rows, pred.rows), rows_preview=preview,
+            _shape_note(
+                gold.rows,
+                pred.rows,
+                gold_cols=_result_col_count(gold),
+                pred_cols=_result_col_count(pred),
+            ),
+            rows_preview=preview,
         )
 
     jv = judge_call(question, gold_sql, pred_sql, gold.rows, pred.rows, judge_backend)

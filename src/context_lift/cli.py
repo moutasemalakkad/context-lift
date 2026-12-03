@@ -1361,23 +1361,28 @@ def _cmd_mine(args: argparse.Namespace) -> int:
     # measured model-mined prose instead of anybody's writing. Practice 2.
     if not getattr(args, "datasets", None) and not getattr(
             args, "all_datasets", False):
-        print("mine needs to know its scope, and will not guess it.\n\n"
-              "  --datasets A,B    the datasets to mine, named\n"
-              "  --all-datasets    mine the whole log anyway, deliberately\n\n"
-              "Two free things to read first:\n"
-              "  uv run python scripts/doc_coverage.py CANDIDATES.csv\n"
-              "      which datasets already have written documentation. Mine\n"
-              "      those: a gold on an undocumented dataset cannot be moved\n"
-              "      by the writing, so it measures nothing about it.\n"
-              "  uv run python scripts/estate_shape.py GOLDS.csv\n"
-              "      questions per table, and how much of the reserved half a\n"
-              "      rule could reach. Under 2.00 per table or under 50%\n"
-              "      reachable, no context can show through.\n\n"
-              "docs/PRACTICES.md, practices 1 and 2. Measured on one estate:\n"
-              "spread over 26 datasets gave 0.61 questions per table and 60%\n"
-              "reachable; two named datasets gave 4.78 and 100%.",
-              file=sys.stderr)
-        return 2
+        from .mine import is_single_schema_database
+
+        if parse_db_spec(args.db).kind == "sqlite" or is_single_schema_database(args.db):
+            args.all_datasets = True
+        else:
+            print("mine needs to know its scope, and will not guess it.\n\n"
+                  "  --datasets A,B    the datasets to mine, named\n"
+                  "  --all-datasets    mine the whole log anyway, deliberately\n\n"
+                  "Two free things to read first:\n"
+                  "  uv run python scripts/doc_coverage.py CANDIDATES.csv\n"
+                  "      which datasets already have written documentation. Mine\n"
+                  "      those: a gold on an undocumented dataset cannot be moved\n"
+                  "      by the writing, so it measures nothing about it.\n"
+                  "  uv run python scripts/estate_shape.py GOLDS.csv\n"
+                  "      questions per table, and how much of the reserved half a\n"
+                  "      rule could reach. Under 2.00 per table or under 50%\n"
+                  "      reachable, no context can show through.\n\n"
+                  "docs/PRACTICES.md, practices 1 and 2. Measured on one estate:\n"
+                  "spread over 26 datasets gave 0.61 questions per table and 60%\n"
+                  "reachable; two named datasets gave 4.78 and 100%.",
+                  file=sys.stderr)
+            return 2
 
     # Naming the datasets is half of it. Round-robin across the named ones
     # starves every table in turn, which is the same failure one level down.
@@ -3588,12 +3593,14 @@ def _cmd_review(args: argparse.Namespace) -> int:
               "or --sheet with --draft")
         return 2
     if not args.out:
-        print("review needs --out: a directory (prepare) or the golds CSV (finish)")
+        print("review needs --out: a directory or .csv path (prepare), or the golds CSV (finish)")
         return 2
     if args.candidates:
         counts = prepare(args.candidates, args.out)
-        print(f"review sheet -> {pathlib.Path(args.out) / 'review.csv'}   "
-              f"(read {pathlib.Path(args.out) / 'REVIEW.md'} first)")
+        sheet_path = counts.get("sheet_path") or str(pathlib.Path(args.out) / "review.csv")
+        doc_path = counts.get("doc_path") or str(pathlib.Path(args.out) / "REVIEW.md")
+        print(f"review sheet -> {sheet_path}   "
+              f"(read {doc_path} first)")
         print(f"  {counts['candidates']} candidates, {counts['clean']} gate-clean, over "
               f"{counts['tables']} tables; fill wording, keep and reason for every row")
         return 0
@@ -5979,7 +5986,10 @@ DEFAULT_ROW_CAP = 10_000
 # Shared with conventions.MIN_TIMES, named here so the help text can print it.
 from .conventions import MIN_TIMES as CONVENTION_MIN_TIMES
 
-DB_HELP = "path to the SQLite database, or bq://PROJECT[/DATASET] for BigQuery"
+DB_HELP = (
+    "path to a SQLite or .duckdb/.ddb database, duckdb://PATH, "
+    "or bq://PROJECT[/DATASET] for BigQuery"
+)
 
 
 def _add_dataset_scope_flags(command_parser: argparse.ArgumentParser) -> None:
@@ -6421,7 +6431,7 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     review_p.add_argument("--candidates", default=None, help="candidates.csv from mine: prepare")
     review_p.add_argument("--sheet", default=None, help="the review.csv: finish, or --draft")
     review_p.add_argument("--out", default=None,
-                          help="directory for the sheet (prepare) or the golds CSV (finish); "
+                          help="directory or .csv path for the sheet (prepare), or the golds CSV (finish); "
                                "not used with --draft")
     review_p.add_argument(
         "--harvest", action="store_true",

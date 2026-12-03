@@ -24,7 +24,7 @@ not resolve anything, and the tool reported them as results about the context.
 
 | | questions | tables | questions per table | reserved half reachable |
 |---|---|---|---|---|
-| a public dataset | 104 | 9 | 11.56 | 100% |
+| a public dataset | 104 | 7 | 14.86 | 100% |
 | the estate, spread | 36 | 59 | 0.61 | 60% |
 | the estate, `--no-spread` on two datasets | 43 | 13 | 4.78 | 100% |
 

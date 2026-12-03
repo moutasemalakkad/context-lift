@@ -1413,10 +1413,10 @@ def _empty_log(tmp_path):
 
 
 def test_mine_refuses_without_a_named_scope(tmp_path, capsys):
-    """No --datasets, no run. Exit 2 before a single cloud call."""
+    """No --datasets, no run on cloud/multi-schema warehouses. Exit 2 before a single cloud call."""
     from context_lift.cli import main
-    db, log = _empty_log(tmp_path)
-    code = main(["mine", "--db", db, "--queries", log,
+    _db, log = _empty_log(tmp_path)
+    code = main(["mine", "--db", "bq://acme-billing", "--queries", log,
                  "--out", str(tmp_path / "candidates.csv")])
     assert code == 2
     err = capsys.readouterr().err
@@ -1425,6 +1425,16 @@ def test_mine_refuses_without_a_named_scope(tmp_path, capsys):
     # The refusal has to carry the free commands, or it just blocks people.
     assert "doc_coverage.py" in err
     assert "estate_shape.py" in err
+
+
+def test_sqlite_mine_auto_enables_all_datasets_without_flag(tmp_path, capsys):
+    """Single-schema SQLite databases do not need --datasets or --all-datasets."""
+    from context_lift.cli import main
+    db, log = _empty_log(tmp_path)
+    code = main(["mine", "--db", db, "--queries", log,
+                 "--out", str(tmp_path / "candidates.csv")])
+    assert code == 0
+    assert "will not guess it" not in capsys.readouterr().err
 
 
 def test_all_datasets_is_the_deliberate_way_past_it(tmp_path, capsys):
