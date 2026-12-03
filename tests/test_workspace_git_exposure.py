@@ -44,7 +44,7 @@ def repo(tmp_path):
     (tmp_path / ".gitignore").write_text("__pycache__/\n*.pyc\n")
     (tmp_path / "app.py").write_text("print(1)\n")
     git("add", "-A", cwd=tmp_path)
-    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init",
+    git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "init",
         cwd=tmp_path)
     return tmp_path
 

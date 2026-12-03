@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 import pathlib
 import shlex
@@ -86,6 +87,143 @@ WITHOUT_RULE = {
 }
 
 
+# Expanded 30-question gold set written to disk by `prepare_demo_bundle` so
+# Follow-up #2 (`contextlift round`) has a powered 9-question reserved half
+# (at --target-lift 50) and exercises every real gate without INVALID.
+# The first six rows stay identical to QUESTIONS above.
+ROUND_QUESTIONS: list[tuple[str, str, str]] = list(QUESTIONS) + [
+    ("q7", "revenue in 2024-02",
+     "SELECT ROUND(SUM(sale_price), 2) AS revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND month = '2024-02'"),
+    ("q8", "average revenue per qualifying order line",
+     "SELECT ROUND(AVG(sale_price), 2) AS avg_revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned')"),
+    ("q9", "average revenue per qualifying order line by month",
+     "SELECT month, ROUND(AVG(sale_price), 2) AS avg_revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') GROUP BY month ORDER BY month"),
+    ("q10", "how many order lines count toward revenue",
+     "SELECT COUNT(*) AS n FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned')"),
+    ("q11", "how many order lines count toward revenue in each month",
+     "SELECT month, COUNT(*) AS n FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') GROUP BY month ORDER BY month"),
+    ("q12", "lowest sale price among revenue order lines",
+     "SELECT MIN(sale_price) AS min_rev_price FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned')"),
+    ("q13", "lowest sale price among revenue order lines in 2024-01",
+     "SELECT MIN(sale_price) AS min_rev_price FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND month = '2024-01'"),
+    ("q14", "revenue from lines priced at least 50",
+     "SELECT ROUND(SUM(sale_price), 2) AS revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND sale_price >= 50"),
+    ("q15", "revenue from lines priced under 100",
+     "SELECT ROUND(SUM(sale_price), 2) AS revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND sale_price < 100"),
+    ("q16", "count of revenue lines priced under 100",
+     "SELECT COUNT(*) AS n FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND sale_price < 100"),
+    ("q17", "count of revenue lines priced at least 50",
+     "SELECT COUNT(*) AS n FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND sale_price >= 50"),
+    ("q18", "average revenue per qualifying line in 2024-01",
+     "SELECT ROUND(AVG(sale_price), 2) AS avg_revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND month = '2024-01'"),
+    ("q19", "average revenue per qualifying line in 2024-02",
+     "SELECT ROUND(AVG(sale_price), 2) AS avg_revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND month = '2024-02'"),
+    ("q20", "revenue gain from 2024-01 to 2024-02",
+     "SELECT ROUND(SUM(CASE WHEN month = '2024-02' THEN sale_price ELSE 0 END) "
+     "- SUM(CASE WHEN month = '2024-01' THEN sale_price ELSE 0 END), 2) AS delta "
+     "FROM order_items WHERE status NOT IN ('Cancelled','Returned')"),
+    ("q21", "revenue from lines priced above 30",
+     "SELECT ROUND(SUM(sale_price), 2) AS revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND sale_price > 30"),
+    ("q22", "how many distinct months appear in order_items",
+     "SELECT COUNT(DISTINCT month) AS n FROM order_items"),
+    ("q23", "revenue by month for lines priced at least 50",
+     "SELECT month, ROUND(SUM(sale_price), 2) AS revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND sale_price >= 50 "
+     "GROUP BY month ORDER BY month"),
+    ("q24", "how many lines were returned",
+     "SELECT COUNT(*) AS n FROM order_items WHERE status = 'Returned'"),
+    ("q25", "total sale price of cancelled order lines",
+     "SELECT ROUND(SUM(sale_price), 2) AS cancelled_total FROM order_items "
+     "WHERE status = 'Cancelled'"),
+    ("q26", "revenue from lines priced between 25 and 100 inclusive",
+     "SELECT ROUND(SUM(sale_price), 2) AS revenue FROM order_items "
+     "WHERE status NOT IN ('Cancelled','Returned') AND sale_price BETWEEN 25 AND 100"),
+    ("q27", "order line count by status",
+     "SELECT status, COUNT(*) AS n FROM order_items GROUP BY status ORDER BY status"),
+    ("q28", "lowest single line sale price across all order lines",
+     "SELECT MIN(sale_price) AS low FROM order_items"),
+    ("q29", "order line count by month",
+     "SELECT month, COUNT(*) AS n FROM order_items GROUP BY month ORDER BY month"),
+    ("q30", "highest single line sale price by month",
+     "SELECT month, MAX(sale_price) AS top FROM order_items GROUP BY month ORDER BY month"),
+]
+
+# Revenue-dependent questions where a model without the rule omits the
+# Cancelled/Returned exclusion filter.
+_ROUND_WITHOUT_RULE: dict[str, str] = {
+    **WITHOUT_RULE,
+    "q7": "SELECT ROUND(SUM(sale_price), 2) AS rev FROM order_items WHERE month = '2024-02'",
+    "q8": "SELECT ROUND(AVG(sale_price), 2) AS avg_rev FROM order_items",
+    "q9": "SELECT month, ROUND(AVG(sale_price), 2) AS avg_rev FROM order_items GROUP BY month ORDER BY month",
+    "q10": "SELECT COUNT(1) AS cnt FROM order_items",
+    "q11": "SELECT month, COUNT(1) AS cnt FROM order_items GROUP BY month ORDER BY month",
+    "q12": "SELECT MIN(sale_price) AS low_price FROM order_items",
+    "q13": "SELECT MIN(sale_price) AS low_price FROM order_items WHERE month = '2024-01'",
+    "q14": "SELECT ROUND(SUM(sale_price), 2) AS rev FROM order_items WHERE sale_price >= 50",
+    "q15": "SELECT ROUND(SUM(sale_price), 2) AS rev FROM order_items WHERE sale_price < 100",
+    "q16": "SELECT COUNT(1) AS cnt FROM order_items WHERE sale_price < 100",
+    "q17": "SELECT COUNT(1) AS cnt FROM order_items WHERE sale_price >= 50",
+    "q18": "SELECT ROUND(AVG(sale_price), 2) AS avg_rev FROM order_items WHERE month = '2024-01'",
+    "q19": "SELECT ROUND(AVG(sale_price), 2) AS avg_rev FROM order_items WHERE month = '2024-02'",
+    "q20": (
+        "SELECT ROUND(SUM(CASE WHEN month = '2024-02' THEN sale_price ELSE 0 END) "
+        "- SUM(CASE WHEN month = '2024-01' THEN sale_price ELSE 0 END), 2) AS diff "
+        "FROM order_items"
+    ),
+    "q21": "SELECT ROUND(SUM(sale_price), 2) AS rev FROM order_items WHERE sale_price > 30",
+    "q23": (
+        "SELECT month, ROUND(SUM(sale_price), 2) AS rev FROM order_items "
+        "WHERE sale_price >= 50 GROUP BY month ORDER BY month"
+    ),
+    "q26": (
+        "SELECT ROUND(SUM(sale_price), 2) AS rev FROM order_items "
+        "WHERE sale_price BETWEEN 25 AND 100"
+    ),
+}
+
+
+def _model_style_sql(gold_sql: str) -> str:
+    """Rewrite canned SQL into an equivalent form that is not a verbatim copy of gold_sql."""
+    rewritten = gold_sql.replace(
+        "status NOT IN ('Cancelled','Returned')",
+        "status <> 'Cancelled' AND status <> 'Returned'",
+    )
+    if rewritten != gold_sql:
+        return rewritten
+    return (
+        gold_sql
+        .replace("COUNT(*)", "COUNT(1)")
+        .replace("AS top", "AS max_price")
+        .replace("AS low", "AS min_price")
+        .replace("AS cancelled_total", "AS cancelled_sum")
+        .replace("COUNT(DISTINCT month) AS n", "COUNT(DISTINCT month) AS month_cnt")
+    )
+
+
+def round_answers(with_rule: bool) -> dict[str, str]:
+    """The canned SQL for one arm over `ROUND_QUESTIONS`, keyed by question id."""
+    if with_rule:
+        return {qid: _model_style_sql(gold) for qid, _q, gold in ROUND_QUESTIONS}
+    return {
+        qid: _ROUND_WITHOUT_RULE.get(qid, _model_style_sql(gold))
+        for qid, _q, gold in ROUND_QUESTIONS
+    }
+
+
 def build_warehouse(directory: pathlib.Path) -> pathlib.Path:
     """A three-column table with a business rule that is not in the schema."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -138,40 +276,45 @@ def prepare_demo_bundle(directory: pathlib.Path) -> dict[str, pathlib.Path]:
 
     atomic_write_text(
         golds_path,
-        _csv_text(["id", "question", "gold_sql"], list(QUESTIONS)),
+        _csv_text(["id", "question", "gold_sql"], list(ROUND_QUESTIONS)),
     )
-    ctrl_answers = answers(with_rule=False)
-    treat_answers = answers(with_rule=True)
+    ctrl_answers = round_answers(with_rule=False)
+    treat_answers = round_answers(with_rule=True)
     atomic_write_text(
         control_path,
         _csv_text(
             ["id", "question", "gold_sql", "pred_sql"],
-            [(qid, q, g, ctrl_answers[qid]) for qid, q, g in QUESTIONS],
+            [(qid, q, g, ctrl_answers[qid]) for qid, q, g in ROUND_QUESTIONS],
         ),
     )
     atomic_write_text(
         treatment_path,
         _csv_text(
             ["id", "question", "gold_sql", "pred_sql"],
-            [(qid, q, g, treat_answers[qid]) for qid, q, g in QUESTIONS],
+            [(qid, q, g, treat_answers[qid]) for qid, q, g in ROUND_QUESTIONS],
         ),
     )
     atomic_write_text(
         spec_dir / "rules" / "00-revenue.md",
         f"# Business Rules\n\n- {RULE}\n",
     )
+    # Remove any stale YAML schema file from earlier demo runs so a pure-stdlib
+    # wheel without pyyaml reads only the JSON schema file.
+    (spec_dir / "schema" / "demo.main.order_items.yaml").unlink(missing_ok=True)
     atomic_write_text(
-        spec_dir / "schema" / "demo.main.order_items.yaml",
-        (
-            "description: Order item line records for the contextlift demo warehouse.\n"
-            "columns:\n"
-            "  month:\n"
-            "    description: ''   # TEXT\n"
-            "  sale_price:\n"
-            "    description: ''   # REAL\n"
-            "  status:\n"
-            "    description: ''   # TEXT\n"
-        ),
+        spec_dir / "schema" / "demo.main.order_items.json",
+        json.dumps(
+            {
+                "description": "Order item line records for the contextlift demo warehouse.",
+                "columns": {
+                    "month": {"description": ""},
+                    "sale_price": {"description": ""},
+                    "status": {"description": ""},
+                },
+            },
+            indent=2,
+        )
+        + "\n",
     )
     return {
         "dir": directory,
@@ -279,7 +422,8 @@ def run(out=print, workdir: str | pathlib.Path | None = None) -> int:
         + f" --db {db_uri} --golds {golds_arg}")
     out("    " + paint("contextlift round", "36")
         + f" --db {db_uri} --golds {golds_arg} --spec {spec_arg}"
-        + f" --predictions-control {ctrl_arg} --predictions-treatment {treat_arg} --yes --budget 1")
+        + f" --predictions-control {ctrl_arg} --predictions-treatment {treat_arg}"
+        + " --target-lift 50 --yes --budget 1")
     out("    " + paint("contextlift", "36")
         + f" --workspace {ws_arg} next")
     return 0

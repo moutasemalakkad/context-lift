@@ -31,10 +31,19 @@ from dataclasses import dataclass
 
 # Literals and whitespace differ between a stored query and a pasted one, so
 # they are masked before comparison.
-_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+_STRING_LITERAL = re.compile(r"(?<![A-Za-z0-9_])(?:rb|br|r|b)?'(?:\\.|''|[^'\\])*'", re.IGNORECASE)
+_BQ_DQUOTE_PREFIXED_LITERAL = re.compile(
+    r'(?<![A-Za-z0-9_])(?:rb|br|r|b)"(?:\\.|""|[^"\\])*"', re.IGNORECASE
+)
+_BQ_DQUOTE_VALUE_LITERAL = re.compile(
+    r'(\b(?:like|ilike|rlike|regexp|between|then|else|when)\s+|(?:<>|!=|<=|>=|[=<>]|\|\|)\s*)'
+    r'"(?:\\.|""|[^"\\])*"',
+    re.IGNORECASE,
+)
 _NUMBER_LITERAL = re.compile(r"\b\d+(?:\.\d+)?\b")
 _WHITESPACE = re.compile(r"\s+")
 _PUNCTUATION = re.compile(r"[^\w\s]")
+_SIMPLE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
 # Below this many words, a "question" is too generic to be evidence of leakage
 # ("total sales" will appear in any context bundle about sales).
@@ -119,9 +128,10 @@ _SQL_LEX = re.compile(
     r"""
     (?P<line_comment>--[^\n]*|\#[^\n]*)
     |(?P<block_comment>/\*[\s\S]*?\*/)
-    |(?P<str>'(?:[^']|'')*')
+    |(?P<str>(?<![A-Za-z0-9_])(?:rb|br|r|b)?'(?:\\.|''|[^'\\])*')
     |(?P<backtick>`[^`]+`)
-    |(?P<dquote>"(?:[^"]|"")*")
+    |(?P<bq_dstr>(?<![A-Za-z0-9_])(?:rb|br|r|b)"(?:\\.|""|[^"\\])*")
+    |(?P<dquote>"(?:\\.|""|[^"\\])*")
     |(?P<bracket>\[[^\]]+\])
     |(?P<number>\b\d+(?:\.\d+)?\b)
     |(?P<op><>|!=|<=|>=|\|\||[=<>+\-*/(),.;])
@@ -129,13 +139,25 @@ _SQL_LEX = re.compile(
     |(?P<ws>\s+)
     |(?P<other>.)
     """,
-    re.VERBOSE,
+    re.VERBOSE | re.IGNORECASE,
 )
 
 # Clause boundary keywords at top level of a SELECT query.
 _CLAUSE_STARTERS = frozenset({
     "select", "from", "where", "group", "having", "order", "limit", "offset",
     "qualify", "window", "union", "intersect", "except", "fetch",
+})
+
+_DQUOTE_LITERAL_PREV_OPS = frozenset({"=", "<>", "<", "<=", ">", ">=", "||"})
+_DQUOTE_LITERAL_PREV_WORDS = frozenset({
+    "like", "ilike", "rlike", "regexp", "between", "then", "else", "when", "default",
+})
+_STRING_ARG_FUNCTIONS = frozenset({
+    "coalesce", "ifnull", "nullif", "if", "concat", "replace",
+    "regexp_contains", "regexp_extract", "regexp_replace", "split",
+    "starts_with", "ends_with", "contains_substr", "parse_date",
+    "parse_timestamp", "format_date", "format_timestamp", "strpos",
+    "instr", "substr", "substring", "ltrim", "rtrim", "trim",
 })
 
 
@@ -146,40 +168,112 @@ class _Tok:
 
 
 def _tokenize_sql(sql: str) -> list[_Tok]:
-    """Lex SQL into normalized tokens, stripping comments and identifier quotes."""
-    tokens: list[_Tok] = []
+    """Lex SQL into normalized tokens, stripping comments and identifier quotes.
+
+    Handles ANSI/SQLite/DuckDB double-quoted identifiers (e.g. `FROM "s"."t"`)
+    alongside BigQuery double-quoted string literals (e.g. `WHERE status = "Complete"`,
+    `IN ("A", "B")`, `r"..."`, and backslash-escaped quotes).
+    """
+    raw_items: list[tuple[str, str]] = []
     for m in _SQL_LEX.finditer(sql or ""):
-        kind = m.lastgroup
-        raw = m.group()
+        kind = m.lastgroup or "other"
         if kind in ("ws", "line_comment", "block_comment"):
             continue
-        if kind == "str":
+        raw_items.append((kind, m.group()))
+
+    has_backticks = any(kind == "backtick" for kind, _ in raw_items)
+    tokens: list[_Tok] = []
+    # Track enclosing parenthesis context: ("in" | "func:<name>" | "other")
+    paren_stack: list[str] = []
+    in_between_depth: set[int] = set()
+
+    for idx, (kind, raw) in enumerate(raw_items):
+        prev = tokens[-1] if tokens else None
+        nxt = raw_items[idx + 1] if idx + 1 < len(raw_items) else None
+        depth = len(paren_stack)
+
+        if kind in ("str", "bq_dstr"):
             tokens.append(_Tok("STR", "'?'"))
         elif kind == "number":
             tokens.append(_Tok("NUM", "?"))
         elif kind == "backtick":
             inner = raw[1:-1].strip()
             parts = [p.strip() for p in inner.split(".") if p.strip()]
-            for idx, part in enumerate(parts):
-                if idx > 0:
+            for p_idx, part in enumerate(parts):
+                if p_idx > 0:
                     tokens.append(_Tok("OP", "."))
                 tokens.append(_Tok("WORD", part.lower()))
         elif kind == "dquote":
-            inner = raw[1:-1].replace('""', '"').strip()
-            if inner:
+            inner = raw[1:-1].replace('\\"', '"').replace('""', '"').strip()
+            is_ident_pos = (
+                (prev is not None and prev in (
+                    _Tok("WORD", "as"),
+                    _Tok("WORD", "from"),
+                    _Tok("WORD", "join"),
+                    _Tok("OP", "."),
+                ))
+                or (nxt is not None and nxt == ("op", "."))
+            )
+            enclosing = paren_stack[-1] if paren_stack else ""
+            in_str_func = (
+                enclosing.startswith("func:")
+                and (
+                    enclosing[5:] in _STRING_ARG_FUNCTIONS
+                    or prev == _Tok("OP", ",")
+                )
+            )
+            is_between_rhs = (
+                prev == _Tok("WORD", "and") and depth in in_between_depth
+            )
+            is_bq_literal = (
+                not is_ident_pos
+                and (
+                    has_backticks
+                    or (prev is not None and prev.kind == "OP" and prev.val in _DQUOTE_LITERAL_PREV_OPS)
+                    or (prev is not None and prev.kind == "WORD" and prev.val in _DQUOTE_LITERAL_PREV_WORDS)
+                    or enclosing == "in"
+                    or is_between_rhs
+                    or in_str_func
+                    or not inner
+                    or not _SIMPLE_IDENT_RE.fullmatch(inner)
+                )
+            )
+            if is_between_rhs:
+                in_between_depth.discard(depth)
+            if is_bq_literal:
+                tokens.append(_Tok("STR", "'?'"))
+            elif inner:
                 tokens.append(_Tok("WORD", inner.lower()))
         elif kind == "bracket":
             inner = raw[1:-1].strip()
             if inner:
                 tokens.append(_Tok("WORD", inner.lower()))
         elif kind == "op":
-            if raw == "!=":
-                raw = "<>"
-            tokens.append(_Tok("OP", raw))
+            val = "<>" if raw == "!=" else raw
+            if val == "(":
+                if prev == _Tok("WORD", "in"):
+                    paren_stack.append("in")
+                elif prev is not None and prev.kind == "WORD" and prev.val not in _SQL_CLAUSE_KEYWORDS:
+                    paren_stack.append(f"func:{prev.val}")
+                else:
+                    paren_stack.append("other")
+            elif val == ")" and paren_stack:
+                in_between_depth.discard(len(paren_stack))
+                paren_stack.pop()
+            tokens.append(_Tok("OP", val))
         elif kind == "word":
-            tokens.append(_Tok("WORD", raw.lower()))
+            low = raw.lower()
+            if low == "between":
+                in_between_depth.add(depth)
+            elif low in _CLAUSE_STARTERS:
+                in_between_depth.discard(depth)
+            elif low == "and" and depth in in_between_depth:
+                # Consumed by next operand (literal or word)
+                pass
+            tokens.append(_Tok("WORD", low))
         else:
             tokens.append(_Tok("OP", raw.lower()))
+
     # Drop trailing semicolons.
     while tokens and tokens[-1] == _Tok("OP", ";"):
         tokens.pop()
@@ -627,7 +721,9 @@ def _normalize_select_tokens(
                 j += 2
             leaf_table = ref[-1].val
             tables_in_from.append(leaf_table)
-            cleaned.extend(ref)
+            # Strip project/dataset/schema qualifiers so `proj.ds.orders` and
+            # `orders` normalize to the same canonical table identifier.
+            cleaned.append(ref[-1])
             if (
                 j < n
                 and toks[j] == _Tok("WORD", "as")
@@ -701,18 +797,32 @@ def _normalize_select_tokens(
             prev_tok = rewritten[-1] if rewritten else None
             is_table_ref = prev_tok in (_Tok("WORD", "from"), _Tok("WORD", "join"), _Tok("OP", "."))
             if not is_table_ref:
-                target_tbl = alias_to_table.get(tok.val, tok.val)
-                col_tok = toks[idx + 2]
+                # Consume full dotted reference (e.g. proj.ds.orders.col) so
+                # schema qualifiers on column references are stripped cleanly.
+                chain = [tok]
+                end_idx = idx + 1
+                while (
+                    end_idx + 1 < len(toks)
+                    and toks[end_idx] == _Tok("OP", ".")
+                    and (toks[end_idx + 1].kind == "WORD" or toks[end_idx + 1] == _Tok("OP", "*"))
+                ):
+                    chain.append(toks[end_idx + 1])
+                    end_idx += 2
+                col_tok = chain[-1]
+                tbl_tok = chain[-2]
+                target_tbl = alias_to_table.get(tbl_tok.val, tbl_tok.val)
                 if col_tok.kind == "WORD" and target_tbl in table_col_slots:
                     mapped_col = table_col_slots[target_tbl].get(col_tok.val, col_tok.val)
                     col_tok = _Tok("WORD", mapped_col)
-                if single_table and tok.val in single_table_names:
+                if single_table and (
+                    tbl_tok.val in single_table_names or target_tbl in single_table_names
+                ):
                     rewritten.append(col_tok)
-                    idx += 3
+                    idx = end_idx
                     continue
-                if tok.val in alias_to_table or col_tok != toks[idx + 2]:
+                if len(chain) > 2 or tbl_tok.val in alias_to_table or col_tok != chain[-1]:
                     rewritten.extend([_Tok("WORD", target_tbl), _Tok("OP", "."), col_tok])
-                    idx += 3
+                    idx = end_idx
                     continue
         elif (
             sole_slot_map
@@ -882,8 +992,43 @@ def _expand_select_aliases(tokens: list[_Tok], aliases: dict[str, list[_Tok]]) -
 def _normalize_sql_flat(sql: str) -> str:
     """Fast literal/whitespace normalization for inline fragment matching."""
     text = _STRING_LITERAL.sub("'?'", sql or "")
+    text = _BQ_DQUOTE_PREFIXED_LITERAL.sub("'?'", text)
+    text = _BQ_DQUOTE_VALUE_LITERAL.sub(r"\1'?'", text)
     text = _NUMBER_LITERAL.sub("?", text)
     return _WHITESPACE.sub(" ", text).strip().rstrip(";").strip().lower()
+
+
+def _contains_bounded(needle: str, haystack: str) -> bool:
+    """True when `needle` appears in `haystack` on identifier token boundaries.
+
+    Prevents prefix or suffix identifier collisions such as `from orders`
+    matching `from orders_archive`.
+    """
+    if not needle or not haystack:
+        return False
+    nlen = len(needle)
+    hlen = len(haystack)
+    first_word = needle[0].isalnum() or needle[0] == "_"
+    last_word = needle[-1].isalnum() or needle[-1] == "_"
+    start = 0
+    while True:
+        pos = haystack.find(needle, start)
+        if pos < 0:
+            return False
+        left_ok = (
+            not first_word
+            or pos == 0
+            or not (haystack[pos - 1].isalnum() or haystack[pos - 1] == "_")
+        )
+        end = pos + nlen
+        right_ok = (
+            not last_word
+            or end == hlen
+            or not (haystack[end].isalnum() or haystack[end] == "_")
+        )
+        if left_ok and right_ok:
+            return True
+        start = pos + 1
 
 
 def normalize_sql(sql: str) -> str:
@@ -1093,7 +1238,10 @@ def _extract_question_candidates(text: str) -> list[str]:
 
 
 # Similarity threshold for flagging a paraphrased question leak.
-# Tuned for >80% recall on adversarial paraphrases with <5% FP on distinct queries.
+# This is a lexical token/bigram overlap heuristic (not a semantic model):
+# at 0.68 it keeps false positives below 5% on distinct questions and catches
+# close lexical or synonym-swapped rewordings, while free-form paraphrases
+# that replace most vocabulary are often missed.
 _QUESTION_SIMILARITY_THRESHOLD = 0.68
 
 
@@ -1214,19 +1362,22 @@ def check_leakage(
         shape = normalize_sql(gold_sql)
         flat_gold = _normalize_sql_flat(gold_sql)
         sql_leaked = False
-        if shape and (shape in sql_shapes or any(shape in cand for cand in sql_shapes)):
+        if shape and (
+            shape in sql_shapes
+            or any(_contains_bounded(shape, cand) for cand in sql_shapes)
+        ):
             sql_leaked = True
             findings.append(
                 LeakFinding(gold_id, "sql", f"gold SQL structural match: {shape[:60]}...")
             )
-        elif flat_gold and flat_gold in flat_sql:
+        elif flat_gold and _contains_bounded(flat_gold, flat_sql):
             sql_leaked = True
             findings.append(
                 LeakFinding(gold_id, "sql", f"gold SQL appears verbatim: {flat_gold[:60]}...")
             )
 
         words = normalize_question(question)
-        if len(words.split()) >= _MIN_QUESTION_WORDS and words in q_flat:
+        if len(words.split()) >= _MIN_QUESTION_WORDS and _contains_bounded(words, q_flat):
             findings.append(
                 LeakFinding(gold_id, "question", f'question appears verbatim: "{words[:60]}..."')
             )

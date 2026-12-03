@@ -151,18 +151,37 @@ demo-gif:  ## re-record the README's terminal demo (needs: brew install vhs ttyd
 	@PATH="$(PWD)/.venv/bin:$$PATH" vhs docs/assets/demo.tape
 	@ls -lh docs/assets/demo.gif | awk '{print "wrote docs/assets/demo.gif ("$$5")"}'
 
-check-wheel:  ## build the wheel and prove `uvx contextlift demo` works with nothing else installed
+check-wheel:  ## build the wheel and prove `uvx contextlift demo` and all 3 follow-ups work with stdlib only
 	@rm -rf dist
 	@UV_INDEX_URL=$(INDEX) uv build
 	@WORK=$$(mktemp -d); \
 	 env -u VIRTUAL_ENV uv venv -q "$$WORK/.venv"; \
 	 env -u VIRTUAL_ENV uv pip install -q --python "$$WORK/.venv/bin/python" \
 	   --index-url $(INDEX) dist/*.whl; \
-	 cd "$$WORK" && ./.venv/bin/contextlift demo > "$$WORK/demo.log" 2>&1; \
+	 mkdir -p "$$WORK/tmp"; \
+	 (cd "$$WORK" && TMPDIR="$$WORK/tmp" ./.venv/bin/contextlift demo > "$$WORK/demo.log" 2>&1) || { \
+	   tail -20 "$$WORK/demo.log"; \
+	   echo "FAIL: the wheel failed to run contextlift demo; see $$WORK/demo.log"; exit 1; }; \
 	 grep -q "safety SAFE" "$$WORK/demo.log" || { \
 	   tail -20 "$$WORK/demo.log"; \
 	   echo "FAIL: the wheel does not run standalone; see $$WORK/demo.log"; exit 1; }; \
-	 echo "OK: the wheel alone runs \`contextlift demo\` from $$WORK, outside the repo"
+	 printf '%s\n' \
+	   'import importlib.util, os, pathlib, shlex, subprocess, sys' \
+	   'assert importlib.util.find_spec("yaml") is None, "pyyaml must not be installed in standalone wheel venv"' \
+	   'log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()' \
+	   'cmds = [shlex.split(l.strip()) for l in log if l.strip().startswith("contextlift ") and not l.strip().startswith("contextlift demo")]' \
+	   'assert len(cmds) == 3, f"expected 3 follow-up commands, got {cmds}"' \
+	   'env = {**os.environ, "PATH": str(pathlib.Path(sys.argv[2]) / ".venv" / "bin") + os.pathsep + os.environ.get("PATH", ""), "TMPDIR": str(pathlib.Path(sys.argv[2]) / "tmp")}' \
+	   'for idx, argv in enumerate(cmds, 1):' \
+	   '    res = subprocess.run(argv, cwd=sys.argv[2], env=env, capture_output=True, text=True)' \
+	   '    if res.returncode != 0:' \
+	   '        sys.stderr.write(f"FAIL: follow-up #{idx} exited {res.returncode}: {argv}\n{res.stdout}\n{res.stderr}\n")' \
+	   '        sys.exit(res.returncode or 1)' \
+	   '    if idx == 2 and ("verdict: INVALID" in res.stdout or ", 0 answers scored" in res.stdout):' \
+	   '        sys.stderr.write(f"FAIL: follow-up #2 produced INVALID or 0 answers scored:\n{res.stdout}\n")' \
+	   '        sys.exit(1)' \
+	   'print(f"OK: wheel runs contextlift demo and all 3 follow-ups (exit=0, stdlib-only) from {sys.argv[2]}")' \
+	   | "$$WORK/.venv/bin/python" - "$$WORK/demo.log" "$$WORK"
 
 clean: ## remove venv, caches, and scratch example DBs
 	rm -rf .venv .pytest_cache **/__pycache__ *.egg-info examples/*.db

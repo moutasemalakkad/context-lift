@@ -883,7 +883,7 @@ def test_secret_scan_handles_filenames_with_spaces_and_non_ascii(tmp_path):
     non_ascii.write_text("value = ACME-SECRET-99\n", encoding="utf-8")
 
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], cwd=repo, check=True)
 
     pat_file = tmp_path / "patterns.txt"
     pat_file.write_text("ACME-SECRET-\\d+\n", encoding="utf-8")

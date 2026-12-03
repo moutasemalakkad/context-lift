@@ -156,9 +156,15 @@ _FILE_READ_EXACT = frozenset({
 
 # DuckDB / engine introspection, network, and attach functions.
 _ENGINE_METADATA_EXACT = frozenset({
+    "current_setting",
     "duckdb_secrets", "duckdb_settings", "duckdb_databases",
     "duckdb_extensions", "duckdb_functions", "duckdb_logs",
     "duckdb_memory", "duckdb_temporary_files", "duckdb_variables",
+    "duckdb_tables", "duckdb_columns", "duckdb_views",
+    "duckdb_schemas", "duckdb_indexes", "duckdb_constraints",
+    "duckdb_types", "duckdb_keywords", "duckdb_dependencies",
+    "duckdb_optimizers", "duckdb_secret_types",
+    "duckdb_prepared_statements", "duckdb_external_file_cache",
     "sqlite_attach", "postgres_attach", "mysql_attach",
     "sqlite_query", "postgres_query", "mysql_query",
     "load_aws_credentials", "which_secret", "load_extension",
@@ -929,14 +935,39 @@ def _normalized_call_parts(tokens: list[SqlToken], open_paren_idx: int) -> tuple
     return parts, chain_start
 
 
+_FROM_CLAUSE_TERMINATORS = frozenset({
+    "SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET",
+    "UNION", "INTERSECT", "EXCEPT", "QUALIFY", "WINDOW", "SET", "VALUES",
+})
+
+
+def _table_ref_leaf(tokens: list[SqlToken], start_idx: int) -> str | None:
+    """Return the lowercased leaf identifier of a table reference at `start_idx`."""
+    n = len(tokens)
+    if start_idx >= n or tokens[start_idx].kind not in ("WORD", "IDENT", "DQUOTE"):
+        return None
+    pos = start_idx
+    while (
+        pos + 2 < n
+        and tokens[pos + 1].kind == "PUNCT"
+        and tokens[pos + 1].value == "."
+        and tokens[pos + 2].kind in ("WORD", "IDENT", "DQUOTE")
+    ):
+        pos += 2
+    leaf = tokens[pos].value.split(".")[-1].strip().lower()
+    return leaf or None
+
+
 def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -> str | None:
     """Reject remote/external calls and DuckDB file/network/metadata functions."""
     d = (dialect or "").lower()
     n = len(tokens)
+    depth = 0
+    in_from_depths: set[int] = set()
     for idx, tok in enumerate(tokens):
-        # Function call: <ident_chain> (
         if tok.kind == "PUNCT" and tok.value == "(":
             parts, chain_start = _normalized_call_parts(tokens, idx)
+            depth += 1
             if not parts:
                 continue
             # Two-part namespace calls: AI.*, ML.*, OBJ.*
@@ -981,7 +1012,7 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
                 )
             if (
                 fn_lower in _ENGINE_METADATA_EXACT
-                or fn_lower.startswith("duckdb_tables_")
+                or fn_lower.startswith("duckdb_")
                 or fn_lower.endswith("_attach")
                 or fn_lower.startswith("http_")
             ):
@@ -989,13 +1020,33 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
             if fn_lower.startswith("pragma_"):
                 if d == "duckdb" or fn_lower != "pragma_table_info":
                     return f"rejected: blocked engine or network function ({fn_lower})"
+            continue
 
-        # Bare table-valued pragma_* without parentheses (e.g. SELECT * FROM pragma_database_list)
-        if tok.kind == "WORD" and tok.value.upper() in ("FROM", "JOIN") and idx + 1 < n:
-            nxt = tokens[idx + 1]
-            if nxt.kind in ("WORD", "IDENT", "DQUOTE"):
-                name = nxt.value.split(".")[-1].strip().lower()
+        if tok.kind == "PUNCT" and tok.value == ")":
+            in_from_depths.discard(depth)
+            depth = max(0, depth - 1)
+            continue
+
+        # Bare table-valued pragma_* and duckdb_* catalog tables without parentheses
+        # (e.g. SELECT * FROM duckdb_tables, SELECT * FROM main.duckdb_columns,
+        # SELECT * FROM emp, duckdb_views, SELECT * FROM pragma_database_list).
+        check_table_pos = False
+        if tok.kind == "WORD":
+            upper = tok.value.upper()
+            if upper in ("FROM", "JOIN"):
+                in_from_depths.add(depth)
+                check_table_pos = True
+            elif upper in _FROM_CLAUSE_TERMINATORS:
+                in_from_depths.discard(depth)
+        elif tok.kind == "PUNCT" and tok.value == "," and depth in in_from_depths:
+            check_table_pos = True
+
+        if check_table_pos and idx + 1 < n:
+            name = _table_ref_leaf(tokens, idx + 1)
+            if name:
                 if name.startswith("pragma_") and (d == "duckdb" or name != "pragma_table_info"):
+                    return f"rejected: blocked engine or network function ({name})"
+                if name.startswith("duckdb_") or name in _ENGINE_METADATA_EXACT:
                     return f"rejected: blocked engine or network function ({name})"
     return None
 

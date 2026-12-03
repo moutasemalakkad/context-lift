@@ -171,8 +171,19 @@ def test_write_ddl_dcl_and_session_commands_blocked(sql):
     "SELECT * FROM duckdb_databases()",
     "SELECT * FROM duckdb_extensions()",
     "SELECT * FROM duckdb_functions()",
+    "SELECT * FROM duckdb_tables()",
+    "SELECT * FROM duckdb_tables",
+    "SELECT * FROM main.duckdb_tables",
+    "SELECT * FROM duckdb_columns()",
+    "SELECT * FROM duckdb_columns",
+    "SELECT * FROM duckdb_views()",
+    "SELECT * FROM duckdb_views",
+    "SELECT * FROM duckdb_schemas()",
     "SELECT * FROM duckdb_tables_info()",
     "SELECT * FROM main.duckdb_secrets()",
+    "SELECT current_setting('threads')",
+    "SELECT main.current_setting('enable_external_access')",
+    "SELECT * FROM emp, duckdb_tables",
     "SELECT * FROM pragma_database_list()",
     "SELECT * FROM pragma_storage_info('emp')",
     "SELECT * FROM pragma_version()",
@@ -355,7 +366,6 @@ def test_duckdb_executor_locks_down_file_and_memory_databases(tmp_path):
             "SET threads = 1",
             "SET enable_external_access = true",
             "SET disabled_filesystems = ''",
-            "SELECT * FROM duckdb_secrets()",
             f"SELECT * FROM read_csv('{secret}')",
             f"SELECT * FROM glob('{tmp_path}/*')",
             f"SELECT * FROM '{secret}'",
@@ -364,8 +374,34 @@ def test_duckdb_executor_locks_down_file_and_memory_databases(tmp_path):
             with pytest.raises(Exception) as exc_info:
                 con.execute(forbidden)
             assert "TOP_SECRET_VALUE" not in str(exc_info.value)
+
+        # On DuckDB >= 2.0.1, raw _connect() returns [] for duckdb_secrets() instead
+        # of raising; older DuckDB raises. Either way no secrets leak, and ex.execute()
+        # blocks duckdb_secrets() outright via _ENGINE_METADATA_EXACT.
+        try:
+            secret_rows = con.execute("SELECT * FROM duckdb_secrets()").fetchall()
+        except Exception as exc:
+            assert "TOP_SECRET_VALUE" not in str(exc)
+        else:
+            assert secret_rows == []
     finally:
         con.close()
+
+    # ex.execute() blocks engine metadata and catalog functions/tables outright
+    for blocked_sql in (
+        "SELECT * FROM duckdb_secrets()",
+        "SELECT current_setting('threads')",
+        "SELECT * FROM duckdb_tables()",
+        "SELECT * FROM duckdb_tables",
+        "SELECT * FROM main.duckdb_tables",
+        "SELECT * FROM duckdb_columns()",
+        "SELECT * FROM duckdb_columns",
+        "SELECT * FROM duckdb_views()",
+        "SELECT * FROM duckdb_views",
+    ):
+        blocked = ex.execute(blocked_sql)
+        assert not blocked.ok, f"expected DuckDBExecutor.execute to block: {blocked_sql!r}"
+        assert "rejected" in (blocked.error or "").lower()
 
     # :memory: is allowed and still locked down
     mem_ex = DuckDBExecutor(":memory:")

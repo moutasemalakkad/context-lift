@@ -19,10 +19,12 @@ import argparse
 import dataclasses
 import json
 import pathlib
+import re
 import sys
 from typing import Any, Mapping, Sequence
 
 PR_COMMENT_MARKER = "<!-- contextlift-pr-summary -->"
+_AT_MENTION_RE = re.compile(r"@(?=[A-Za-z0-9_])")
 
 
 def _to_plain(obj: Any) -> Any:
@@ -59,22 +61,94 @@ def _signed_usd(value: float | None) -> str:
     return f"+${value:.4f}"
 
 
+def _escape_markdown(text: Any) -> str:
+    """Escape HTML tags/comments, GitHub @mentions, and line breaks for Markdown."""
+    raw = str(text or "")
+    raw = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    raw = raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    raw = _AT_MENTION_RE.sub("@\u200b", raw)
+    return raw.strip()
+
+
 def _escape_cell(text: Any) -> str:
-    return str(text or "").replace("|", "\\|").replace("\n", " ").strip()
+    """Escape a Markdown table cell against HTML, comments, @mentions, and pipes."""
+    return _escape_markdown(text).replace("|", "\\|")
+
+
+def _extract_rate(value: Any) -> float | None:
+    if isinstance(value, Mapping) and value.get("point") is not None:
+        return float(value["point"])
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _format_flip_ref(item: Any) -> str:
+    if isinstance(item, (list, tuple)) and item:
+        qid = str(item[0])
+        if len(item) >= 2:
+            try:
+                reps = int(item[1])
+                if reps > 1:
+                    return f"{qid} x{reps}"
+            except (TypeError, ValueError):
+                pass
+        return qid
+    return str(item)
 
 
 def _normalize_accuracy_pair(data: Mapping[str, Any] | None) -> dict[str, float | None] | None:
-    if not data:
+    if not data or not isinstance(data, Mapping):
         return None
-    without = data.get("without", data.get("without_rate", data.get("baseline")))
-    with_ = data.get("with", data.get("with_rate", data.get("candidate")))
-    lift = data.get("lift")
+
+    # Native `round --out` schema: {"round": {...}, "gates": [...]}
+    if isinstance(data.get("round"), Mapping):
+        rd = data["round"]
+        without = _extract_rate(rd.get("without_rate", rd.get("without")))
+        with_ = _extract_rate(rd.get("with_rate", rd.get("with")))
+        lift: float | None = None
+        if rd.get("lift_pp") is not None:
+            lift = float(rd["lift_pp"]) / 100.0
+        elif rd.get("lift") is not None:
+            lift = float(rd["lift"])
+        if (
+            without is None
+            and rd.get("n_curate") == 0
+            and isinstance(rd.get("control_rate"), Mapping)
+        ):
+            without = _extract_rate(rd["control_rate"])
+            if without is not None and lift is not None and with_ is None:
+                with_ = without + lift
+        if lift is None and without is not None and with_ is not None:
+            lift = with_ - without
+        if without is None and with_ is None and lift is None:
+            return None
+        return {"without": without, "with": with_, "lift": lift}
+
+    # Native `ablate --json` schema: {"without_context": {"point": ...}, "with_context": ...}
+    if "without_context" in data or "with_context" in data:
+        without = _extract_rate(data.get("without_context"))
+        with_ = _extract_rate(data.get("with_context"))
+        lift_raw = data.get("lift")
+        lift = float(lift_raw) if lift_raw is not None else None
+        if lift is None and without is not None and with_ is not None:
+            lift = with_ - without
+        if without is None and with_ is None and lift is None:
+            return None
+        return {"without": without, "with": with_, "lift": lift}
+
+    without = _extract_rate(data.get("without", data.get("without_rate", data.get("baseline"))))
+    with_ = _extract_rate(data.get("with", data.get("with_rate", data.get("candidate"))))
+    lift_raw = data.get("lift")
+    lift = float(lift_raw) if lift_raw is not None else None
     if lift is None and without is not None and with_ is not None:
-        lift = float(with_) - float(without)
+        lift = with_ - without
+    if without is None and with_ is None and lift is None:
+        return None
     return {
-        "without": float(without) if without is not None else None,
-        "with": float(with_) if with_ is not None else None,
-        "lift": float(lift) if lift is not None else None,
+        "without": without,
+        "with": with_,
+        "lift": lift,
     }
 
 
@@ -139,41 +213,253 @@ def _normalize_rule_diffs(rule_diffs: Sequence[Any] | None) -> list[dict[str, An
         plain = _to_plain(raw)
         if not isinstance(plain, Mapping):
             continue
+        fixed = [_format_flip_ref(x) for x in (plain.get("fixed") or [])]
+        broke = [_format_flip_ref(x) for x in (plain.get("broke") or [])]
+        raw_rule = plain.get("rule")
+
+        if isinstance(raw_rule, Mapping):
+            # Native `attribute --json` RuleImpact item
+            rule_text = str(
+                raw_rule.get("text")
+                or raw_rule.get("phrase")
+                or raw_rule.get("id")
+                or ""
+            )
+            line_no = raw_rule.get("line_no")
+            file_val = str(
+                plain.get("file")
+                or (f"line {line_no}" if line_no else raw_rule.get("id") or "")
+            )
+            default_action = (
+                "regressed"
+                if broke
+                else ("helped" if fixed else "attributed")
+            )
+            action_val = str(plain.get("action") or default_action)
+
+            tables = [str(x) for x in (plain.get("tables") or [])]
+            columns = [str(x) for x in (plain.get("columns") or [])]
+            if not tables and not columns:
+                seen_t: list[str] = []
+                seen_c: list[str] = []
+                raw_idents = list(raw_rule.get("identifiers") or []) + list(
+                    plain.get("introduced") or []
+                )
+                for ident in raw_idents:
+                    parts = [p.strip() for p in str(ident).strip("`").split(".") if p.strip()]
+                    if len(parts) >= 2:
+                        tbl, col = parts[-2], parts[-1]
+                        if tbl not in seen_t:
+                            seen_t.append(tbl)
+                        if col not in seen_c:
+                            seen_c.append(col)
+                    elif len(parts) == 1 and parts[0] not in seen_t:
+                        seen_t.append(parts[0])
+                tables = seen_t
+                columns = seen_c
+            ast_impact = str(
+                plain.get("ast_impact")
+                or ", ".join(str(s) for s in (plain.get("signals") or []))
+            )
+        else:
+            file_val = str(plain.get("file") or "")
+            action_val = str(plain.get("action") or "changed")
+            rule_text = str(raw_rule or "")
+            tables = [str(x) for x in (plain.get("tables") or [])]
+            columns = [str(x) for x in (plain.get("columns") or [])]
+            ast_impact = str(plain.get("ast_impact") or "")
+
         items.append({
-            "file": str(plain.get("file") or ""),
-            "action": str(plain.get("action") or "changed"),
-            "rule": str(plain.get("rule") or ""),
-            "fixed": [str(x) for x in (plain.get("fixed") or [])],
-            "broke": [str(x) for x in (plain.get("broke") or [])],
-            "tables": [str(x) for x in (plain.get("tables") or [])],
-            "columns": [str(x) for x in (plain.get("columns") or [])],
-            "ast_impact": str(plain.get("ast_impact") or ""),
+            "file": file_val,
+            "action": action_val,
+            "rule": rule_text,
+            "fixed": fixed,
+            "broke": broke,
+            "tables": tables,
+            "columns": columns,
+            "ast_impact": ast_impact,
         })
     return items
 
 
-def build_pr_summary(
-    *,
-    verdict: Mapping[str, Any] | str | None = None,
-    safety: Mapping[str, Any] | None = None,
-    strict_accuracy: Mapping[str, Any] | None = None,
-    tolerate_accuracy: Mapping[str, Any] | None = None,
-    conflicts: Sequence[Any] | None = None,
-    cost: Mapping[str, Any] | None = None,
-    rule_diffs: Sequence[Any] | None = None,
-    domain: str | None = None,
-    title: str = "Context-Lift PR Summary",
-) -> dict[str, Any]:
-    """Build a canonical JSON-serializable PR summary payload."""
-    verdict_plain = _to_plain(verdict)
-    if isinstance(verdict_plain, str):
-        verdict_dict: dict[str, Any] = {"ruling": verdict_plain}
-    elif isinstance(verdict_plain, Mapping):
-        verdict_dict = dict(verdict_plain)
-    else:
-        verdict_dict = {}
+def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize flat verdict dicts, `round --out` payloads, and `ablate --json` payloads."""
+    if not verdict_dict:
+        return {
+            "ruling": "NOT RUN",
+            "without_rate": None,
+            "with_rate": None,
+            "lift": None,
+            "ci_low": None,
+            "ci_high": None,
+            "n_questions": None,
+            "fixed_ids": [],
+            "broke_ids": [],
+            "caveats": [],
+        }
 
-    normalized_verdict = {
+    # 1. Native `round --out` payload: {"round": {...}, "gates": [...]}
+    if isinstance(verdict_dict.get("round"), Mapping):
+        rd = verdict_dict["round"]
+        acc = _normalize_accuracy_pair(verdict_dict) or {}
+        n_q = rd.get("n_scored_holdout")
+        if n_q is None:
+            n_q = rd.get("n_holdout", rd.get("n_questions"))
+        ci_low = rd.get("ci_low")
+        if ci_low is None and rd.get("ci_low_pp") is not None:
+            ci_low = float(rd["ci_low_pp"]) / 100.0
+        ci_high = rd.get("ci_high")
+        if ci_high is None and rd.get("ci_high_pp") is not None:
+            ci_high = float(rd["ci_high_pp"]) / 100.0
+
+        caveats = [str(x) for x in (rd.get("caveats") or [])]
+        reason = str(rd.get("reason") or "").strip()
+        if reason and reason not in caveats:
+            caveats.append(reason)
+        lint_meta = rd.get("lint")
+        if isinstance(lint_meta, Mapping) and lint_meta.get("allow_lint_refusals"):
+            n_ref = len(lint_meta.get("refusals") or [])
+            if n_ref:
+                caveats.append(f"{n_ref} lint refusal(s) waived via --allow-lint-refusals")
+        lookups_h = rd.get("lookups_holdout")
+        if lookups_h:
+            caveats.append(f"{lookups_h} held-out answer(s) used a stored example lookup")
+
+        return {
+            "ruling": str(rd.get("verdict") or rd.get("ruling") or "NOT RUN"),
+            "without_rate": acc.get("without"),
+            "with_rate": acc.get("with"),
+            "lift": acc.get("lift"),
+            "ci_low": float(ci_low) if ci_low is not None else None,
+            "ci_high": float(ci_high) if ci_high is not None else None,
+            "n_questions": int(n_q) if n_q is not None else None,
+            "fixed_ids": [str(x) for x in (rd.get("fixed_ids") or [])],
+            "broke_ids": [str(x) for x in (rd.get("broke_ids") or [])],
+            "caveats": caveats,
+        }
+
+    # 2. Native `ablate --json` payload: {"without_context": {...}, "with_context": {...}, ...}
+    if "without_context" in verdict_dict or "with_context" in verdict_dict:
+        from .ablate import DEFAULT_TARGET_PP, questions_for_target
+        from .metrics import cluster_paired_interval, paired_difference_interval
+
+        without_rate = _extract_rate(verdict_dict.get("without_context"))
+        with_rate = _extract_rate(verdict_dict.get("with_context"))
+        lift_raw = verdict_dict.get("lift")
+        if lift_raw is not None:
+            lift: float | None = float(lift_raw)
+        elif without_rate is not None and with_rate is not None:
+            lift = with_rate - without_rate
+        else:
+            lift = None
+
+        per_q = [e for e in (verdict_dict.get("per_question") or []) if isinstance(e, Mapping)]
+        if per_q:
+            fixed_ids = [str(e["id"]) for e in per_q if e.get("status") == "fixed"]
+            broke_ids = [str(e["id"]) for e in per_q if e.get("status") == "broke"]
+        else:
+            fixed_ids = [str(x) for x in (verdict_dict.get("fixed_ids") or [])]
+            broke_ids = [str(x) for x in (verdict_dict.get("broke_ids") or [])]
+
+        n_q_raw = verdict_dict.get("n_questions")
+        if n_q_raw is None:
+            n_q_raw = len(per_q) if per_q else verdict_dict.get("n_paired")
+        n_q = int(n_q_raw) if n_q_raw is not None else None
+        n_reps = verdict_dict.get("n_reps")
+
+        mc = verdict_dict.get("mcnemar") if isinstance(verdict_dict.get("mcnemar"), Mapping) else {}
+        cl = verdict_dict.get("clustered") if isinstance(verdict_dict.get("clustered"), Mapping) else None
+        defended = cl if cl is not None else mc
+        n_defended = (
+            (n_q or int(verdict_dict.get("n_paired") or 0))
+            if cl is not None
+            else int(verdict_dict.get("n_paired") or n_q or 0)
+        )
+
+        ci_low = (
+            float(verdict_dict["ci_low"])
+            if verdict_dict.get("ci_low") is not None
+            else None
+        )
+        ci_high = (
+            float(verdict_dict["ci_high"])
+            if verdict_dict.get("ci_high") is not None
+            else None
+        )
+        if ci_low is None or ci_high is None:
+            if (n_reps or 1) > 1 and per_q:
+                diffs: list[float] = []
+                for entry in per_q:
+                    base_vals = entry.get("base") or ()
+                    ctx_vals = entry.get("ctx") or ()
+                    if base_vals and ctx_vals:
+                        diffs.append(
+                            sum(1 for v in ctx_vals if v) / len(ctx_vals)
+                            - sum(1 for v in base_vals if v) / len(base_vals)
+                        )
+                if diffs:
+                    lo, hi = cluster_paired_interval(diffs)
+                    ci_low, ci_high = lo, hi
+            elif defended and n_defended > 0 and "b" in defended and "c" in defended:
+                lo, hi = paired_difference_interval(
+                    int(defended["b"]), int(defended["c"]), n_defended
+                )
+                ci_low, ci_high = lo, hi
+
+        caveats = [str(x) for x in (verdict_dict.get("caveats") or [])]
+        gates = verdict_dict.get("gates") or []
+        failed_gates = [
+            g for g in gates if isinstance(g, (list, tuple)) and len(g) >= 2 and not bool(g[1])
+        ]
+        ruling = verdict_dict.get("ruling") or verdict_dict.get("verdict")
+        if not ruling:
+            if failed_gates:
+                ruling = "INVALID"
+                for g in failed_gates:
+                    detail = f": {g[2]}" if len(g) >= 3 and g[2] else ""
+                    caveats.append(f"gate {g[0]} failed{detail}")
+            else:
+                mc_b = int(mc.get("b", 0))
+                mc_c = int(mc.get("c", 0))
+                p_val = defended.get("p_value")
+                if (
+                    mc_b + mc_c > 0
+                    and p_val is not None
+                    and float(p_val) < 0.05
+                    and lift is not None
+                    and lift != 0.0
+                ):
+                    ruling = "REAL GAIN" if lift > 0 else "REAL LOSS"
+                else:
+                    needed = questions_for_target(DEFAULT_TARGET_PP)
+                    if needed and (n_q or 0) < needed:
+                        ruling = "UNDERPOWERED"
+                    elif mc_b + mc_c == 0:
+                        ruling = "NO CHANGE"
+                    else:
+                        ruling = "NOT PROVEN"
+
+        if verdict_dict.get("reps_identical") is True:
+            caveats.append("repetitions are identical within each arm (copies, not samples)")
+        unpaired = verdict_dict.get("unpaired_ids") or []
+        if unpaired:
+            caveats.append(f"{len(unpaired)} unpaired question(s) excluded")
+
+        return {
+            "ruling": str(ruling),
+            "without_rate": without_rate,
+            "with_rate": with_rate,
+            "lift": lift,
+            "ci_low": ci_low,
+            "ci_high": ci_high,
+            "n_questions": n_q,
+            "fixed_ids": fixed_ids,
+            "broke_ids": broke_ids,
+            "caveats": caveats,
+        }
+
+    # 3. Direct flat summary verdict dict
+    return {
         "ruling": str(verdict_dict.get("ruling") or verdict_dict.get("verdict") or "NOT RUN"),
         "without_rate": (
             float(verdict_dict["without_rate"])
@@ -210,15 +496,67 @@ def build_pr_summary(
         "caveats": [str(x) for x in (verdict_dict.get("caveats") or [])],
     }
 
+
+def _extract_safety_from_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Pull lint, leakage, and holdout-read safety fields carried inside a round/ablate report."""
+    if not report or not isinstance(report, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    rd = report.get("round")
+    if isinstance(rd, Mapping):
+        if rd.get("holdout_reads") is not None:
+            out["holdout_looks"] = int(rd["holdout_reads"])
+        lint_meta = rd.get("lint")
+        if isinstance(lint_meta, Mapping):
+            refusals = lint_meta.get("refusals") or []
+            out["lint_refusals"] = len(refusals)
+            out["lint_passed"] = (len(refusals) == 0) or bool(lint_meta.get("allow_lint_refusals"))
+    for gate in report.get("gates") or []:
+        if isinstance(gate, (list, tuple)) and len(gate) >= 2:
+            gname = str(gate[0]).strip().lower()
+            gpass = bool(gate[1])
+            if gname == "leak":
+                out.setdefault("leakage_clean", gpass)
+            elif gname == "lint":
+                out.setdefault("lint_passed", gpass)
+    return out
+
+
+def build_pr_summary(
+    *,
+    verdict: Mapping[str, Any] | str | None = None,
+    safety: Mapping[str, Any] | None = None,
+    strict_accuracy: Mapping[str, Any] | None = None,
+    tolerate_accuracy: Mapping[str, Any] | None = None,
+    conflicts: Sequence[Any] | None = None,
+    cost: Mapping[str, Any] | None = None,
+    rule_diffs: Sequence[Any] | None = None,
+    domain: str | None = None,
+    title: str = "Context-Lift PR Summary",
+) -> dict[str, Any]:
+    """Build a canonical JSON-serializable PR summary payload."""
+    verdict_plain = _to_plain(verdict)
+    if isinstance(verdict_plain, str):
+        verdict_dict: dict[str, Any] = {"ruling": verdict_plain}
+    elif isinstance(verdict_plain, Mapping):
+        verdict_dict = dict(verdict_plain)
+    else:
+        verdict_dict = {}
+
+    normalized_verdict = _normalize_verdict_dict(verdict_dict)
+
     strict_pair = _normalize_accuracy_pair(strict_accuracy)
     if strict_pair is None and (
         normalized_verdict["without_rate"] is not None
         or normalized_verdict["with_rate"] is not None
+        or normalized_verdict["lift"] is not None
     ):
         strict_pair = _normalize_accuracy_pair(normalized_verdict)
     tolerate_pair = _normalize_accuracy_pair(tolerate_accuracy)
 
     safety_in = dict(safety or {})
+    for key, val in _extract_safety_from_report(verdict_dict).items():
+        safety_in.setdefault(key, val)
     normalized_safety = {
         "lint_passed": safety_in.get("lint_passed"),
         "lint_refusals": int(safety_in.get("lint_refusals", 0)),
@@ -245,15 +583,16 @@ def build_pr_summary(
 
 
 def _render_markdown(payload: Mapping[str, Any]) -> str:
-    title = payload.get("title") or "Context-Lift PR Summary"
-    domain = payload.get("domain")
+    title = _escape_markdown(payload.get("title") or "Context-Lift PR Summary")
+    domain_raw = payload.get("domain")
+    domain = _escape_markdown(domain_raw).replace("`", "\\`") if domain_raw else ""
     heading = f"## {title}" + (f" (domain: `{domain}`)" if domain else "")
 
     lines = [PR_COMMENT_MARKER, heading, ""]
 
     # 1. Verdict
     verdict = payload.get("verdict") or {}
-    ruling = verdict.get("ruling") or "NOT RUN"
+    ruling = _escape_markdown(verdict.get("ruling") or "NOT RUN")
     lines.append("### Verdict")
     summary_parts = [f"**{ruling}**"]
     if verdict.get("lift") is not None:
@@ -271,8 +610,9 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
     fixed_ids = verdict.get("fixed_ids") or []
     broke_ids = verdict.get("broke_ids") or []
     if fixed_ids or broke_ids:
+        safe_broke = [_escape_markdown(x) for x in broke_ids[:10]]
         broke_note = (
-            f" ({', '.join(broke_ids[:10])}"
+            f" ({', '.join(safe_broke)}"
             + (f" and {len(broke_ids) - 10} more" if len(broke_ids) > 10 else "")
             + ")"
             if broke_ids
@@ -282,7 +622,7 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
             f"- Question flips: fixed {len(fixed_ids)}, broke {len(broke_ids)}{broke_note}"
         )
     for caveat in verdict.get("caveats") or []:
-        lines.append(f"- Caveat: {caveat}")
+        lines.append(f"- Caveat: {_escape_markdown(caveat)}")
     lines.append("")
 
     # 2. Safety
@@ -304,9 +644,9 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
     elif leak_clean:
         lines.append("- Leakage check: PASS (0 leaked golds)")
     else:
-        leaked = safety.get("leaked_ids") or []
+        leaked = [_escape_markdown(x) for x in (safety.get("leaked_ids") or [])[:8]]
         lines.append(
-            f"- Leakage check: FAIL ({len(leaked)} leaked: {', '.join(leaked[:8])})"
+            f"- Leakage check: FAIL ({len(safety.get('leaked_ids') or [])} leaked: {', '.join(leaked)})"
         )
     if safety.get("holdout_looks") is not None:
         lines.append(f"- Holdout looks recorded: {safety['holdout_looks']}")
@@ -510,7 +850,7 @@ def load_pr_summary_inputs(
     domain: str | None = None,
 ) -> dict[str, Any]:
     """Load saved JSON outputs from `ablate`, `lint`, and `attribute` into a summary dict."""
-    def _read_json(path: str | pathlib.Path | None) -> dict[str, Any]:
+    def _read_json(path: str | pathlib.Path | None) -> Any:
         if not path:
             return {}
         p = pathlib.Path(path)
@@ -523,7 +863,29 @@ def load_pr_summary_inputs(
     lint_data = _read_json(lint_path)
     attr_data = _read_json(attribution_path)
     cost_data = _read_json(cost_path)
-    safety_data = _read_json(safety_path)
+    safety_raw = _read_json(safety_path)
+    if isinstance(safety_raw, list):
+        safety_data: dict[str, Any] = {
+            "gate_flagged": sum(
+                1 for item in safety_raw if isinstance(item, Mapping) and not item.get("ok")
+            )
+        }
+    elif isinstance(safety_raw, Mapping):
+        safety_data = dict(safety_raw)
+    else:
+        safety_data = {}
+    if not isinstance(report, Mapping):
+        report = {}
+    if not isinstance(tolerate, Mapping):
+        tolerate = {}
+    if not isinstance(lint_data, Mapping):
+        lint_data = {}
+    if not isinstance(attr_data, Mapping):
+        attr_data = {}
+    if not isinstance(cost_data, Mapping):
+        cost_data = {}
+    else:
+        cost_data = dict(cost_data)
 
     findings = lint_data.get("findings") or []
     conflict_checks = {
@@ -545,9 +907,20 @@ def load_pr_summary_inputs(
             "lint_warnings",
             sum(1 for f in findings if isinstance(f, Mapping) and f.get("severity") == "WARN"),
         )
+    for key, val in _extract_safety_from_report(report).items():
+        safety_data.setdefault(key, val)
+
+    if cost_data and isinstance(report, Mapping):
+        wo = report.get("without_context")
+        wi = report.get("with_context")
+        if isinstance(wo, Mapping) and wo.get("k") is not None:
+            cost_data.setdefault("without_correct", int(wo["k"]))
+        if isinstance(wi, Mapping) and wi.get("k") is not None:
+            cost_data.setdefault("with_correct", int(wi["k"]))
 
     rule_diffs = (
         attr_data.get("rule_diffs")
+        or attr_data.get("impacts")
         or attr_data.get("rules")
         or attr_data.get("suspects")
         or []

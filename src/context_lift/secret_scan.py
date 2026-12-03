@@ -84,11 +84,14 @@ def tree_hits(
             f"cannot list tracked files: {err}\n"
             f"A scan that cannot read the tree must not report clean."
         )
+    names = [os.fsdecode(raw_name) for raw_name in listed.stdout.split(b"\x00") if raw_name]
+    if not names:
+        raise SystemExit(
+            "git index has 0 tracked files (git ls-files returned empty).\n"
+            "A scan over an empty git index must not report clean."
+        )
     found: list[tuple[str, str]] = []
-    for raw_name in listed.stdout.split(b"\x00"):
-        if not raw_name:
-            continue
-        name = os.fsdecode(raw_name)
+    for name in names:
         path = root / name
         try:
             text = path.read_text(encoding="utf-8")

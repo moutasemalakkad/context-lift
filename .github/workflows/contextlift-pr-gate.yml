@@ -125,6 +125,9 @@ jobs:
           DOMAIN: ${{ inputs.domain || '' }}
         run: |
           SUMMARY_ARGS=(--lint .contextlift-ci/lint.json --out .contextlift-ci/pr_summary.md)
+          if [ -f .contextlift-ci/gate.json ]; then
+            SUMMARY_ARGS+=(--safety .contextlift-ci/gate.json)
+          fi
           if [ -n "$STRICT_REPORT" ] && [ -f "$STRICT_REPORT" ]; then
             SUMMARY_ARGS+=(--report "$STRICT_REPORT")
           fi
@@ -153,7 +156,13 @@ jobs:
               issue_number,
               per_page: 100,
             });
-            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            const existing = comments.find(
+              (c) =>
+                c.user &&
+                c.user.login === 'github-actions[bot]' &&
+                c.body &&
+                c.body.includes(marker)
+            );
             if (existing) {
               await github.rest.issues.updateComment({
                 owner,
@@ -170,8 +179,19 @@ jobs:
               });
             }
 
-      - name: Enforce lint gate
-        if: ${{ steps.lint.outputs.lint_exit != '0' }}
+      - name: Enforce lint and answer-key gates
+        if: ${{ steps.lint.outputs.lint_exit != '0' || steps.offline_eval.outputs.gate_exit != '0' }}
+        env:
+          LINT_EXIT: ${{ steps.lint.outputs.lint_exit }}
+          GATE_EXIT: ${{ steps.offline_eval.outputs.gate_exit }}
         run: |
-          echo "contextlift lint refused this context change (exit ${{ steps.lint.outputs.lint_exit }})." >&2
-          exit "${{ steps.lint.outputs.lint_exit }}"
+          if [ "$LINT_EXIT" != "0" ]; then
+            echo "contextlift lint refused this context change (exit $LINT_EXIT)." >&2
+          fi
+          if [ "$GATE_EXIT" != "0" ]; then
+            echo "contextlift gate flagged answer-key defects (exit $GATE_EXIT)." >&2
+          fi
+          if [ "$LINT_EXIT" != "0" ]; then
+            exit "$LINT_EXIT"
+          fi
+          exit "$GATE_EXIT"

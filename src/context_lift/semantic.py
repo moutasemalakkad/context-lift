@@ -437,8 +437,8 @@ def _merge_explores(base: dict, overlay: dict) -> dict:
 # So a measure read without its type is not thin, it is WRONG: `type: sum` with
 # `sql: ${sale_price}` reaches an agent as the bare column `sale_price`, and an
 # agent that trusts that line writes SELECT sale_price where the metric means
-# SELECT SUM(sale_price). Wrong context measures worse than none
-# (arXiv 2408.07702), so this table is a correctness fix, not a polish one.
+# SELECT SUM(sale_price). Wrong context measures worse than none, so this
+# table is a correctness fix, not a polish one.
 #
 # Taken from Looker's own measure-types reference, read 2026-09-12:
 # docs.cloud.google.com/looker/docs/reference/param-measure-types

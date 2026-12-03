@@ -554,7 +554,7 @@ def test_contextlift_scan_cli_verb_catches_secrets_including_spaces_in_filenames
     spaced = repo / "my secret notes.txt"
     spaced.write_text("customer_project = acme-secret-42\n", encoding="utf-8")
     subprocess.run(["git", "add", "my secret notes.txt"], cwd=str(repo), check=True)
-    subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qm", "init"], cwd=str(repo), check=True)
     patterns = repo / "_personal" / "secret_patterns.txt"
     patterns.parent.mkdir(parents=True, exist_ok=True)
     patterns.write_text("acme-secret-\\d+\n", encoding="utf-8")
@@ -567,7 +567,7 @@ def test_contextlift_scan_cli_verb_catches_secrets_including_spaces_in_filenames
 
     spaced.write_text("customer_project = generic-demo\n", encoding="utf-8")
     subprocess.run(["git", "add", "my secret notes.txt"], cwd=str(repo), check=True)
-    subprocess.run(["git", "commit", "-qm", "clean"], cwd=str(repo), check=True)
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qm", "clean"], cwd=str(repo), check=True)
     code_clean = main(["scan", "--repo", str(repo), "--tree"])
     assert code_clean == 0
     assert "clean" in capsys.readouterr().out
