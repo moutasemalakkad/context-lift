@@ -494,6 +494,10 @@ class AblationReport:
     # A failed one makes `verdict_word` return INVALID, so the terminal, the
     # JSON and verdict.html cannot quote a lift the checks refused.
     gates: tuple = ()
+    # Paired Pareto metrics across both arms: execution lift, refusal rate,
+    # lookup vs generative accuracy, multi-turn trajectory counts, and total
+    # cost per verified answer (model + tool + warehouse where reported).
+    pareto: dict | None = None
 
     @property
     def significant(self) -> bool:
@@ -742,6 +746,34 @@ class AblationReport:
                          "settings, the wrong dataset), not a score; read one prediction beside "
                          "its gold before believing this comparison")
         lines += self.failure_shape_lines()
+        if self.pareto:
+            p = self.pareto
+            w0, w1 = p["without"], p["with"]
+            parts: list[str] = []
+            if w0["refusals"] or w1["refusals"]:
+                parts.append(
+                    f"refusals {w0['refusals']}/{w0['n']} ({w0['refusal_rate']:.1%}) -> "
+                    f"{w1['refusals']}/{w1['n']} ({w1['refusal_rate']:.1%})"
+                )
+            if w0["lookups"] or w1["lookups"]:
+                parts.append(
+                    f"lookups {w0['lookups']} -> {w1['lookups']}; "
+                    f"generative accuracy {w0['generative_accuracy']:.1%} -> "
+                    f"{w1['generative_accuracy']:.1%}"
+                )
+            if w0["total_cost_usd"] is not None or w1["total_cost_usd"] is not None:
+                c0 = (f"${w0['cost_per_correct_usd']:.4f}"
+                      if w0["cost_per_correct_usd"] is not None else "n/a")
+                c1 = (f"${w1['cost_per_correct_usd']:.4f}"
+                      if w1["cost_per_correct_usd"] is not None else "n/a")
+                parts.append(f"cost/verified answer {c0} -> {c1}")
+            if w0["avg_turns"] > 1.0 or w1["avg_turns"] > 1.0 or w0["avg_tool_calls"] > 0 or w1["avg_tool_calls"] > 0:
+                parts.append(
+                    f"avg turns {w0['avg_turns']:.1f} -> {w1['avg_turns']:.1f}, "
+                    f"avg tool calls {w0['avg_tool_calls']:.1f} -> {w1['avg_tool_calls']:.1f}"
+                )
+            if parts:
+                lines.append("  pareto          : " + " | ".join(parts))
         # The checks on what the arms returned print whether they passed or
         # failed, because "0 of 18 predictions match the gold statement" is
         # evidence and silence is not.
@@ -1143,6 +1175,79 @@ def integrity_gates(now: ControlRate | None = None,
     return out
 
 
+def _arm_pareto(report: EvalReport, adjusted: bool) -> dict:
+    """Summarize execution, refusal, lookup vs generative accuracy, trajectory, and cost."""
+    field = "adjusted_correct" if adjusted else "execution_correct"
+    scored = [r for r in report.results if getattr(r, field) is not None]
+    n = len(scored)
+    correct = sum(1 for r in scored if getattr(r, field))
+    refusals = sum(1 for r in scored if getattr(r, "refused", False) or r.verdict == "REFUSED")
+    lookups = [r for r in scored if getattr(r, "matched_example", None)]
+    generative = [r for r in scored if not getattr(r, "matched_example", None)]
+    lookup_correct = sum(1 for r in lookups if getattr(r, field))
+    gen_correct = sum(1 for r in generative if getattr(r, field))
+
+    turns_vals = [int(getattr(r, "turns", 0) or 0) for r in scored]
+    tc_vals = [len(getattr(r, "tool_calls", ()) or ()) for r in scored]
+    clarifications = sum(1 for r in scored if getattr(r, "clarification_asked", False))
+
+    costs: list[float] = []
+    for r in scored:
+        m_cost = getattr(r, "cost_usd", None)
+        w_cost = getattr(r, "warehouse_cost_usd", None)
+        if m_cost is not None or w_cost is not None:
+            costs.append(float(m_cost or 0.0) + float(w_cost or 0.0))
+    total_cost = round(sum(costs), 6) if costs else None
+    cost_per_correct = (
+        round(total_cost / correct, 6) if (total_cost is not None and correct > 0) else None
+    )
+
+    return {
+        "n": n,
+        "correct": correct,
+        "accuracy": (correct / n) if n else 0.0,
+        "refusals": refusals,
+        "refusal_rate": (refusals / n) if n else 0.0,
+        "answered": n - refusals,
+        "precision_when_answered": (correct / (n - refusals)) if (n - refusals) > 0 else 0.0,
+        "lookups": len(lookups),
+        "lookup_accuracy": (lookup_correct / len(lookups)) if lookups else 0.0,
+        "generative_n": len(generative),
+        "generative_accuracy": (gen_correct / len(generative)) if generative else 0.0,
+        "avg_turns": (sum(turns_vals) / n) if n else 0.0,
+        "avg_tool_calls": (sum(tc_vals) / n) if n else 0.0,
+        "clarifications": clarifications,
+        "total_cost_usd": total_cost,
+        "cost_per_correct_usd": cost_per_correct,
+    }
+
+
+def _pareto_summary(
+    without_context: EvalReport,
+    with_context: EvalReport,
+    adjusted: bool,
+) -> dict | None:
+    """Paired Pareto summary across accuracy, refusal, lookup/generative, trajectory, and cost."""
+    w0 = _arm_pareto(without_context, adjusted)
+    w1 = _arm_pareto(with_context, adjusted)
+    has_signal = any((
+        w0["refusals"], w1["refusals"],
+        w0["lookups"], w1["lookups"],
+        w0["total_cost_usd"] is not None, w1["total_cost_usd"] is not None,
+        w0["avg_turns"] > 0, w1["avg_turns"] > 0,
+        w0["avg_tool_calls"] > 0, w1["avg_tool_calls"] > 0,
+        w0["clarifications"], w1["clarifications"],
+    ))
+    if not has_signal:
+        return None
+    return {
+        "without": w0,
+        "with": w1,
+        "accuracy_lift": round(w1["accuracy"] - w0["accuracy"], 6),
+        "refusal_rate_delta": round(w1["refusal_rate"] - w0["refusal_rate"], 6),
+    }
+
+
 def ablate(
     without_context: EvalReport,
     with_context: EvalReport,
@@ -1327,6 +1432,7 @@ def ablate(
         n_reps=n_reps,
         clustered=clustered,
         per_question=per_question,
+        pareto=_pareto_summary(without_context, with_context, adjusted),
     )
     checks = integrity_gates(
         control_rate(report) if control_before is not None else None,

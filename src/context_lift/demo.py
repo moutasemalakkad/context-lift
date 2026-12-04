@@ -416,14 +416,21 @@ def run(out=print, workdir: str | pathlib.Path | None = None) -> int:
     treat_arg = shlex.quote(str(bundle["treatment"]))
     ws_arg = shlex.quote(str(bundle["workspace"]))
 
+    is_tty = out is print and sys.stdout.isatty()
     out(f"  demo files written to {demo_dir}")
     out("  next, try these verbatim (no API key needed):")
     out("    " + paint("contextlift gate", "36")
         + f" --db {db_uri} --golds {golds_arg}")
-    out("    " + paint("contextlift round", "36")
-        + f" --db {db_uri} --golds {golds_arg} --spec {spec_arg}"
-        + f" --predictions-control {ctrl_arg} --predictions-treatment {treat_arg}"
-        + " --target-lift 50 --yes --budget 1")
+    if is_tty:
+        out("    " + paint("contextlift round", "36")
+            + f" --db {db_uri} --golds {golds_arg} \\")
+        out(f"      --spec {spec_arg} --predictions-control {ctrl_arg} \\")
+        out(f"      --predictions-treatment {treat_arg} --target-lift 50 --yes --budget 1")
+    else:
+        out("    " + paint("contextlift round", "36")
+            + f" --db {db_uri} --golds {golds_arg} --spec {spec_arg}"
+            + f" --predictions-control {ctrl_arg} --predictions-treatment {treat_arg}"
+            + " --target-lift 50 --yes --budget 1")
     out("    " + paint("contextlift", "36")
         + f" --workspace {ws_arg} next")
     return 0

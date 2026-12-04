@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="178" viewBox="0 0 900 178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="contextlift Context CI workflow: Context and Golds, Lint and Gate, Paired Arms, SQL Execution Diff, and Ship or Block">
+  <rect x="1" y="1" width="898" height="176" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="24" y="30" fill="#8b949e" font-size="10.5" font-weight="600" letter-spacing="0.07em" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">CONTEXT CI PIPELINE · DETERMINISTIC SQL EXECUTION · ZERO LLM JUDGES</text>
+  <line x1="24" y1="42" x2="876" y2="42" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Stage 1 -->
+  <rect x="24" y="58" width="150" height="96" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="36" y="78" fill="#8b949e" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">01 · INPUTS</text>
+  <text x="36" y="100" fill="#f0f6fc" font-size="13.5" font-weight="600">Context + Golds</text>
+  <text x="36" y="120" fill="#9198a1" font-size="11">spec/, dbt, LookML,</text>
+  <text x="36" y="136" fill="#9198a1" font-size="11">Snowflake YAML, Ossie</text>
+
+  <!-- Arrow 1->2 -->
+  <path d="M178 106 L195 106 M190 101 L196 106 L190 111" fill="none" stroke="#6e7681" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 2 -->
+  <rect x="200" y="58" width="150" height="96" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="212" y="78" fill="#8b949e" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">02 · PRE-FLIGHT</text>
+  <text x="212" y="100" fill="#f0f6fc" font-size="13.5" font-weight="600">Lint &amp; Gate</text>
+  <text x="212" y="120" fill="#9198a1" font-size="11">16 gold-SQL defects,</text>
+  <text x="212" y="136" fill="#9198a1" font-size="11">Cross-Layer Radar</text>
+
+  <!-- Arrow 2->3 -->
+  <path d="M354 106 L371 106 M366 101 L372 106 L366 111" fill="none" stroke="#6e7681" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 3 -->
+  <rect x="376" y="58" width="150" height="96" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="388" y="78" fill="#8b949e" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">03 · PAIRED EVAL</text>
+  <text x="388" y="100" fill="#f0f6fc" font-size="13.5" font-weight="600">Paired Arms (K reps)</text>
+  <text x="388" y="120" fill="#9198a1" font-size="11">Control vs context,</text>
+  <text x="388" y="136" fill="#9198a1" font-size="11">sealed holdout split</text>
+
+  <!-- Arrow 3->4 -->
+  <path d="M530 106 L547 106 M542 101 L548 106 L542 111" fill="none" stroke="#6e7681" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 4 -->
+  <rect x="552" y="58" width="150" height="96" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="564" y="78" fill="#8b949e" font-size="10" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">04 · GROUND TRUTH</text>
+  <text x="564" y="100" fill="#f0f6fc" font-size="13.5" font-weight="600">SQL Execution Diff</text>
+  <text x="564" y="120" fill="#9198a1" font-size="11">DuckDB, Postgres, BQ,</text>
+  <text x="564" y="136" fill="#9198a1" font-size="11">Snowflake, Databricks</text>
+
+  <!-- Arrow 4->5 -->
+  <path d="M706 106 L723 106 M718 101 L724 106 L718 111" fill="none" stroke="#3fb950" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 5 -->
+  <rect x="728" y="58" width="148" height="96" rx="9" fill="#122117" stroke="#2ea043" stroke-width="1.2"/>
+  <text x="740" y="78" fill="#3fb950" font-size="10" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">05 · CERTIFIED</text>
+  <text x="740" y="100" fill="#f0f6fc" font-size="13.5" font-weight="700">Ship or Block</text>
+  <text x="740" y="120" fill="#a3cfbb" font-size="11">PR Bot, HTML verdict,</text>
+  <text x="740" y="136" fill="#a3cfbb" font-size="11">Attestation, serve-mcp</text>
+</svg>

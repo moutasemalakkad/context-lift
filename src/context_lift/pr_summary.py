@@ -168,9 +168,15 @@ def _escape_cell(text: Any) -> str:
     return _escape_markdown(text).replace("|", "\\|")
 
 
+_PROSE_ARROW_RE = re.compile(r"(?<!-)\s+->\s+")
+
+
 def _escape_cell_fragment(text: str) -> str:
     """Escape a table-cell fragment without stripping boundary whitespace."""
-    raw = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    # Render rule mapping arrows cleanly instead of raw `-&gt;` while leaving
+    # HTML comment closers (`-->`) and HTML tags strictly escaped.
+    raw = _PROSE_ARROW_RE.sub(" \u2192 ", text)
+    raw = raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     raw = _AT_MENTION_RE.sub("@\u200b", raw)
     return raw.replace("|", "\\|")
 
@@ -713,11 +719,14 @@ def _normalize_rule_diffs(
                 or ""
             )
             file_val = _resolve_rule_file(plain, raw_rule, default_file=default_file)
-            default_action = (
-                "regressed"
-                if broke
-                else ("helped" if fixed else "attributed")
-            )
+            if fixed and broke:
+                default_action = f"mixed (fixed {len(fixed)}, broke {len(broke)})"
+            elif broke:
+                default_action = "regressed"
+            elif fixed:
+                default_action = "helped"
+            else:
+                default_action = "attributed"
             action_val = str(plain.get("action") or default_action)
 
             raw_tables = list(plain.get("tables") or [])
@@ -1149,17 +1158,27 @@ def build_pr_summary(
         safety_in = {}
     for key, val in _extract_safety_from_report(verdict_dict).items():
         safety_in.setdefault(key, val)
+    raw_warn_cats = safety_in.get("lint_warning_categories")
+    warn_cats: dict[str, int] = {}
+    if isinstance(raw_warn_cats, Mapping):
+        for k, v in raw_warn_cats.items():
+            if k and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                warn_cats[str(k)] = v
     normalized_safety = {
         "lint_passed": safety_in.get("lint_passed"),
         "lint_refusals": int(safety_in.get("lint_refusals", 0)),
         "lint_warnings": int(safety_in.get("lint_warnings", 0)),
+        "lint_warning_categories": warn_cats,
         "leakage_clean": safety_in.get("leakage_clean"),
         "leaked_ids": [str(x) for x in (safety_in.get("leaked_ids") or [])],
         "holdout_looks": safety_in.get("holdout_looks"),
         "gate_flagged": safety_in.get("gate_flagged"),
     }
 
-    return {
+    pareto_raw = verdict_dict.get("pareto") if isinstance(verdict_dict, Mapping) else None
+    pareto_out = dict(pareto_raw) if isinstance(pareto_raw, Mapping) and pareto_raw else None
+
+    out = {
         "title": title,
         "domain": domain,
         "verdict": normalized_verdict,
@@ -1172,6 +1191,9 @@ def build_pr_summary(
         "cost": _normalize_cost(cost),
         "rule_diffs": _normalize_rule_diffs(rule_diffs),
     }
+    if pareto_out:
+        out["pareto"] = pareto_out
+    return out
 
 
 def _render_markdown(payload: Mapping[str, Any]) -> str:
@@ -1226,9 +1248,16 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
         if lint_passed is None
         else ("PASS" if lint_passed else "REFUSED")
     )
+    warn_cats = safety.get("lint_warning_categories") or {}
+    warn_detail = ""
+    if isinstance(warn_cats, Mapping) and warn_cats:
+        ordered = sorted(warn_cats.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+        warn_detail = ": " + ", ".join(
+            f"{int(cnt)} {_escape_markdown(cat)}" for cat, cnt in ordered
+        )
     lines.append(
         f"- Context lint: {lint_status} "
-        f"({safety.get('lint_refusals', 0)} refusal(s), {safety.get('lint_warnings', 0)} warning(s))"
+        f"({safety.get('lint_refusals', 0)} refusal(s), {safety.get('lint_warnings', 0)} warning(s){warn_detail})"
     )
     leak_clean = safety.get("leakage_clean")
     if leak_clean is None:
@@ -1333,6 +1362,22 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
             )
     else:
         lines.append("Cost per correct answer not measured in this run.")
+    pareto = payload.get("pareto")
+    if isinstance(pareto, Mapping) and any(
+        pareto.get(k) is not None
+        for k in ("latency_delta_ms", "cost_delta_usd", "turns_delta", "refusal_delta")
+    ):
+        p_bits = []
+        if pareto.get("latency_delta_ms") is not None:
+            p_bits.append(f"latency delta: {float(pareto['latency_delta_ms']):+.0f} ms")
+        if pareto.get("turns_delta") is not None:
+            p_bits.append(f"turns delta: {float(pareto['turns_delta']):+.2f}")
+        if pareto.get("cost_delta_usd") is not None:
+            p_bits.append(f"cost delta: {float(pareto['cost_delta_usd']):+.4f} USD")
+        if pareto.get("refusal_delta") is not None:
+            p_bits.append(f"refusal delta: {float(pareto['refusal_delta']):+.1%}")
+        if p_bits:
+            lines.append(f"\nPareto deltas (with vs without context): {', '.join(p_bits)}.")
     lines.append("")
 
     # 6. AST-Attributed Rule Diffs
@@ -1431,6 +1476,9 @@ def format_pr_summary(
             title=str(title or base.get("title") or "Context-Lift PR Summary"),
         )
 
+    if summary is not None and isinstance(summary.get("pareto"), Mapping) and not payload.get("pareto"):
+        payload["pareto"] = dict(summary["pareto"])
+
     if norm_fmt == "json":
         return json.dumps(payload, indent=2, sort_keys=True)
     return _render_markdown(payload)
@@ -1497,6 +1545,8 @@ def load_pr_summary_inputs(
         "conflicting rule",
         "cross-domain conflict",
         "cross-domain divergence",
+        "cross-layer metric conflict",
+        "cross-layer enum conflict",
     }
     conflicts = [
         f for f in findings
@@ -1512,6 +1562,13 @@ def load_pr_summary_inputs(
             "lint_warnings",
             sum(1 for f in findings if isinstance(f, Mapping) and f.get("severity") == "WARN"),
         )
+        warn_counts: dict[str, int] = {}
+        for f in findings:
+            if isinstance(f, Mapping) and f.get("severity") == "WARN":
+                chk = str(f.get("check") or "other").strip() or "other"
+                warn_counts[chk] = warn_counts.get(chk, 0) + 1
+        if warn_counts:
+            safety_data.setdefault("lint_warning_categories", warn_counts)
     for key, val in _extract_safety_from_report(report).items():
         safety_data.setdefault(key, val)
 

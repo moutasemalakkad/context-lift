@@ -709,9 +709,10 @@ _SHARED_FILTER_COLUMNS = frozenset({
     "COMPANY_CODE", "COMPANY_ID", "ENTITY_CODE", "ENTITY_ID",
     "LEGAL_ENTITY", "LEGAL_ENTITY_ID", "LEGAL_ENTITY_CODE",
     "ORG_ID", "TENANT_ID", "CURRENCY_CODE", "CURRENCY", "CCY",
-    "FX_RATE", "USD_RATE", "EXCHANGE_RATE", "RATE_TO_USD",
+    "FX_RATE", "FX_MULT", "EXCHANGE_MULT", "USD_RATE", "EXCHANGE_RATE", "RATE_TO_USD",
     "RATE_DATE", "AS_OF_DATE",
-    "IS_DELETED", "IS_TEST", "IS_INTERNAL", "IS_INTERCOMPANY",
+    "DELETED_AT", "VOIDED_AT", "CREATED_AT", "UPDATED_AT",
+    "IS_DELETED", "IS_VOID", "IS_TEST", "IS_INTERNAL", "IS_INTERCOMPANY",
 })
 _UTILITY_TOPIC_TOKENS = frozenset({
     "fx", "forex", "exchange", "currency", "currencies", "ccy", "usd",
@@ -1169,6 +1170,7 @@ def attribute(
     per_rule_fixed: dict[str, list[str]] = {r.id: [] for r in rules}
     per_rule_introduced: dict[str, set[str]] = {r.id: set() for r in rules}
     per_rule_signals: dict[str, set[str]] = {r.id: set() for r in rules}
+    per_rule_weight: dict[str, int] = {r.id: 0 for r in rules}
     rule_by_id = {r.id: r for r in rules}
     rule_pairs_map = {r.id: _rule_pairs(r) for r in rules}
     rule_tables_map = {
@@ -1215,7 +1217,7 @@ def attribute(
             without_preds = _extract_sql_predicates(without_sql)
             new_literals = sql_literals(with_sql) - sql_literals(without_sql)
 
-            matched = False
+            flip_candidates: list[tuple[int, Rule, set[str], set[str]]] = []
             for rule in rules:
                 signals: set[str] = set()
                 r_pairs = rule_pairs_map[rule.id]
@@ -1333,13 +1335,33 @@ def attribute(
                 ):
                     continue
 
-                per_rule[rule.id].append(observation_id)
-                per_rule_introduced[rule.id] |= cand_introduced
-                per_rule_signals[rule.id] |= signals
-                matched = True
+                primary_matched = matched_pairs - r_shared_pairs
+                primary_pred_hit = pred_lit_hit_pairs - r_shared_pairs
+                if primary_pred_hit:
+                    weight = 4
+                elif primary_matched:
+                    weight = 3
+                elif phrase_lit_hit or ("rule_literal_introduced" in signals and not r_pairs):
+                    weight = 2
+                else:
+                    weight = 1
+                flip_candidates.append((weight, rule, cand_introduced, signals))
 
-            if not matched:
+            # Prefer domain/metric-specific rules over ubiquitous shared-column bystanders
+            # (`deleted_at`, `company_code`, `fx_mult`) when both match the same flip.
+            if any(w >= 2 for w, _, _, _ in flip_candidates):
+                selected = [item for item in flip_candidates if item[0] >= 2]
+            else:
+                selected = flip_candidates
+
+            if not selected:
                 unattributed.append(observation_id)
+            else:
+                for weight, rule, cand_introduced, signals in selected:
+                    per_rule[rule.id].append(observation_id)
+                    per_rule_introduced[rule.id] |= cand_introduced
+                    per_rule_signals[rule.id] |= signals
+                    per_rule_weight[rule.id] += weight
 
     def _impact_file(rule: Rule) -> str:
         line = rule.source_line if rule.source_line is not None else rule.line_no
@@ -1364,6 +1386,7 @@ def attribute(
         key=lambda i: (
             -len(i.broke),
             len(i.fixed) if i.broke else -len(i.fixed),
+            -per_rule_weight[i.rule.id],
             i.rule.line_no,
         )
     )

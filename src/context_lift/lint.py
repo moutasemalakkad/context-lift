@@ -1771,6 +1771,161 @@ def lint_with_db(
 
 
 # ---------------------------------------------------------------------------
+# Cross-Layer Conflict Radar (dbt / LookML / Ossie / Snowflake / Spec)
+# ---------------------------------------------------------------------------
+
+def _norm_metric_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
+
+
+def _norm_sql_signature(sql: str, restricted_to: str = "") -> str:
+    """Canonical whitespace/quote/case-insensitive signature for formula comparison."""
+    combined = f"{sql or ''} {restricted_to or ''}".strip().lower()
+    combined = re.sub(r"[`\"']", "", combined)
+    combined = re.sub(r"\s+", " ", combined)
+    return combined
+
+
+def lint_cross_layer(
+    layers: list[tuple[str, object]],
+    *,
+    spec=None,
+    gold_sql: list[str] | None = None,
+    db: str | None = None,
+    executor=None,
+    max_distinct: int = 200,
+) -> LintReport:
+    """Run static lint + zero-LLM Cross-Layer Conflict Radar across multiple semantic layers.
+
+    `layers` is a list of `(layer_name, SemanticModel)` pairs (from `--dbt`,
+    `--snowflake-semantic`, `--ossie`, `--lookml`). When `spec` is also passed,
+    its authored metric definitions participate in cross-layer conflict detection
+    alongside the semantic models.
+    """
+    from .semantic import semantic_model_to_spec
+
+    combined_report = LintReport()
+    if spec is not None:
+        base_rep = (
+            lint_with_db(spec, executor=executor, gold_sql=gold_sql, db=db, max_distinct=max_distinct)
+            if (db or executor is not None)
+            else lint(spec, gold_sql)
+        )
+        combined_report.findings.extend(base_rep.findings)
+        combined_report.rules_seen += base_rep.rules_seen
+        combined_report.columns_seen += base_rep.columns_seen
+        combined_report.skipped.extend(base_rep.skipped)
+
+    # Collect metric definitions and accepted_values enums across every layer.
+    # key -> list of (layer_name, display_name, raw_expr, restricted, signature)
+    metrics_by_key: dict[str, list[tuple[str, str, str, str, str]]] = {}
+    enums_by_col: dict[str, list[tuple[str, set[str]]]] = {}
+
+    if spec is not None:
+        spec_defs, _ = _collect_spec_definitions(spec)
+        for td in spec_defs:
+            mkey = _norm_metric_key(td.term_display)
+            if not mkey:
+                continue
+            sig = _norm_sql_signature(td.defn_raw)
+            metrics_by_key.setdefault(mkey, []).append(
+                ("spec", td.term_display, td.defn_raw, "", sig)
+            )
+
+    if executor is None and db:
+        from .backends_db import make_executor
+        executor = make_executor(db)
+
+    for layer_name, sem_model in layers:
+        layer_spec = semantic_model_to_spec(sem_model, label=layer_name)
+        combined_report.rules_seen += len(getattr(sem_model, "metrics", ()))
+        combined_report.columns_seen += len(getattr(sem_model, "dimensions", ()))
+
+        for met in getattr(sem_model, "metrics", ()):
+            mkey = _norm_metric_key(met.name)
+            if not mkey:
+                continue
+            sig = _norm_sql_signature(met.sql, met.restricted_to)
+            metrics_by_key.setdefault(mkey, []).append(
+                (layer_name, met.name, met.sql, met.restricted_to, sig)
+            )
+
+        for col_key, vals in (getattr(sem_model, "accepted_values", {}) or {}).items():
+            norm_col = col_key.lower().rsplit(".", 1)[-1] if "." in col_key else col_key.lower()
+            val_set = {str(v).strip() for v in vals if str(v).strip()}
+            if val_set:
+                enums_by_col.setdefault(norm_col, []).append((layer_name, val_set))
+
+        if executor is not None:
+            db_findings, db_skipped = validate_literals_against_db(
+                layer_spec, executor, max_distinct=max_distinct
+            )
+            combined_report.findings.extend(db_findings)
+            for s in db_skipped:
+                if s not in combined_report.skipped:
+                    combined_report.skipped.append(s)
+
+    # Detect metric formula / filter contradictions across layers (zero LLM calls).
+    for mkey, entries in sorted(metrics_by_key.items()):
+        by_layer: dict[str, tuple[str, str, str, str]] = {}
+        for lname, dname, expr, filt, sig in entries:
+            by_layer.setdefault(lname, (dname, expr, filt, sig))
+        if len(by_layer) < 2:
+            continue
+        sigs = {info[3] for info in by_layer.values() if info[3]}
+        if len(sigs) > 1:
+            layer_list = sorted(by_layer)
+            summary_parts = []
+            for lname in layer_list:
+                dname, expr, filt, _ = by_layer[lname]
+                shown = expr + (f" [filter: {filt}]" if filt else "")
+                summary_parts.append(f'{lname}: "{shown}"')
+            display = by_layer[layer_list[0]][0]
+            combined_report.findings.append(Finding(
+                check="cross-layer metric conflict",
+                severity=REFUSE,
+                where=f"{display} ({' vs '.join(layer_list)})",
+                detail=(
+                    f"semantic layers define '{display}' differently "
+                    f"({'; '.join(summary_parts)}). Reconcile the metric before "
+                    "shipping context to an agent."
+                ),
+                basis=(
+                    "contradictory metric definitions across semantic layers "
+                    "cause silent numerator/filter drift in generated SQL "
+                    "(zero-LLM Cross-Layer Conflict Radar)"
+                ),
+            ))
+
+    # Detect accepted_values / enum contradictions across layers.
+    for col_name, entries in sorted(enums_by_col.items()):
+        by_layer_vals: dict[str, set[str]] = {}
+        for lname, vset in entries:
+            by_layer_vals.setdefault(lname, set()).update(vset)
+        if len(by_layer_vals) < 2:
+            continue
+        unique_sets = {frozenset(vs) for vs in by_layer_vals.values()}
+        if len(unique_sets) > 1:
+            layer_list = sorted(by_layer_vals)
+            parts = [f"{ln}: {sorted(by_layer_vals[ln])}" for ln in layer_list]
+            combined_report.findings.append(Finding(
+                check="cross-layer enum conflict",
+                severity=REFUSE,
+                where=f"{col_name} ({' vs '.join(layer_list)})",
+                detail=(
+                    f"allowed enum values for column '{col_name}' disagree across "
+                    f"layers ({'; '.join(parts)})."
+                ),
+                basis=(
+                    "divergent enum definitions across semantic layers produce "
+                    "0-row filter mismatches when an agent cites the stale layer"
+                ),
+            ))
+
+    return combined_report
+
+
+# ---------------------------------------------------------------------------
 # Free offline linter (strict 2-parameter signature)
 # ---------------------------------------------------------------------------
 

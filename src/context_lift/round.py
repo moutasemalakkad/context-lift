@@ -637,6 +637,7 @@ def _score(executor, rows: list[tuple], gold_cache: dict,
            arm_id: str | None = None) -> EvalReport:
     error_classes: dict[str, str] = {}
     error_details: dict[str, str] = {}
+    telemetry: dict[str, dict] = {}
     if answers is not None and arm_id is not None:
         for row in rows:
             sid = row[0]
@@ -647,11 +648,24 @@ def _score(executor, rows: list[tuple], gold_cache: dict,
             note = ans.get("note")
             if note:
                 error_details[sid] = str(note)
+            if any(
+                ans.get(k) not in (None, False, 0, "", [])
+                for k in ("turns", "tool_calls", "clarification_asked", "cost_usd", "matched_example")
+            ) or str(err or "").strip().upper() == REFUSED:
+                telemetry[sid] = {
+                    "turns": ans.get("turns", 0),
+                    "tool_calls": ans.get("tool_calls") or [],
+                    "clarification_asked": bool(ans.get("clarification_asked", False)),
+                    "cost_usd": ans.get("cost_usd"),
+                    "matched_example": ans.get("matched_example"),
+                    "refused": str(err or "").strip().upper() == REFUSED,
+                }
     return evaluate(
         executor, rows, gold_cache=gold_cache,
         extra_columns=extra_columns,
         error_classes=error_classes or None,
         error_details=error_details or None,
+        telemetry=telemetry or None,
     )
 
 

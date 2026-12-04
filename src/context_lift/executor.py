@@ -53,6 +53,8 @@ class ExecResult:
     truncated: bool = False
     columns: tuple[str, ...] = ()
     positional_rows: tuple[tuple[Any, ...], ...] | None = None
+    bytes_billed: int | None = None
+    cost_usd: float | None = None
 
     @property
     def ok(self) -> bool:
@@ -114,6 +116,7 @@ _FORBIDDEN_COMMAND_KEYWORDS = frozenset({
     "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "REINDEX", "ANALYZE",
     "EXPLAIN", "ABORT", "ASSERT", "RAISE", "TRANSACTION", "START", "FORCE",
     "COMMENT", "RENAME", "LOCK", "UNLOCK", "CLUSTER", "REFRESH",
+    "PUT", "REMOVE", "OPTIMIZE", "MSCK",
 })
 
 # Backward-compatible compiled pattern of forbidden command keywords (retained
@@ -169,6 +172,14 @@ _ENGINE_METADATA_EXACT = frozenset({
     "sqlite_attach", "postgres_attach", "mysql_attach",
     "sqlite_query", "postgres_query", "mysql_query",
     "load_aws_credentials", "which_secret", "load_extension",
+    # Postgres filesystem, large-object, dblink, and admin session controls.
+    "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_stat_file",
+    "lo_import", "lo_export", "lo_get", "lo_put",
+    "dblink", "dblink_exec", "dblink_connect", "dblink_connect_u",
+    "pg_terminate_backend", "pg_cancel_backend", "set_config",
+    "pg_reload_conf", "pg_rotate_logfile", "pg_copy_logical_replication_slot",
+    # Databricks / cloud external AI and HTTP exfiltration functions.
+    "ai_query", "ai_generate_text", "ai_classify", "ai_extract", "http_request",
 })
 
 
@@ -1014,10 +1025,13 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
             if (
                 fn_lower in _ENGINE_METADATA_EXACT
                 or fn_lower.startswith("duckdb_")
+                or fn_lower.startswith("system$")
                 or fn_lower.endswith("_attach")
                 or fn_lower.startswith("http_")
             ):
                 return f"rejected: blocked engine or network function ({fn_lower})"
+            if len(parts) >= 2 and parts[-2].lower() == "cortex":
+                return f"rejected: remote model function ({'.'.join(parts)})"
             if fn_lower.startswith("pragma_"):
                 if d == "duckdb" or fn_lower != "pragma_table_info":
                     return f"rejected: blocked engine or network function ({fn_lower})"
@@ -2123,6 +2137,7 @@ class BigQueryExecutor:
         use_query_cache: bool = True,
         refuse_on_dry_run: bool = True,
         max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
+        db_role: str | None = None,
     ):
         if max_result_bytes is not None and max_result_bytes <= 0:
             raise ValueError("max_result_bytes must be positive")
@@ -2136,6 +2151,7 @@ class BigQueryExecutor:
         self.timeout_seconds = timeout_seconds
         self.use_query_cache = use_query_cache
         self.max_result_bytes = max_result_bytes
+        self.db_role = db_role.strip() if isinstance(db_role, str) and db_role.strip() else None
         # what the executed jobs reported; the CLI writes this into the run
         # manifest as telemetry. elapsed_seconds is wall-clock time from the
         # first call to the end of the last one, dry-runs included: the time
@@ -2397,5 +2413,494 @@ class BigQueryExecutor:
         with self._lock:
             self.usage["queries"] += 1
             self.usage["bytes_processed"] += int(job.total_bytes_processed or 0)
-            self.usage["bytes_billed"] += int(job.total_bytes_billed or 0)
+            billed = int(job.total_bytes_billed or 0)
+            self.usage["bytes_billed"] += billed
+        if billed:
+            return ExecResult(
+                rows=bounded.rows,
+                error=bounded.error,
+                truncated=bounded.truncated,
+                columns=bounded.columns,
+                positional_rows=bounded.positional_rows,
+                bytes_billed=billed,
+                cost_usd=round(bigquery_usd(billed), 8),
+            )
         return bounded
+
+
+# ---------------------------------------------------------------------------
+# Enterprise warehouse executors: Postgres, Snowflake, Databricks
+# All three are lazy-imported behind optional extras so the core stays stdlib.
+# ---------------------------------------------------------------------------
+
+_SAFE_ROLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$.@-]{0,127}$")
+
+
+def _validate_sql_role(role: str) -> str:
+    """Validate an explicit caller role / identity identifier before SQL/session use."""
+    cleaned = str(role or "").strip()
+    if not cleaned or not _SAFE_ROLE_RE.match(cleaned):
+        raise ValueError(
+            f"invalid --db-role {role!r}: role must match [A-Za-z_][A-Za-z0-9_$.@-]*"
+        )
+    return cleaned
+
+
+def _iter_dbapi_cursor(cursor: Any, batch_size: int = 512) -> Iterator[tuple[Any, ...]]:
+    """Stream tuple rows from any DB-API 2.0 cursor without loading unbounded memory."""
+    fetchmany = getattr(cursor, "fetchmany", None)
+    if callable(fetchmany):
+        while True:
+            batch = fetchmany(batch_size)
+            if not batch:
+                break
+            for row in batch:
+                yield tuple(row)
+        return
+    fetchall = getattr(cursor, "fetchall", None)
+    if callable(fetchall):
+        for row in fetchall():
+            yield tuple(row)
+        return
+    for row in cursor:
+        yield tuple(row)
+
+
+def _cursor_bytes_metadata(cursor: Any) -> tuple[int | None, float | None]:
+    """Read optional bytes_billed / cost_usd telemetry when exposed by a warehouse cursor."""
+    bytes_val: int | None = None
+    cost_val: float | None = None
+    for attr in ("bytes_scanned", "bytes_billed", "total_bytes_billed"):
+        raw = getattr(cursor, attr, None)
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                parsed = int(raw)
+                if parsed >= 0:
+                    bytes_val = parsed
+                    break
+            except (TypeError, ValueError):
+                pass
+    raw_cost = getattr(cursor, "cost_usd", None)
+    if raw_cost is not None and not isinstance(raw_cost, bool):
+        try:
+            parsed_cost = float(raw_cost)
+            if parsed_cost >= 0.0:
+                cost_val = parsed_cost
+        except (TypeError, ValueError):
+            pass
+    return bytes_val, cost_val
+
+
+def _with_usage_metadata(
+    result: ExecResult,
+    bytes_billed: int | None,
+    cost_usd: float | None,
+) -> ExecResult:
+    if bytes_billed is None and cost_usd is None:
+        return result
+    return ExecResult(
+        rows=result.rows,
+        error=result.error,
+        truncated=result.truncated,
+        columns=result.columns,
+        positional_rows=result.positional_rows,
+        bytes_billed=bytes_billed,
+        cost_usd=cost_usd,
+    )
+
+
+def _load_psycopg():
+    """Import psycopg only when PostgresExecutor is instantiated."""
+    import psycopg
+
+    return psycopg
+
+
+class PostgresExecutor:
+    """Fail-closed read-only executor over PostgreSQL (behind `[postgres]`).
+
+    Enforces three layers of protection on untrusted model SQL:
+    1. Structural SQL read-only lexer (`read_only_violation(..., dialect="postgres")`),
+       blocking writes, DDL/DCL, multi-statements, and pg_read_file/dblink/admin calls.
+    2. Engine-level read-only session lockdown (`SET SESSION CHARACTERISTICS AS
+       TRANSACTION READ ONLY`) plus `SET statement_timeout = <ms>` on every connection.
+    3. Explicit caller-identity / RLS role via `SET ROLE "<role>"` when `--db-role`
+       or URI `?role=...` is supplied, so row-level security policies run under the
+       intended business role rather than a superuser.
+    """
+
+    kind = "postgres"
+    dialect = "postgres"
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        row_cap: int | None = DEFAULT_ROW_CAP,
+        timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
+        max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
+        db_role: str | None = None,
+        connect_fn: Any = None,
+    ):
+        if max_result_bytes is not None and max_result_bytes <= 0:
+            raise ValueError("max_result_bytes must be positive")
+        parsed = urllib.parse.urlparse(dsn)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        uri_role = (query.get("role") or [None])[0]
+        raw_role = db_role if db_role is not None else uri_role
+        self.db_role = _validate_sql_role(raw_role) if raw_role else None
+        # Strip non-libpq `role` query parameter before passing DSN to psycopg.
+        if "role" in query:
+            clean_query = {k: v for k, v in query.items() if k != "role"}
+            dsn = urllib.parse.urlunparse(
+                parsed._replace(query=urllib.parse.urlencode(clean_query, doseq=True))
+            )
+        self.dsn = dsn
+        self.row_cap = row_cap
+        self.timeout_seconds = timeout_seconds
+        self.max_result_bytes = max_result_bytes
+        self._connect_fn = connect_fn
+        if self._connect_fn is None:
+            self._driver = _load_psycopg()
+        else:
+            self._driver = None
+        self._lock = threading.Lock()
+        self.usage: dict[str, Any] = {
+            "queries": 0,
+            "bytes_billed": 0,
+            "elapsed_seconds": 0.0,
+        }
+
+    def _open_connection(self):
+        if self._connect_fn is not None:
+            return self._connect_fn(self.dsn)
+        return self._driver.connect(self.dsn)
+
+    def _configure_session(self, conn: Any) -> None:
+        cur = conn.cursor()
+        try:
+            cur.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            if self.timeout_seconds is not None and self.timeout_seconds > 0:
+                ms = max(1, int(self.timeout_seconds * 1000))
+                cur.execute(f"SET statement_timeout = {ms}")
+            if self.db_role:
+                quoted = '"' + self.db_role.replace('"', '""') + '"'
+                cur.execute(f"SET ROLE {quoted}")
+        finally:
+            try:
+                cur.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def execute(self, sql: str) -> ExecResult:
+        reason = read_only_violation(sql, dialect="postgres")
+        if reason:
+            return ExecResult(error=reason)
+        started = time.monotonic()
+        conn = None
+        cur = None
+        try:
+            conn = self._open_connection()
+            self._configure_session(conn)
+            cur = conn.cursor()
+            cur.execute(sql)
+            columns = tuple(col[0] for col in (cur.description or ()))
+            bounded = _collect_bounded_positional_rows(
+                columns,
+                _iter_dbapi_cursor(cur),
+                self.row_cap,
+                self.max_result_bytes,
+            )
+            bytes_billed, cost_usd = _cursor_bytes_metadata(cur)
+            result = _with_usage_metadata(bounded, bytes_billed, cost_usd)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if "statement timeout" in msg.lower() or isinstance(exc, TimeoutError):
+                bound = f"{self.timeout_seconds:g}s" if self.timeout_seconds is not None else "limit"
+                return ExecResult(error=f"timeout: exceeded {bound}")
+            return ExecResult(error=f"{type(exc).__name__}: {exc}")
+        finally:
+            for obj in (cur, conn):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            with self._lock:
+                self.usage["elapsed_seconds"] = round(
+                    self.usage["elapsed_seconds"] + (time.monotonic() - started), 3
+                )
+        with self._lock:
+            self.usage["queries"] += 1
+            if result.bytes_billed:
+                self.usage["bytes_billed"] += result.bytes_billed
+        return result
+
+
+def _load_snowflake():
+    """Import snowflake.connector only when SnowflakeExecutor is instantiated."""
+    import snowflake.connector
+
+    return snowflake.connector
+
+
+def parse_snowflake_uri(uri: str) -> dict[str, Any]:
+    """Parse `snowflake://[user[:pass]@]account[/database[/schema]][?warehouse=...&role=...]`."""
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme.lower() != "snowflake":
+        raise ValueError(f"expected snowflake:// URI, got {uri!r}")
+    account = (parsed.hostname or "").strip()
+    if not account:
+        raise ValueError(f"bad Snowflake URI {uri!r}: missing account host")
+    parts = [urllib.parse.unquote(p) for p in parsed.path.strip("/").split("/") if p]
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    params: dict[str, Any] = {"account": account}
+    if parsed.username:
+        params["user"] = urllib.parse.unquote(parsed.username)
+    if parsed.password:
+        params["password"] = urllib.parse.unquote(parsed.password)
+    if len(parts) >= 1:
+        params["database"] = parts[0]
+    if len(parts) >= 2:
+        params["schema"] = parts[1]
+    for key in ("warehouse", "role", "authenticator"):
+        if key in query and query[key]:
+            params[key] = query[key][0]
+    return params
+
+
+class SnowflakeExecutor:
+    """Fail-closed read-only executor over Snowflake (behind `[snowflake]`).
+
+    Enforces structural read-only SQL checks (including blocking `SYSTEM$*`,
+    `SNOWFLAKE.CORTEX.*`, `PUT`/`REMOVE`, and multi-statement queries), session
+    statement timeout, explicit RLS/masking role (`role=` URI param or `--db-role`),
+    row caps, and byte limits.
+    """
+
+    kind = "snowflake"
+    dialect = "snowflake"
+
+    def __init__(
+        self,
+        uri: str,
+        *,
+        row_cap: int | None = DEFAULT_ROW_CAP,
+        timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
+        max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
+        db_role: str | None = None,
+        connect_fn: Any = None,
+    ):
+        if max_result_bytes is not None and max_result_bytes <= 0:
+            raise ValueError("max_result_bytes must be positive")
+        self.uri = uri
+        self.params = parse_snowflake_uri(uri)
+        raw_role = db_role if db_role is not None else self.params.get("role")
+        if raw_role:
+            self.db_role: str | None = _validate_sql_role(raw_role)
+            self.params["role"] = self.db_role
+        else:
+            self.db_role = None
+        self.row_cap = row_cap
+        self.timeout_seconds = timeout_seconds
+        self.max_result_bytes = max_result_bytes
+        self._connect_fn = connect_fn
+        if self._connect_fn is None:
+            self._driver = _load_snowflake()
+        else:
+            self._driver = None
+        self._lock = threading.Lock()
+        self.usage: dict[str, Any] = {
+            "queries": 0,
+            "bytes_billed": 0,
+            "elapsed_seconds": 0.0,
+        }
+
+    def _open_connection(self):
+        import os
+
+        kwargs = dict(self.params)
+        if "user" not in kwargs and os.environ.get("SNOWFLAKE_USER"):
+            kwargs["user"] = os.environ["SNOWFLAKE_USER"]
+        if "password" not in kwargs and os.environ.get("SNOWFLAKE_PASSWORD"):
+            kwargs["password"] = os.environ["SNOWFLAKE_PASSWORD"]
+        if self._connect_fn is not None:
+            return self._connect_fn(**kwargs)
+        return self._driver.connect(**kwargs)
+
+    def execute(self, sql: str) -> ExecResult:
+        reason = read_only_violation(sql, dialect="snowflake")
+        if reason:
+            return ExecResult(error=reason)
+        started = time.monotonic()
+        conn = None
+        cur = None
+        try:
+            conn = self._open_connection()
+            cur = conn.cursor()
+            if self.timeout_seconds is not None and self.timeout_seconds > 0:
+                secs = max(1, int(self.timeout_seconds))
+                cur.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {secs}")
+            cur.execute(sql)
+            columns = tuple(col[0] for col in (cur.description or ()))
+            bounded = _collect_bounded_positional_rows(
+                columns,
+                _iter_dbapi_cursor(cur),
+                self.row_cap,
+                self.max_result_bytes,
+            )
+            bytes_billed, cost_usd = _cursor_bytes_metadata(cur)
+            result = _with_usage_metadata(bounded, bytes_billed, cost_usd)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if "timeout" in msg.lower() or "canceled" in msg.lower() or isinstance(exc, TimeoutError):
+                bound = f"{self.timeout_seconds:g}s" if self.timeout_seconds is not None else "limit"
+                return ExecResult(error=f"timeout: exceeded {bound}")
+            return ExecResult(error=f"{type(exc).__name__}: {exc}")
+        finally:
+            for obj in (cur, conn):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            with self._lock:
+                self.usage["elapsed_seconds"] = round(
+                    self.usage["elapsed_seconds"] + (time.monotonic() - started), 3
+                )
+        with self._lock:
+            self.usage["queries"] += 1
+            if result.bytes_billed:
+                self.usage["bytes_billed"] += result.bytes_billed
+        return result
+
+
+def _load_databricks():
+    """Import databricks.sql only when DatabricksExecutor is instantiated."""
+    from databricks import sql as databricks_sql
+
+    return databricks_sql
+
+
+def parse_databricks_uri(uri: str) -> dict[str, Any]:
+    """Parse `databricks://[token@]host[/http_path][?http_path=...&catalog=...&schema=...&role=...]`."""
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme.lower() != "databricks":
+        raise ValueError(f"expected databricks:// URI, got {uri!r}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError(f"bad Databricks URI {uri!r}: missing server hostname")
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    http_path = (query.get("http_path") or [None])[0]
+    if not http_path and parsed.path and parsed.path != "/":
+        http_path = parsed.path
+    params: dict[str, Any] = {"server_hostname": host}
+    if http_path:
+        params["http_path"] = http_path
+    token = parsed.password or parsed.username
+    if token:
+        params["access_token"] = urllib.parse.unquote(token)
+    for key in ("catalog", "schema", "role"):
+        if key in query and query[key]:
+            params[key] = query[key][0]
+    return params
+
+
+class DatabricksExecutor:
+    """Fail-closed read-only executor over Databricks SQL (behind `[databricks]`).
+
+    Supports caller identity / personal access token (`DATABRICKS_TOKEN` or URI)
+    and optional `catalog`, `schema`, and `role` parameters while enforcing the
+    shared structural read-only SQL rail, row caps, and result-byte bounds.
+    """
+
+    kind = "databricks"
+    dialect = "databricks"
+
+    def __init__(
+        self,
+        uri: str,
+        *,
+        row_cap: int | None = DEFAULT_ROW_CAP,
+        timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
+        max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
+        db_role: str | None = None,
+        connect_fn: Any = None,
+    ):
+        if max_result_bytes is not None and max_result_bytes <= 0:
+            raise ValueError("max_result_bytes must be positive")
+        self.uri = uri
+        self.params = parse_databricks_uri(uri)
+        raw_role = db_role if db_role is not None else self.params.pop("role", None)
+        self.db_role = _validate_sql_role(raw_role) if raw_role else None
+        self.row_cap = row_cap
+        self.timeout_seconds = timeout_seconds
+        self.max_result_bytes = max_result_bytes
+        self._connect_fn = connect_fn
+        if self._connect_fn is None:
+            self._driver = _load_databricks()
+        else:
+            self._driver = None
+        self._lock = threading.Lock()
+        self.usage: dict[str, Any] = {
+            "queries": 0,
+            "bytes_billed": 0,
+            "elapsed_seconds": 0.0,
+        }
+
+    def _open_connection(self):
+        import os
+
+        kwargs = dict(self.params)
+        if "access_token" not in kwargs and os.environ.get("DATABRICKS_TOKEN"):
+            kwargs["access_token"] = os.environ["DATABRICKS_TOKEN"]
+        if self.db_role:
+            headers = dict(kwargs.get("http_headers") or {})
+            headers["X-ContextLift-Caller-Role"] = self.db_role
+            kwargs["http_headers"] = list(headers.items())
+        if self._connect_fn is not None:
+            return self._connect_fn(**kwargs)
+        return self._driver.connect(**kwargs)
+
+    def execute(self, sql: str) -> ExecResult:
+        reason = read_only_violation(sql, dialect="databricks")
+        if reason:
+            return ExecResult(error=reason)
+        started = time.monotonic()
+        conn = None
+        cur = None
+        try:
+            conn = self._open_connection()
+            cur = conn.cursor()
+            cur.execute(sql)
+            columns = tuple(col[0] for col in (cur.description or ()))
+            bounded = _collect_bounded_positional_rows(
+                columns,
+                _iter_dbapi_cursor(cur),
+                self.row_cap,
+                self.max_result_bytes,
+            )
+            bytes_billed, cost_usd = _cursor_bytes_metadata(cur)
+            result = _with_usage_metadata(bounded, bytes_billed, cost_usd)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if "timeout" in msg.lower() or isinstance(exc, TimeoutError):
+                bound = f"{self.timeout_seconds:g}s" if self.timeout_seconds is not None else "limit"
+                return ExecResult(error=f"timeout: exceeded {bound}")
+            return ExecResult(error=f"{type(exc).__name__}: {exc}")
+        finally:
+            for obj in (cur, conn):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            with self._lock:
+                self.usage["elapsed_seconds"] = round(
+                    self.usage["elapsed_seconds"] + (time.monotonic() - started), 3
+                )
+        with self._lock:
+            self.usage["queries"] += 1
+            if result.bytes_billed:
+                self.usage["bytes_billed"] += result.bytes_billed
+        return result

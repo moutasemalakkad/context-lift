@@ -1,0 +1,66 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.moutasemalakkad/contextlift",
+  "description": "Certified read-only business context MCP server backed by contextlift specs and cryptographic evaluation attestations.",
+  "repository": {
+    "url": "https://github.com/moutasemalakkad/context-lift",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "contextlift",
+      "version": "0.3.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeHint": "uvx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve-mcp"
+        },
+        {
+          "type": "named",
+          "name": "--spec",
+          "description": "Path to the verified contextlift spec directory.",
+          "isRequired": true,
+          "default": "spec/"
+        },
+        {
+          "type": "named",
+          "name": "--attestation",
+          "description": "Optional path to attestation.json verifying the served spec.",
+          "isRequired": false
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "search_schema",
+      "description": "Search verified table and column descriptions in the certified spec."
+    },
+    {
+      "name": "get_metric",
+      "description": "Look up a governed business term or metric definition."
+    },
+    {
+      "name": "get_join_path",
+      "description": "Retrieve documented join keys and relationships involving a table."
+    },
+    {
+      "name": "list_rules",
+      "description": "List verified SQL generation and business-logic rules."
+    },
+    {
+      "name": "lookup_verified_example",
+      "description": "Find top-matching curated worked SQL examples (holdout-isolated)."
+    },
+    {
+      "name": "get_attestation_status",
+      "description": "Return SHA-256 verification, signature, and policy gate status for the served context."
+    }
+  ]
+}

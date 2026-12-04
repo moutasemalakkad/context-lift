@@ -1,0 +1,235 @@
+name: "Context-Lift Context CI"
+description: "Lint business context across Markdown, dbt, Snowflake, Ossie, and LookML; gate SQL accuracy on sealed holdouts; post one PR summary comment."
+author: "Moutasem Akkad"
+branding:
+  icon: "check-circle"
+  color: "green"
+
+inputs:
+  spec-dir:
+    description: "Path to the context spec directory (rules/, schema/, vocabulary/)."
+    required: false
+    default: "spec/"
+  domain:
+    description: "Optional domain name for multi-domain spec repositories."
+    required: false
+    default: ""
+  dbt-dir:
+    description: "Optional path to a dbt project directory or target/manifest.json for Cross-Layer Conflict Radar."
+    required: false
+    default: ""
+  snowflake-semantic:
+    description: "Optional path to a Snowflake Semantic View YAML or JSON file."
+    required: false
+    default: ""
+  ossie-dir:
+    description: "Optional path to an Apache Ossie directory or YAML file."
+    required: false
+    default: ""
+  lookml-dir:
+    description: "Optional path to a LookML repository directory."
+    required: false
+    default: ""
+  db-path:
+    description: "Optional database path or URI (SQLite, DuckDB, postgres://, snowflake://, databricks://, bq://)."
+    required: false
+    default: ""
+  db-role:
+    description: "Optional read-only database role for row-level security enforcement."
+    required: false
+    default: ""
+  golds-csv:
+    description: "Optional gold answer-key CSV path for `gate`, `lint --golds`, or `round`."
+    required: false
+    default: ""
+  predictions-control:
+    description: "Optional offline baseline predictions CSV for `contextlift round`."
+    required: false
+    default: ""
+  predictions-treatment:
+    description: "Optional offline candidate predictions CSV for `contextlift round`."
+    required: false
+    default: ""
+  strict-report:
+    description: "Optional precomputed strict ablate/round JSON report."
+    required: false
+    default: ""
+  tolerate-report:
+    description: "Optional precomputed `--extra-columns tolerate` JSON report."
+    required: false
+    default: ""
+  attribution-report:
+    description: "Optional precomputed `contextlift attribute --json` report."
+    required: false
+    default: ""
+  attestation-out:
+    description: "Optional output path for signed/hash-chained attestation.json."
+    required: false
+    default: ".contextlift-ci/attestation.json"
+  otel-out:
+    description: "Optional output path for OpenTelemetry OTLP JSON export."
+    required: false
+    default: ""
+  extras:
+    description: "Optional pip extras to install (e.g. duckdb,yaml or postgres,yaml)."
+    required: false
+    default: "duckdb,yaml"
+  version:
+    description: "Optional contextlift package version to install from PyPI (empty installs latest)."
+    required: false
+    default: ""
+  post-comment:
+    description: "Post or update one idempotent pull-request summary comment (requires pull-requests: write)."
+    required: false
+    default: "true"
+  fail-on-refusal:
+    description: "Fail the workflow step when lint records hard refusals or round policy fails."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token for posting or updating the pull-request comment."
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  lint-json:
+    description: "Path to the saved contextlift lint JSON output."
+    value: ".contextlift-ci/lint.json"
+  pr-summary-md:
+    description: "Path to the rendered Markdown PR summary comment."
+    value: ".contextlift-ci/pr_summary.md"
+  attestation-json:
+    description: "Path to the generated attestation.json if a round executed."
+    value: "${{ inputs.attestation-out }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install contextlift
+      shell: bash
+      env:
+        CL_EXTRAS: ${{ inputs.extras }}
+        CL_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        pkg="contextlift"
+        if [ -n "$CL_EXTRAS" ]; then
+          pkg="contextlift[$CL_EXTRAS]"
+        fi
+        if [ -n "$CL_VERSION" ]; then
+          pkg="${pkg}==${CL_VERSION}"
+        fi
+        python3 -m pip install --quiet "$pkg"
+
+    - name: Run Context-Lift lint, gate, and evaluation
+      id: run_ci
+      shell: bash
+      env:
+        SPEC_DIR: ${{ inputs.spec-dir }}
+        DOMAIN: ${{ inputs.domain }}
+        DBT_DIR: ${{ inputs.dbt-dir }}
+        SF_SEMANTIC: ${{ inputs.snowflake-semantic }}
+        OSSIE_DIR: ${{ inputs.ossie-dir }}
+        LOOKML_DIR: ${{ inputs.lookml-dir }}
+        DB_PATH: ${{ inputs.db-path }}
+        DB_ROLE: ${{ inputs.db-role }}
+        GOLDS_CSV: ${{ inputs.golds-csv }}
+        PRED_CTRL: ${{ inputs.predictions-control }}
+        PRED_TREAT: ${{ inputs.predictions-treatment }}
+        STRICT_REPORT: ${{ inputs.strict-report }}
+        TOLERATE_REPORT: ${{ inputs.tolerate-report }}
+        ATTR_REPORT: ${{ inputs.attribution-report }}
+        ATTEST_OUT: ${{ inputs.attestation-out }}
+        OTEL_OUT: ${{ inputs.otel-out }}
+        FAIL_ON_REFUSAL: ${{ inputs.fail-on-refusal }}
+      run: |
+        set -euo pipefail
+        mkdir -p .contextlift-ci
+        FAILED=0
+
+        LINT_ARGS=(lint --json)
+        [ -n "$SPEC_DIR" ] && [ -e "$SPEC_DIR" ] && LINT_ARGS+=(--spec "$SPEC_DIR")
+        [ -n "$DOMAIN" ] && LINT_ARGS+=(--domain "$DOMAIN")
+        [ -n "$DBT_DIR" ] && LINT_ARGS+=(--dbt "$DBT_DIR")
+        [ -n "$SF_SEMANTIC" ] && LINT_ARGS+=(--snowflake-semantic "$SF_SEMANTIC")
+        [ -n "$OSSIE_DIR" ] && LINT_ARGS+=(--ossie "$OSSIE_DIR")
+        [ -n "$LOOKML_DIR" ] && LINT_ARGS+=(--lookml "$LOOKML_DIR")
+        [ -n "$DB_PATH" ] && LINT_ARGS+=(--db "$DB_PATH")
+        [ -n "$DB_ROLE" ] && LINT_ARGS+=(--db-role "$DB_ROLE")
+        [ -n "$GOLDS_CSV" ] && LINT_ARGS+=(--golds "$GOLDS_CSV")
+
+        set +e
+        contextlift "${LINT_ARGS[@]}" > .contextlift-ci/lint.json
+        LINT_RC=$?
+        set -e
+        if [ "$LINT_RC" -ne 0 ]; then
+          FAILED=1
+        fi
+
+        if [ -n "$DB_PATH" ] && [ -n "$GOLDS_CSV" ]; then
+          GATE_ARGS=(gate --db "$DB_PATH" --golds "$GOLDS_CSV" --timeout 60 --json)
+          [ -n "$DB_ROLE" ] && GATE_ARGS+=(--db-role "$DB_ROLE")
+          set +e
+          contextlift "${GATE_ARGS[@]}" > .contextlift-ci/gate.json
+          set -e
+        fi
+
+        REPORT_FILE="$STRICT_REPORT"
+        if [ -z "$REPORT_FILE" ] && [ -n "$DB_PATH" ] && [ -n "$GOLDS_CSV" ] && [ -n "$PRED_CTRL" ] && [ -n "$PRED_TREAT" ]; then
+          ROUND_ARGS=(--workspace .contextlift-ci/ws round --db "$DB_PATH" --spec "$SPEC_DIR" --golds "$GOLDS_CSV" --predictions-control "$PRED_CTRL" --predictions-treatment "$PRED_TREAT" --yes --budget 1 --out .contextlift-ci/round.json)
+          [ -n "$DB_ROLE" ] && ROUND_ARGS+=(--db-role "$DB_ROLE")
+          [ -n "$ATTEST_OUT" ] && ROUND_ARGS+=(--attestation-out "$ATTEST_OUT")
+          [ -n "$OTEL_OUT" ] && ROUND_ARGS+=(--otel-out "$OTEL_OUT")
+          set +e
+          contextlift "${ROUND_ARGS[@]}"
+          ROUND_RC=$?
+          set -e
+          if [ "$ROUND_RC" -ne 0 ]; then
+            FAILED=1
+          fi
+          if [ -f .contextlift-ci/round.json ]; then
+            REPORT_FILE=".contextlift-ci/round.json"
+          fi
+        fi
+
+        PR_ARGS=(pr-summary --lint .contextlift-ci/lint.json --format markdown)
+        [ -n "$DOMAIN" ] && PR_ARGS+=(--domain "$DOMAIN")
+        [ -n "$REPORT_FILE" ] && [ -f "$REPORT_FILE" ] && PR_ARGS+=(--report "$REPORT_FILE")
+        [ -n "$TOLERATE_REPORT" ] && [ -f "$TOLERATE_REPORT" ] && PR_ARGS+=(--tolerate-report "$TOLERATE_REPORT")
+        [ -n "$ATTR_REPORT" ] && [ -f "$ATTR_REPORT" ] && PR_ARGS+=(--attribution "$ATTR_REPORT")
+        [ -f .contextlift-ci/gate.json ] && PR_ARGS+=(--safety .contextlift-ci/gate.json)
+        contextlift "${PR_ARGS[@]}" > .contextlift-ci/pr_summary.md
+
+        echo "failed=${FAILED}" >> "$GITHUB_OUTPUT"
+        cat .contextlift-ci/pr_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Post or update PR comment
+      if: ${{ inputs.post-comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        EXISTING_ID=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+          --jq '.[] | select(.body | contains("<!-- contextlift-pr-summary -->")) | .id' | head -n 1 || true)
+        if [ -n "$EXISTING_ID" ]; then
+          gh api --method PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+            -F "body=@.contextlift-ci/pr_summary.md" > /dev/null
+        else
+          gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            -F "body=@.contextlift-ci/pr_summary.md" > /dev/null
+        fi
+
+    - name: Enforce gate policy
+      if: ${{ inputs.fail-on-refusal == 'true' && steps.run_ci.outputs.failed == '1' }}
+      shell: bash
+      run: |
+        echo "Context-Lift gate recorded lint refusal(s) or policy violation(s). See PR summary above." >&2
+        exit 1

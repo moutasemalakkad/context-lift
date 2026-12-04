@@ -544,13 +544,23 @@ def _cmd_arms(args: argparse.Namespace) -> int:
 
 
 def _cmd_semantic(args: argparse.Namespace) -> int:
-    if args.ossie:
+    if getattr(args, "dbt", None):
+        from ..semantic import read_dbt
+        model = read_dbt(args.dbt)
+    elif getattr(args, "snowflake_semantic", None):
+        from ..semantic import read_snowflake_semantic
+        model = read_snowflake_semantic(args.snowflake_semantic)
+    elif args.ossie:
         from ..ossie import read_ossie
         model = read_ossie(args.ossie, args.allow_untested_version)
     else:
         from ..semantic import read_lookml
         model = read_lookml(args.lookml)
     print(model.summary())
+    if model.accepted_values:
+        print(f"  {len(model.accepted_values)} column(s) carry accepted_values enum contracts")
+    if model.verified_queries:
+        print(f"  {len(model.verified_queries)} verified SQL query candidate(s) extracted")
     if model.stated_questions:
         print(f"  {len(model.stated_questions)} questions a person already wrote "
               "in the model; they carry no SQL, so they are candidates")
@@ -561,9 +571,13 @@ def _cmd_semantic(args: argparse.Namespace) -> int:
         with open(args.candidates_out, "w", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(["id", "question", "from_metric", "gold_sql"])
+            idx = 0
+            for question, sql in model.verified_queries:
+                writer.writerow([f"v{idx:03d}", question, "verified_query", sql])
+                idx += 1
             for index, (question, metric) in enumerate(model.to_candidates()):
                 writer.writerow([f"s{index:03d}", question, metric, ""])
-        print(f"  wrote {args.candidates_out} — questions for a human to write SQL for")
+        print(f"  wrote {args.candidates_out} — questions for a human to review")
     return 0
 
 
@@ -1557,11 +1571,106 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 **(getattr(args, "telemetry", None) or {}),
                 "context_sha256": recorded_ctx_sha,
             }
+
+    # Emit signed/hash-chained attestation.json, evaluate declarative merge
+    # policy from contextlift.yaml, and emit optional OTLP JSON export.
+    policy_failed = False
+    try:
+        from ..attest import build_attestation, build_otel_export, write_attestation
+        from ..ablate import safety as compute_safety
+        from ..config import load_project_config
+        from ..io_atomic import atomic_write_json
+
+        proj_cfg = load_project_config()
+        policy_cfg = proj_cfg.get("policy") if isinstance(proj_cfg, dict) else None
+        att_out = getattr(args, "attestation_out", None)
+        otel_out = getattr(args, "otel_out", None)
+        ws_att = (
+            pathlib.Path(args.workspace) / "attestation.json"
+            if getattr(args, "workspace", None)
+            else None
+        )
+        should_emit_att = bool(att_out or ws_att or otel_out or policy_cfg)
+        if should_emit_att:
+            prev_sha = None
+            if ws_att is not None and ws_att.is_file():
+                try:
+                    prev_sha = json.loads(ws_att.read_text(encoding="utf-8")).get("content_sha256")
+                except (OSError, ValueError):
+                    prev_sha = None
+            primary_ab = result.holdout if result.holdout is not None else result.curate
+            h_safety = (
+                compute_safety(primary_ab, half="reserved" if result.holdout is not None else "working")
+                if primary_ab is not None
+                else None
+            )
+            h_ci = (
+                primary_ab.lift_interval()
+                if primary_ab is not None and primary_ab.n_defended > 0
+                else None
+            )
+            leak_gate_ok = all(g.passed for g in result.gates if g.name == "leak")
+            att_doc = build_attestation(
+                verdict=result.verdict.word,
+                safety=h_safety.word if h_safety is not None else "UNKNOWN",
+                control_arm_id=result.control_arm_id,
+                treatment_arm_id=result.treatment_arm_id,
+                holdout_n=(
+                    (result.holdout.n_questions or result.holdout.n_paired)
+                    if result.holdout is not None
+                    else 0
+                ),
+                working_n=(
+                    (result.curate.n_questions or result.curate.n_paired)
+                    if result.curate is not None
+                    else 0
+                ),
+                lift_points=(primary_ab.lift * 100.0) if primary_ab is not None else None,
+                lift_ci_points=(
+                    [h_ci[0] * 100.0, h_ci[1] * 100.0] if h_ci is not None else None
+                ),
+                mcnemar_p=result.verdict.p_value,
+                fixed=h_safety.fixed if h_safety is not None else 0,
+                broke=h_safety.broke if h_safety is not None else 0,
+                gate_defects=len(gold_error_ids),
+                leak_clean=leak_gate_ok,
+                lint_clean=not result.lint_refusals,
+                spec_path=getattr(args, "spec", None),
+                golds_path=getattr(args, "golds", None),
+                holdout_ids=result.holdout_ids,
+                runner_id=str(getattr(runner, "name", "") or ""),
+                model_id=_round_model_label(args, runner),
+                db_spec=getattr(args, "db", None),
+                warehouse_dialect=(parse_db_spec(args.db).kind if getattr(args, "db", None) else ""),
+                db_role=getattr(args, "db_role", None),
+                policy=policy_cfg,
+                prev_attestation_sha256=prev_sha,
+                sign_key=getattr(args, "sign_key", None),
+            )
+            if ws_att is not None:
+                write_attestation(att_doc, ws_att)
+            if att_out:
+                write_attestation(att_doc, att_out)
+                print(f"  attestation -> {att_out} (sha256={att_doc['content_sha256'][:12]})")
+            if otel_out:
+                atomic_write_json(otel_out, build_otel_export(att_doc), indent=2)
+                print(f"  otel export -> {otel_out}")
+            pol = att_doc.get("policy") or {}
+            if pol.get("enforced") and not pol.get("passed"):
+                policy_failed = True
+                print("\nmerge policy FAILED:")
+                for v in pol.get("violations") or []:
+                    print(f"  - {v}")
+    except Exception:  # noqa: BLE001 - never lose a scored round on optional telemetry
+        pass
+
     if result.verdict.word == "INVALID" and (
         result.calls == 0
         or any(g.name == "resolvable lift" and not g.passed for g in result.gates)
     ):
         return 2
+    if policy_failed:
+        return 1
     return 0
 
 
@@ -2530,28 +2639,49 @@ def _cmd_climb(args: argparse.Namespace) -> int:
 def _cmd_lint(args: argparse.Namespace) -> int:
     """Refuse written context with a defect somebody could have seen.
 
-    Free and offline. It reads the spec and, when given them, the answer
-    keys. The exit code is the point: 1 when a refusal fired, so a script
-    can put it in front of a paid round.
-
-    What passing does NOT mean: that the context is good. Context quality is
-    only knowable by measurement, which is what `round` is for. This stops
-    you paying for a round whose context has a visible fault.
+    Free and offline. Supports `--spec` and/or semantic layer sources (`--dbt`,
+    `--snowflake-semantic`, `--ossie`, `--lookml`), running the zero-LLM
+    Cross-Layer Conflict Radar whenever multiple layers are supplied.
     """
-    from ..lint import lint, lint_with_db
+    from ..lint import lint, lint_cross_layer, lint_with_db
 
-    spec = _spec_for(args)
+    layers: list[tuple[str, object]] = []
+    if getattr(args, "dbt", None):
+        from ..semantic import read_dbt
+        layers.append(("dbt", read_dbt(args.dbt)))
+    if getattr(args, "snowflake_semantic", None):
+        from ..semantic import read_snowflake_semantic
+        layers.append(("snowflake-semantic", read_snowflake_semantic(args.snowflake_semantic)))
+    if getattr(args, "ossie", None):
+        from ..ossie import read_ossie
+        layers.append(("ossie", read_ossie(args.ossie, getattr(args, "allow_untested_version", False))))
+    if getattr(args, "lookml", None):
+        from ..semantic import read_lookml
+        layers.append(("lookml", read_lookml(args.lookml)))
+
+    has_spec = bool(getattr(args, "spec", None))
+    if not has_spec and not layers:
+        raise SystemExit("lint requires --spec DIR and/or one of --dbt, --snowflake-semantic, --ossie, --lookml")
+
+    spec = _spec_for(args) if has_spec else None
     gold_sql = None
     if args.golds:
         _require_file(args.golds, "the gold set CSV (--golds)")
         gold_sql = [row["gold_sql"]
                     for row in csv.DictReader(open(args.golds, newline=""))]
-    # --db adds the live enum-literal check; without it lint stays free and
-    # offline, which is the whole reason the two are separate functions.
-    if getattr(args, "db", None):
+
+    if layers:
+        report = lint_cross_layer(
+            layers,
+            spec=spec,
+            gold_sql=gold_sql,
+            db=getattr(args, "db", None),
+        )
+    elif getattr(args, "db", None):
         report = lint_with_db(spec, gold_sql=gold_sql, db=args.db)
     else:
         report = lint(spec, gold_sql)
+
     if getattr(args, "json", False):
         print(json.dumps({
             "passed": report.passed,

@@ -115,6 +115,14 @@ def read_ossie(path: str | pathlib.Path,
     which keeps the output in the same vocabulary as everything downstream.
     """
     path = pathlib.Path(path)
+    if path.is_dir():
+        candidates = sorted(
+            p for p in path.iterdir()
+            if p.is_file() and p.suffix.lower() in (".yaml", ".yml", ".json")
+        )
+        if not candidates:
+            raise SystemExit(f"{path} contains no Ossie .yaml/.yml/.json file")
+        path = candidates[0]
     document = _load(path)
     if not isinstance(document, dict):
         raise SystemExit(f"{path} is not an Ossie document: expected a mapping")

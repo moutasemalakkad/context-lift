@@ -324,6 +324,16 @@ def test_schema_text_strips_trailing_semicolon_to_avoid_double_semicolons():
 # ---------------------------------------------------------------------------
 
 def test_custom_executor_dialect_dispatch_never_runs_sqlite_only_sql():
+    class CustomUnsupportedExecutor:
+        kind = "oracle"
+
+        def __init__(self):
+            self.queries: list[str] = []
+
+        def execute(self, sql: str) -> ExecResult:
+            self.queries.append(sql)
+            return ExecResult(rows=[])
+
     class CustomPostgresExecutor:
         kind = "postgres"
 
@@ -342,12 +352,19 @@ def test_custom_executor_dialect_dispatch_never_runs_sqlite_only_sql():
             self.queries.append(sql)
             return ExecResult(rows=[])
 
-    pg = CustomPostgresExecutor()
-    assert executor_dialect(pg) == "postgres"
+    unsupported = CustomUnsupportedExecutor()
+    assert executor_dialect(unsupported) == "oracle"
     for fn in (describe_tables, schema_text, profile_values):
         with pytest.raises(NotImplementedError):
-            fn(pg)
-    assert pg.queries == []
+            fn(unsupported)
+    assert unsupported.queries == []
+
+    # First-class Postgres executor uses information_schema, never sqlite_master
+    pg = CustomPostgresExecutor()
+    assert executor_dialect(pg) == "postgres"
+    describe_tables(pg)
+    assert pg.queries
+    assert all("sqlite_master" not in q.lower() for q in pg.queries)
 
     untagged = UntaggedProtocolExecutor()
     assert executor_dialect(untagged) == "unknown"

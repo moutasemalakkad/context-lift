@@ -1548,7 +1548,7 @@ def _classify_predicate(pred: str) -> tuple[str, str]:
         col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
         for pat, label in _SOFT_DELETE_TS_COL:
             if pat.search(col):
-                return "exclusion", f"excludes {label} rows ({col} is empty)"
+                return "exclusion", f"excludes {label} rows (keeps only rows with no {col})"
         return "inclusion", f"{col} is empty"
 
     # Inclusions
@@ -1575,7 +1575,7 @@ def _classify_predicate(pred: str) -> tuple[str, str]:
             if val_low in _FALSY_LITERALS:
                 for pat, noun in _NEG_BOOL_FLAG_COL:
                     if pat.search(col):
-                        return "exclusion", f"excludes {noun} rows ({col} is {val})"
+                        return "exclusion", f"excludes {noun} rows (keeps only rows where {col} = {val})"
             if val_low in _TRUTHY_LITERALS and _CURRENT_FLAG_COL.search(col):
                 return "inclusion", f"current record only ({col} equals {val})"
         op_words = {
@@ -2146,6 +2146,65 @@ def _resolve_group_items(
     return []
 
 
+_DATE_JOIN_COL_RE = re.compile(
+    r"(?:^|_)(?:dt|date|day|month|mo|quarter|qtr|period|as_of|posting|invoice|inv|txn|order|ship|close|bill|billing|rate|fx|cal|fiscal|effective|eff|created|paid|booked|recognized)(?:$|_)",
+    re.I,
+)
+_EXPLICIT_DATE_COL_RE = re.compile(
+    r"(?:^|_)(?:dt|date|month|month_start|month_end|quarter|qtr|period|fiscal_date|as_of_date|as_of_dt|cal_dt|cal_date|rate_dt|rate_date|posting_dt|posting_date|inv_dt|inv_date|txn_dt|txn_date|order_dt|order_date|ship_dt|ship_date|close_dt|close_date|bill_dt|bill_date|paid_dt|paid_date|eff_dt|effective_date)(?:$|_)",
+    re.I,
+)
+_FX_TABLE_RE = re.compile(r"(?:^|_)(?:fx|forex|exchange|rate|rates|currency)(?:$|_)", re.I)
+_CALENDAR_TABLE_RE = re.compile(r"(?:^|_)(?:cal|calendar|fiscal|date|time|period)(?:$|_)", re.I)
+
+
+def _extract_date_equi_join_rule(
+    pred: str,
+    *,
+    target_table: str,
+    target_alias: str,
+) -> str | None:
+    """Detect date-basis equality joins like `fx.rate_dt = inv.posting_dt` or
+    `cal.cal_dt = inv.inv_dt` so stewards see WHICH date drives FX or fiscal matching."""
+    if not _is_equi_join_key_pred(pred):
+        return None
+    comp = _find_top_level_comparison(pred)
+    if comp is None:
+        return None
+    lhs, _op, rhs = comp
+    l_ref = _split_col_ref(lhs)
+    r_ref = _split_col_ref(rhs)
+    if l_ref is None or r_ref is None:
+        return None
+    l_alias, l_col = l_ref
+    r_alias, r_col = r_ref
+    if not (_EXPLICIT_DATE_COL_RE.search(l_col) and _EXPLICIT_DATE_COL_RE.search(r_col)):
+        return None
+    tbl_leaf = target_table.split(".")[-1].lower()
+    is_fx = bool(_FX_TABLE_RE.search(tbl_leaf))
+    is_cal = bool(_CALENDAR_TABLE_RE.search(tbl_leaf))
+    # Only surface date equi-joins when the column names differ (e.g. rate_dt = posting_dt)
+    # or when joining a calendar / FX lookup table where the chosen date basis matters.
+    if l_col.lower() == r_col.lower() and not (is_fx or is_cal):
+        return None
+    t_al = target_alias.lower()
+    if t_al and l_alias == t_al and r_alias != t_al:
+        target_col, source_col = l_col, r_col
+    elif t_al and r_alias == t_al and l_alias != t_al:
+        target_col, source_col = r_col, l_col
+    else:
+        target_col, source_col = l_col, r_col
+    if is_fx:
+        basis = "FX date matched on"
+    elif is_cal:
+        basis = "fiscal / calendar date matched on"
+    else:
+        basis = "date matched on"
+    if source_col.lower() == target_col.lower():
+        return f"{basis} {source_col}"
+    return f"{basis} {source_col} (via {target_col})"
+
+
 def _collect_clause_filters(
     clause_map: dict[str, str],
     inclusions: list[str],
@@ -2158,7 +2217,7 @@ def _collect_clause_filters(
     WHERE, and HAVING in a single SELECT block. Returns the block's alias_map."""
     alias_map, joins = _extract_from_joins(clause_map.get("FROM", ""))
 
-    # 1. JOIN ... ON non-key predicates and SCD-2 date-as-of rules
+    # 1. JOIN ... ON non-key predicates, explicit date-basis joins, and SCD-2 as-of rules
     for join in joins:
         target = join["target_table"]
         join_kind = join["join_kind"]
@@ -2166,11 +2225,21 @@ def _collect_clause_filters(
         if not on_body:
             continue
         raw_preds = _split_top_level_and(on_body)
-        non_key_preds = [p for p in raw_preds if not _is_equi_join_key_pred(p)]
-        if not non_key_preds:
+        date_basis_rules: list[str] = []
+        non_key_preds: list[str] = []
+        for p in raw_preds:
+            if _is_equi_join_key_pred(p):
+                d_rule = _extract_date_equi_join_rule(
+                    p, target_table=target, target_alias=join["alias"]
+                )
+                if d_rule and d_rule not in date_basis_rules:
+                    date_basis_rules.append(d_rule)
+            else:
+                non_key_preds.append(p)
+        if not non_key_preds and not date_basis_rules:
             continue
         scd2_rules, remaining = _pair_scd2_predicates(non_key_preds, target_alias=join["alias"])
-        per_join_rules: list[str] = list(scd2_rules)
+        per_join_rules: list[str] = list(date_basis_rules) + list(scd2_rules)
         join_scope = f"in {target} {join_kind}"
         for pred in remaining:
             kind, desc = _classify_predicate(pred)
@@ -2652,25 +2721,58 @@ _NON_GROUPING_INT_COL_RE = re.compile(
 )
 _RATE_LIKE_COL_RE = re.compile(
     r"(?:^|_)(?:rate|ratio|fx|exchange|factor|weight|coeff|multiplier|share|"
-    r"prob|probability|ctr|cvr)(?:$|_)",
+    r"prob|probability|ctr|cvr|pct|percent|margin_pct)(?:$|_)",
+    re.I,
+)
+_CURRENCY_COL_RE = re.compile(
+    r"(?:^|_)(?:usd|eur|gbp|cad|aud|chf|sgd|jpy|dollar|dollars|currency|"
+    r"amt|amount|arr|mrr|acv|tcv|aov|price|cost|spend|balance|fee|fees|"
+    r"billings|payout|refund|salary|payroll|ebitda)(?:$|_)",
+    re.I,
+)
+_COUNT_LIKE_COL_RE = re.compile(
+    r"(?:^|_)(?:count|cnt|qty|quantity|units|seats|headcount|tickets|orders|customers|users|rows|num)(?:$|_)",
     re.I,
 )
 _LEADING_ZERO_CODE_RE = re.compile(r"^[+-]?0\d+")
 
 
+def _is_currency_preview_col(col_name: str) -> bool:
+    name = col_name or ""
+    if not _CURRENCY_COL_RE.search(name):
+        return False
+    if _NON_GROUPING_INT_COL_RE.search(name):
+        return False
+    if _RATE_LIKE_COL_RE.search(name):
+        return False
+    if _COUNT_LIKE_COL_RE.search(name):
+        return False
+    return True
+
+
 def _format_decimal_preview(col_name: str, dec: Decimal) -> str:
     """Format a float or Decimal for human readability in Steward preview tables:
-    strips IEEE-754 float tails, groups large aggregates with commas and up to
-    2 decimals (clean integers for exact .0 values), preserves small rates/ratios
-    like 0.0045, and never adds commas to ID, code, year, or timestamp columns."""
+    strips IEEE-754 float tails, formats explicit currency/USD columns to fixed
+    2 decimal places (849,417.30, 5,509,104.00), groups large aggregates with
+    commas (clean integers for exact .0 non-currency values), preserves small
+    rates/ratios like 0.0045, and never adds commas to ID, code, year, or
+    timestamp columns."""
     if dec.is_nan() or dec.is_infinite():
         return str(dec)
+    is_currency = _is_currency_preview_col(col_name)
     if dec == 0:
-        return "0"
+        return "0.00" if is_currency else "0"
 
     neg = dec < 0
     abs_d = -dec if neg else dec
     no_commas = bool(_NON_GROUPING_INT_COL_RE.search(col_name or ""))
+
+    if is_currency:
+        q = abs_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        int_part, _, frac_part = format(q, "f").partition(".")
+        int_fmt = f"{int(int_part):,}"
+        rendered = f"{int_fmt}.{frac_part}"
+        return ("-" if neg and q != 0 else "") + rendered
 
     if abs_d < 1:
         # Snap IEEE-754 float tails (for example 0.0045000000000000005 -> 0.0045)
@@ -2735,6 +2837,8 @@ def _mask_cell_value(
             return "[REDACTED_ID]"
         if not format_numbers or _NON_GROUPING_INT_COL_RE.search(col_name or ""):
             return str(value)
+        if _is_currency_preview_col(col_name):
+            return f"{value:,}.00"
         return f"{value:,}"
     text = str(value)
     stripped = text.strip()

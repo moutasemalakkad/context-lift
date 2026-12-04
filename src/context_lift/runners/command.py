@@ -228,11 +228,59 @@ def build_agent_payload(question_id: str, question: str, arm: Arm) -> dict[str, 
     }
 
 
+def _answer_clarification_from_arm(clarification: str, arm: Arm) -> str:
+    """Answer an agent's clarification question strictly from the arm's context.
+
+    Never sees gold_sql. Ranks lines from system_instruction, glossary terms,
+    table/column descriptions, and relationships by lexical token overlap with
+    the agent's clarification question.
+    """
+    tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9_]+", (clarification or "").lower())
+        if len(tok) >= 3
+    }
+    candidates: list[tuple[int, str]] = []
+
+    def _add(text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        words = set(re.findall(r"[a-z0-9_]+", cleaned.lower()))
+        score = len(tokens & words) if tokens else 1
+        candidates.append((score, cleaned))
+
+    for term in arm.terms:
+        _add(f"Term {term.name}: {term.definition}")
+    for line in (arm.system_instruction or "").splitlines():
+        if line.strip():
+            _add(line.strip())
+    for tbl, desc in sorted(arm.table_descriptions.items()):
+        _add(f"Table {tbl}: {desc}")
+    for tbl, cols in sorted(arm.field_descriptions.items()):
+        for col, desc in sorted(cols.items()):
+            _add(f"Column {tbl}.{col}: {desc}")
+    for rel in arm.relationships:
+        _add(f"Relationship: {rel}")
+
+    if not candidates:
+        return "No additional context is available beyond the arm schema."
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    matched = [text for score, text in candidates if score > 0][:6]
+    if not matched:
+        matched = [text for _, text in candidates[:4]]
+    return "\n".join(matched)
+
+
 class CommandRunner:
     """Runner executing an external command or MCP agent harness via argv (shell=False).
 
-    Satisfies the runtime-checkable `Runner` protocol. Invokes the command once
-    per question with JSON on stdin and parses stdout with `parse_agent_response`.
+    Satisfies the runtime-checkable `Runner` protocol. Invokes the command with
+    JSON on stdin and parses stdout with `parse_agent_response`. When
+    `max_turns > 1` and the agent returns `clarification_asked: true` with
+    `sql: null`, runs a bounded bidirectional clarification loop answered
+    strictly from the arm's curated context (never gold SQL) or an external
+    `--clarifier-cmd`.
     """
 
     def __init__(
@@ -242,6 +290,8 @@ class CommandRunner:
         timeout: float | None = 120.0,
         usd_per_call: float | None = None,
         name: str = "command",
+        max_turns: int = 1,
+        clarifier_cmd: str | Sequence[str] | None = None,
     ):
         if isinstance(command, str):
             argv = shlex.split(command)
@@ -249,10 +299,18 @@ class CommandRunner:
             argv = [str(part) for part in command]
         if not argv:
             raise ValueError("command must not be empty")
+        if clarifier_cmd is None:
+            clarifier_argv: list[str] | None = None
+        elif isinstance(clarifier_cmd, str):
+            clarifier_argv = shlex.split(clarifier_cmd)
+        else:
+            clarifier_argv = [str(part) for part in clarifier_cmd]
         self.argv = argv
         self.timeout = timeout
         self.usd_per_call = usd_per_call
         self.name = name
+        self.max_turns = max(1, int(max_turns))
+        self.clarifier_argv = clarifier_argv
         self.retries = 0
         self.usage: dict[str, Any] = {
             "calls": 0,
@@ -262,6 +320,7 @@ class CommandRunner:
             "total_turns": 0,
             "total_tool_calls": 0,
             "total_cost_usd": 0.0,
+            "clarifications": 0,
         }
 
     def cost_sheet(self, n_questions: int, n_arms: int, k: int) -> CostSheet:
@@ -280,14 +339,36 @@ class CommandRunner:
             basis=f"supplied command runner rate, ${self.usd_per_call:.4f} per call",
         )
 
-    def answer(self, question_id: str, question: str, arm: Arm) -> Prediction:
+    def _clarify(self, question_id: str, question: str, clarification_prompt: str, arm: Arm) -> str:
+        if self.clarifier_argv:
+            clar_payload = json.dumps({
+                "id": question_id,
+                "question": question,
+                "clarification_question": clarification_prompt,
+                "arm": build_agent_payload(question_id, question, arm),
+            })
+            try:
+                done = subprocess.run(
+                    self.clarifier_argv,
+                    shell=False,
+                    input=clar_payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout,
+                )
+                if done.returncode == 0 and (done.stdout or "").strip():
+                    return done.stdout.strip()
+            except Exception:  # noqa: BLE001
+                pass
+        return _answer_clarification_from_arm(clarification_prompt, arm)
+
+    def _invoke_once(self, payload_dict: dict[str, Any], question_id: str, arm: Arm) -> Prediction | None:
         self.usage["calls"] += 1
-        payload = json.dumps(build_agent_payload(question_id, question, arm))
         try:
             done = subprocess.run(
                 self.argv,
                 shell=False,
-                input=payload,
+                input=json.dumps(payload_dict),
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
@@ -311,8 +392,73 @@ class CommandRunner:
                 error_class="runner_error",
                 note=(done.stderr or "").strip()[:400],
             )
+        return parse_agent_response(done.stdout, question_id, arm.arm_id)
 
-        pred = parse_agent_response(done.stdout, question_id, arm.arm_id)
+    def answer(self, question_id: str, question: str, arm: Arm) -> Prediction:
+        base_payload = build_agent_payload(question_id, question, arm)
+        conversation: list[dict[str, str]] = []
+        acc_tool_calls: list[dict] = []
+        acc_cost: float | None = None
+        acc_retries = 0
+        asked_any_clarification = False
+        total_turns = 0
+
+        pred: Prediction | None = None
+        for turn_idx in range(1, self.max_turns + 1):
+            payload = dict(base_payload)
+            if self.max_turns > 1:
+                payload["turn"] = turn_idx
+                payload["max_turns"] = self.max_turns
+                if conversation:
+                    payload["conversation"] = list(conversation)
+                    payload["clarification_answer"] = conversation[-1]["content"]
+
+            step = self._invoke_once(payload, question_id, arm)
+            assert step is not None
+            total_turns += step.turns if step.turns > 0 else 1
+            acc_tool_calls.extend(step.tool_calls)
+            acc_retries += step.retries
+            if step.cost_usd is not None:
+                acc_cost = (acc_cost or 0.0) + step.cost_usd
+            if step.clarification_asked:
+                asked_any_clarification = True
+
+            pred = step
+            if (
+                step.pred_sql is None
+                and step.clarification_asked
+                and step.error_class not in ("timeout", "runner_error")
+                and turn_idx < self.max_turns
+            ):
+                self.usage["clarifications"] += 1
+                clar_q = step.note or question
+                conversation.append({"role": "assistant", "content": clar_q})
+                clar_ans = self._clarify(question_id, question, clar_q, arm)
+                conversation.append({"role": "user", "content": clar_ans})
+                continue
+            break
+
+        assert pred is not None
+        if self.max_turns > 1:
+            pred = Prediction(
+                question_id=pred.question_id,
+                arm_id=pred.arm_id,
+                pred_sql=pred.pred_sql,
+                job_id=pred.job_id,
+                matched_example=pred.matched_example,
+                citations=pred.citations,
+                tables_resolved=pred.tables_resolved,
+                thought_chars=pred.thought_chars,
+                retries=acc_retries,
+                error_class=pred.error_class,
+                raw_path=pred.raw_path,
+                turns=total_turns,
+                tool_calls=acc_tool_calls,
+                clarification_asked=asked_any_clarification,
+                cost_usd=acc_cost,
+                note=pred.note,
+            )
+
         self.retries += pred.retries
         self.usage["total_turns"] += pred.turns
         self.usage["total_tool_calls"] += len(pred.tool_calls)

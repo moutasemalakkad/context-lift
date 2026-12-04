@@ -94,7 +94,7 @@ def test_all_packaged_tools_are_exposed_and_every_verb_accepts_json():
         if not any("--json" in act.option_strings for act in sub._actions)
     ]
     assert missing_json == [], f"subcommands missing --json: {missing_json}"
-    assert len(choices) == 54   # 53 after M4, plus pr-summary in M5
+    assert len(choices) == 61   # 54 in v0.2.x + 7 in v0.3.0 (init, ingest-failures, compile, serve-mcp, suggest, verify-attestation, export-otel)
 
     # Score --row-cap help accurately reflects M3 semantics (PRED_ROW_CAP_EXCEEDED).
     score_help = " ".join(choices["score"].format_help().split())

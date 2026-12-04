@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<title>Finance Business Steward Review Pack</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --ink: #18202c;
+  --muted: #526074;
+  --border: #d8dee8;
+  --accent: #1d4ed8;
+  --ai-bg: #eef2ff;
+  --ai-ink: #3730a3;
+  --pending-bg: #fef3c7;
+  --pending-ink: #78350f;
+  --approved-bg: #dcfce7;
+  --approved-ink: #166534;
+  --rejected-bg: #fee2e2;
+  --rejected-ink: #991b1b;
+  --notq-bg: #e2e8f0;
+  --notq-ink: #334155;
+  --error-ink: #b91c1c;
+  --error-bg: #fef2f2;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  line-height: 1.5;
+}
+.page { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
+header.topbar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  margin-bottom: 20px;
+}
+.title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 6px; }
+header.topbar h1 { margin: 0; font-size: 1.45rem; }
+header.topbar p.subtitle { margin: 0 0 16px; color: var(--muted); font-size: 0.95rem; }
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+.toolbar label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
+.toolbar input[type="text"],
+.toolbar select {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.95rem;
+  background: #ffffff;
+  color: var(--ink);
+}
+.toolbar input[type="text"] { min-width: 240px; }
+.toolbar select { min-width: 170px; }
+button.export-btn {
+  background: var(--accent);
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 9px 16px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.export-btn:hover { opacity: 0.92; }
+button.secondary-btn {
+  background: #f1f5f9;
+  color: #1e293b;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.secondary-btn:hover { background: #e2e8f0; }
+button.warn-confirm-btn {
+  background: #92400e;
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 7px 14px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+button.warn-confirm-btn:hover { opacity: 0.92; }
+.progress { font-size: 0.9rem; color: var(--muted); margin-left: auto; }
+.autosave-status { margin-top: 8px; font-size: 0.82rem; color: var(--muted); min-height: 1.2em; }
+.export-status { margin-top: 8px; font-size: 0.9rem; color: var(--muted); }
+.export-status.is-error { color: var(--error-ink); font-weight: 600; }
+.warning-banner {
+  margin-top: 12px;
+  background: var(--pending-bg);
+  color: var(--pending-ink);
+  border: 1px solid #d97706;
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-size: 0.9rem;
+}
+.warning-banner[hidden] { display: none; }
+.warning-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.noscript-box {
+  background: var(--pending-bg);
+  color: var(--pending-ink);
+  border: 1px solid #d97706;
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  font-size: 0.9rem;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 18px 20px;
+  margin-bottom: 16px;
+}
+.card.missing-note { border-color: var(--error-ink); }
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.card-meta, .status-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pill, .badge {
+  display: inline-block;
+  font-size: 0.78rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.pill-id { background: #e2e8f0; color: #1e293b; font-family: ui-monospace, Menlo, monospace; }
+.pill-table { background: #f1f5f9; color: #334155; font-family: ui-monospace, Menlo, monospace; }
+.pill-domain { background: #e0f2fe; color: #075985; }
+.pill-domain-active { background: var(--pending-bg); color: var(--pending-ink); }
+.pill-amber { background: var(--pending-bg); color: var(--pending-ink); }
+.ai-draft { background: var(--ai-bg); color: var(--ai-ink); border: 1px solid #c7d2fe; }
+.ai-none { background: #f1f5f9; color: var(--muted); }
+.human-pending { background: var(--pending-bg); color: var(--pending-ink); }
+.human-approved { background: var(--approved-bg); color: var(--approved-ink); border: 1px solid #86efac; }
+.human-wrong-definition,
+.human-rejected { background: var(--rejected-bg); color: var(--rejected-ink); border: 1px solid #fca5a5; }
+.human-not-a-question { background: var(--notq-bg); color: var(--notq-ink); border: 1px solid #cbd5e1; }
+h2.question { margin: 4px 0 14px; font-size: 1.15rem; }
+.section-label {
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+.contract {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.contract-summary { margin: 0 0 10px; font-size: 0.95rem; }
+.kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 14px; margin: 0; }
+.kv-wide { grid-column: 1 / -1; }
+.kv dt { font-size: 0.78rem; color: var(--muted); font-weight: 700; }
+.kv dd { margin: 0; font-size: 0.9rem; word-break: break-word; }
+.preview-wrap { margin-bottom: 12px; }
+.table-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+table.preview-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+table.preview-table th, table.preview-table td {
+  text-align: left;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+table.preview-table th { background: #f1f5f9; font-weight: 600; }
+details.sql-toggle {
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  background: #fbfcfd;
+}
+details.sql-toggle summary { cursor: pointer; font-size: 0.88rem; font-weight: 600; color: var(--muted); }
+details.sql-toggle pre {
+  margin: 10px 0 0;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+fieldset.decision-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 0;
+}
+fieldset.decision-box legend { font-size: 0.82rem; font-weight: 700; color: var(--muted); padding: 0 6px; }
+.choices { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-bottom: 10px; }
+label.choice { display: flex; align-items: center; gap: 6px; font-size: 0.92rem; cursor: pointer; }
+.note-label { display: flex; flex-direction: column; gap: 4px; font-size: 0.84rem; color: var(--muted); }
+.card.note-required .note-hint { color: var(--pending-ink); font-weight: 700; }
+textarea.business-note {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 0.92rem;
+}
+.card.missing-note textarea.business-note {
+  border-color: var(--error-ink);
+  background: var(--error-bg);
+}
+.note-error {
+  display: none;
+  margin-top: 6px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--error-ink);
+}
+.card.missing-note .note-error { display: block; }
+#fallback-json {
+  width: 100%;
+  margin-top: 10px;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.8rem;
+  display: none;
+}
+</style>
+</head>
+<body>
+<div class="page" id="steward-pack" data-pack-id="contextlift_steward_pack_5d4f26f660afc03c">
+  <header class="topbar">
+    <div class="title-row">
+      <h1>Finance Business Steward Review Pack</h1>
+      
+    </div>
+    <p class="subtitle">Review each candidate's plain-English contract and sample output. AI pre-checks are advisory only and never replace human sign-off. Export decisions.json when finished.</p>
+    
+    <div class="toolbar">
+      <label for="human-verified-by">
+        <span>Reviewed by (human_verified_by)</span>
+        <input id="human-verified-by" name="human_verified_by" type="text" placeholder="Your name or email handle">
+      </label>
+      <label for="domain-filter-select" class="domain-filter"><span>Filter by domain</span><select id="domain-filter-select" name="domain_filter"><option value="">All domains (2)</option><option value="finance">finance (2)</option></select></label>
+      <button id="export-decisions" class="export-btn" type="button">Export decisions.json</button>
+      <button id="clear-draft" class="secondary-btn" type="button">Clear saved draft</button>
+      <div id="progress-count" class="progress">0 of 2 decided</div>
+    </div>
+    <div id="autosave-status" class="autosave-status" aria-live="polite"></div>
+    <div id="partial-export-warning" class="warning-banner" role="alert" hidden>
+      <div id="partial-warning-text"></div>
+      <div class="warning-actions">
+        <button id="confirm-partial-export" class="warn-confirm-btn" type="button">Confirm partial export</button>
+        <button id="cancel-partial-export" class="secondary-btn" type="button">Keep reviewing</button>
+      </div>
+    </div>
+    <div id="export-status" class="export-status" role="status"></div>
+    <textarea id="fallback-json" rows="6" readonly aria-label="Exported decisions JSON"></textarea>
+  </header>
+  <noscript>
+    <div class="noscript-box">
+      JavaScript is disabled in this browser, so the Export decisions.json button cannot run. Record your decisions directly in review.csv (set keep to yes or no, write your business note in comment, and set source to reviewed).
+    </div>
+  </noscript>
+  <main>
+<article class="card" data-candidate-id="fin_q01" data-domains="finance">
+  <div class="card-head">
+    <div class="card-meta">
+      <span class="pill pill-id">fin_q01</span>
+      <span class="pill pill-table">erp_ar_inv</span>
+      <span class="pill pill-domain">finance</span>
+    </div>
+    <div class="status-badges">
+      <span class="badge ai-none" data-role="ai-precheck">AI pre-check: none</span>
+      <span class="badge human-approved" data-role="human-signoff">Human decision: Approved (by jane.finance@corp.com)</span>
+    </div>
+  </div>
+  <h2 class="question">What is Recognized Net Revenue in USD and invoice count by fiscal quarter?</h2>
+  <section class="contract">
+    <div class="section-label">Plain-English Answer Contract</div>
+    <p class="contract-summary">Computes Sum of net_amt_local * usd_rate (as net_rev_usd), Distinct count of inv_id (as invoice_count), Minimum of acct_email (as sample_contact_email), from erp_ar_inv, fx_rates_daily, dim_calendar, grouped by fiscal_qtr, filtered to inv_status equals &#x27;POSTED&#x27;, excluding void rows (keeps only rows where is_void = 0); deleted rows (keeps only rows with no deleted_at); company_code = &#x27;00999&#x27;, using join rules: fx_rates_daily (join): FX date matched on posting_dt (via rate_dt); dim_calendar (join): fiscal / calendar date matched on inv_dt (via cal_dt).</p>
+    <dl class="kv-grid"><div class="kv"><dt>Metrics</dt><dd>Sum of net_amt_local * usd_rate (as net_rev_usd), Distinct count of inv_id (as invoice_count), Minimum of acct_email (as sample_contact_email)</dd></div><div class="kv"><dt>Sources</dt><dd>erp_ar_inv, fx_rates_daily, dim_calendar</dd></div><div class="kv"><dt>Grain</dt><dd>fiscal_qtr</dd></div><div class="kv"><dt>Inclusions</dt><dd>inv_status equals &#x27;POSTED&#x27;</dd></div><div class="kv"><dt>Exclusions</dt><dd>excludes void rows (keeps only rows where is_void = 0); excludes deleted rows (keeps only rows with no deleted_at); excludes company_code = &#x27;00999&#x27;</dd></div><div class="kv kv-wide"><dt>Join &amp; As-Of Rules</dt><dd>fx_rates_daily (join): FX date matched on posting_dt (via rate_dt); dim_calendar (join): fiscal / calendar date matched on inv_dt (via cal_dt)</dd></div><div class="kv"><dt>Ordering</dt><dd>fiscal_qtr (lowest first)</dd></div></dl>
+  </section>
+  <div class="preview-wrap"><div class="section-label">Sample output (up to 5 rows, PII masked)</div><div class="table-scroll"><table class="preview-table"><thead><tr><th>fiscal_qtr</th><th>net_rev_usd</th><th>invoice_count</th><th>sample_contact_email</th></tr></thead><tbody><tr><td>FY26-Q1</td><td>5,509,104.00</td><td>3</td><td>[REDACTED_EMAIL]</td></tr><tr><td>FY26-Q2</td><td>1,774,417.30</td><td>3</td><td>[REDACTED_EMAIL]</td></tr></tbody></table></div></div>
+  <details class="sql-toggle">
+    <summary>View SQL</summary>
+    <pre><code>SELECT
+            cal.fiscal_qtr,
+            ROUND(SUM(inv.net_amt_local * fx.usd_rate), 2) AS net_rev_usd,
+            COUNT(DISTINCT inv.inv_id) AS invoice_count,
+            MIN(inv.acct_email) AS sample_contact_email
+        FROM erp_ar_inv inv
+        JOIN fx_rates_daily fx
+            ON fx.ccy = inv.ccy
+            AND fx.rate_dt = inv.posting_dt
+        JOIN dim_calendar cal
+            ON cal.cal_dt = inv.inv_dt
+        WHERE inv.inv_status = &#x27;POSTED&#x27;
+          AND inv.is_void = 0
+          AND inv.deleted_at IS NULL
+          AND inv.company_code != &#x27;00999&#x27;
+        GROUP BY cal.fiscal_qtr
+        ORDER BY cal.fiscal_qtr ASC</code></pre>
+  </details>
+  <fieldset class="decision-box">
+    <legend>Steward Decision</legend>
+    <div class="choices">
+      <label class="choice"><input type="radio" name="decision-0" value="approve" checked><span>Approve: matches business definition</span></label>
+      <label class="choice"><input type="radio" name="decision-0" value="wrong_definition"><span>Wrong definition: explain business rule below</span></label>
+      <label class="choice"><input type="radio" name="decision-0" value="not_a_question"><span>Not a business question</span></label>
+    </div>
+    <label class="note-label">
+      <span>Business note <span class="note-hint">(required when Wrong definition is selected)</span></span>
+      <textarea class="business-note" rows="2" placeholder="Explain the correct metric, filter, or grain in plain business terms"></textarea>
+    </label>
+    <div class="note-error" role="alert"></div>
+  </fieldset>
+</article>
+<article class="card" data-candidate-id="fin_q02" data-domains="finance">
+  <div class="card-head">
+    <div class="card-meta">
+      <span class="pill pill-id">fin_q02</span>
+      <span class="pill pill-table">subscriptions</span>
+      <span class="pill pill-domain">finance</span>
+    </div>
+    <div class="status-badges">
+      <span class="badge ai-none" data-role="ai-precheck">AI pre-check: none</span>
+      <span class="badge human-pending" data-role="human-signoff">Human sign-off: pending</span>
+    </div>
+  </div>
+  <h2 class="question">What is Active ARR in USD and active account count by region?</h2>
+  <section class="contract">
+    <div class="section-label">Plain-English Answer Contract</div>
+    <p class="contract-summary">Computes Sum of mrr_usd * 12 (as active_arr_usd), Distinct count of acct_id (as active_accounts), from subscriptions, grouped by region, filtered to status equals &#x27;ACTIVE&#x27;, excluding internal rows (keeps only rows where is_internal = 0).</p>
+    <dl class="kv-grid"><div class="kv"><dt>Metrics</dt><dd>Sum of mrr_usd * 12 (as active_arr_usd), Distinct count of acct_id (as active_accounts)</dd></div><div class="kv"><dt>Sources</dt><dd>subscriptions</dd></div><div class="kv"><dt>Grain</dt><dd>region</dd></div><div class="kv"><dt>Inclusions</dt><dd>status equals &#x27;ACTIVE&#x27;</dd></div><div class="kv"><dt>Exclusions</dt><dd>excludes internal rows (keeps only rows where is_internal = 0)</dd></div><div class="kv"><dt>Ordering</dt><dd>active_arr_usd (highest first)</dd></div></dl>
+  </section>
+  <div class="preview-wrap"><div class="section-label">Sample output (up to 5 rows, PII masked)</div><div class="table-scroll"><table class="preview-table"><thead><tr><th>region</th><th>active_arr_usd</th><th>active_accounts</th></tr></thead><tbody><tr><td>NA</td><td>990,000.00</td><td>1</td></tr><tr><td>EMEA</td><td>770,406.00</td><td>1</td></tr><tr><td>APAC</td><td>501,600.00</td><td>1</td></tr></tbody></table></div></div>
+  <details class="sql-toggle">
+    <summary>View SQL</summary>
+    <pre><code>SELECT
+            s.region,
+            ROUND(SUM(s.mrr_usd) * 12, 2) AS active_arr_usd,
+            COUNT(DISTINCT s.acct_id) AS active_accounts
+        FROM subscriptions s
+        WHERE s.status = &#x27;ACTIVE&#x27;
+          AND s.is_internal = 0
+        GROUP BY s.region
+        ORDER BY active_arr_usd DESC</code></pre>
+  </details>
+  <fieldset class="decision-box">
+    <legend>Steward Decision</legend>
+    <div class="choices">
+      <label class="choice"><input type="radio" name="decision-1" value="approve"><span>Approve: matches business definition</span></label>
+      <label class="choice"><input type="radio" name="decision-1" value="wrong_definition"><span>Wrong definition: explain business rule below</span></label>
+      <label class="choice"><input type="radio" name="decision-1" value="not_a_question"><span>Not a business question</span></label>
+    </div>
+    <label class="note-label">
+      <span>Business note <span class="note-hint">(required when Wrong definition is selected)</span></span>
+      <textarea class="business-note" rows="2" placeholder="Explain the correct metric, filter, or grain in plain business terms"></textarea>
+    </label>
+    <div class="note-error" role="alert"></div>
+  </fieldset>
+</article>
+  </main>
+</div>
+<script>
+(function () {
+  var packRoot = document.getElementById('steward-pack');
+  var storageKey = (packRoot && packRoot.getAttribute('data-pack-id')) || 'contextlift_steward_pack_default';
+  var cards = Array.prototype.slice.call(document.querySelectorAll('.card[data-candidate-id]'));
+  var reviewerInput = document.getElementById('human-verified-by');
+  var domainSelect = document.getElementById('domain-filter-select');
+  var progressEl = document.getElementById('progress-count');
+  var autosaveEl = document.getElementById('autosave-status');
+  var statusEl = document.getElementById('export-status');
+  var exportBtn = document.getElementById('export-decisions');
+  var clearDraftBtn = document.getElementById('clear-draft');
+  var partialBanner = document.getElementById('partial-export-warning');
+  var partialText = document.getElementById('partial-warning-text');
+  var confirmPartialBtn = document.getElementById('confirm-partial-export');
+  var cancelPartialBtn = document.getElementById('cancel-partial-export');
+  var fallbackArea = document.getElementById('fallback-json');
+
+  function selectedDecision(card) {
+    var checked = card.querySelector('input[type="radio"]:checked');
+    return checked ? checked.value : '';
+  }
+
+  function setStatus(text, isError) {
+    if (!statusEl) return;
+    statusEl.textContent = text || '';
+    if (isError) {
+      statusEl.classList.add('is-error');
+    } else {
+      statusEl.classList.remove('is-error');
+    }
+  }
+
+  function setAutosave(text) {
+    if (autosaveEl) {
+      autosaveEl.textContent = text || '';
+    }
+  }
+
+  function hidePartialWarning() {
+    if (partialBanner) {
+      partialBanner.hidden = true;
+    }
+  }
+
+  function syncCardValidation(card, showMissingError) {
+    var dec = selectedDecision(card);
+    var noteEl = card.querySelector('.business-note');
+    var errEl = card.querySelector('.note-error');
+    var noteVal = (noteEl && noteEl.value || '').trim();
+    if (dec === 'wrong_definition') {
+      card.classList.add('note-required');
+      if (noteEl) noteEl.required = true;
+    } else {
+      card.classList.remove('note-required');
+      if (noteEl) noteEl.required = false;
+    }
+    if (dec === 'wrong_definition' && !noteVal && showMissingError) {
+      card.classList.add('missing-note');
+      if (errEl) {
+        errEl.textContent = 'Business note is required when Wrong definition is selected.';
+      }
+      return false;
+    }
+    if (dec !== 'wrong_definition' || noteVal) {
+      card.classList.remove('missing-note');
+      if (errEl) errEl.textContent = '';
+    }
+    return true;
+  }
+
+  var initialState = {
+    reviewer: (reviewerInput && reviewerInput.value) || '',
+    items: {}
+  };
+  cards.forEach(function (card) {
+    var cid = card.getAttribute('data-candidate-id') || '';
+    var noteEl = card.querySelector('.business-note');
+    initialState.items[cid] = {
+      decision: selectedDecision(card),
+      note: (noteEl && noteEl.value) || ''
+    };
+  });
+
+  function applyDomainFilter() {
+    var wanted = domainSelect ? (domainSelect.value || '').trim().toLowerCase() : '';
+    var visible = 0;
+    cards.forEach(function (card) {
+      if (!wanted) {
+        card.hidden = false;
+        card.style.display = '';
+        visible += 1;
+        return;
+      }
+      var raw = (card.getAttribute('data-domains') || '').toLowerCase();
+      var list = raw ? raw.split(',') : [];
+      var match = list.indexOf(wanted) !== -1;
+      card.hidden = !match;
+      card.style.display = match ? '' : 'none';
+      if (match) visible += 1;
+    });
+    updateProgress(visible, wanted);
+  }
+
+  function updateProgress(visibleCount, activeDomain) {
+    var done = 0;
+    cards.forEach(function (card) {
+      if (selectedDecision(card)) done += 1;
+    });
+    if (progressEl) {
+      var text = done + ' of ' + cards.length + ' decided';
+      if (activeDomain && typeof visibleCount === 'number') {
+        text += ' (showing ' + visibleCount + ' in ' + activeDomain + ')';
+      }
+      progressEl.textContent = text;
+    }
+  }
+
+  function saveDraft() {
+    var snapshot = {
+      reviewer: (reviewerInput && reviewerInput.value) || '',
+      items: {},
+      saved_at: new Date().toISOString()
+    };
+    cards.forEach(function (card) {
+      var cid = card.getAttribute('data-candidate-id') || '';
+      var noteEl = card.querySelector('.business-note');
+      snapshot.items[cid] = {
+        decision: selectedDecision(card),
+        note: (noteEl && noteEl.value) || ''
+      };
+    });
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(snapshot));
+      setAutosave('Draft saved locally in this browser.');
+    } catch (e) {
+      // Storage unavailable (private mode or locked file:// origin); continue safely.
+    }
+  }
+
+  function applyState(state) {
+    if (!state || typeof state !== 'object') return;
+    if (reviewerInput && typeof state.reviewer === 'string') {
+      reviewerInput.value = state.reviewer;
+    }
+    var items = state.items || {};
+    cards.forEach(function (card) {
+      var cid = card.getAttribute('data-candidate-id') || '';
+      var entry = items[cid];
+      var radios = card.querySelectorAll('input[type="radio"]');
+      var noteEl = card.querySelector('.business-note');
+      var targetDec = entry && typeof entry.decision === 'string' ? entry.decision : '';
+      Array.prototype.forEach.call(radios, function (radio) {
+        radio.checked = radio.value === targetDec;
+      });
+      if (noteEl && entry && typeof entry.note === 'string') {
+        noteEl.value = entry.note;
+      }
+      syncCardValidation(card, false);
+    });
+  }
+
+  function restoreDraft() {
+    try {
+      var raw = window.localStorage.getItem(storageKey);
+      if (!raw) return;
+      var parsed = JSON.parse(raw);
+      applyState(parsed);
+      setAutosave('Restored locally saved draft from this browser.');
+    } catch (e) {
+      // Ignore corrupt or unavailable localStorage gracefully.
+    }
+  }
+
+  function collectValidatedPayload() {
+    var reviewer = (reviewerInput && reviewerInput.value || '').trim();
+    if (!reviewer) {
+      setStatus('Enter your name in Reviewed by (human_verified_by) before exporting.', true);
+      if (reviewerInput) reviewerInput.focus();
+      return null;
+    }
+    var decisions = [];
+    var undecidedIds = [];
+    var missingNoteCards = [];
+    cards.forEach(function (card) {
+      var cid = card.getAttribute('data-candidate-id') || '';
+      var dec = selectedDecision(card);
+      if (!dec) {
+        undecidedIds.push(cid);
+        syncCardValidation(card, false);
+        return;
+      }
+      var noteEl = card.querySelector('.business-note');
+      var noteVal = (noteEl && noteEl.value || '').trim();
+      if (dec === 'wrong_definition' && !noteVal) {
+        syncCardValidation(card, true);
+        missingNoteCards.push(card);
+        return;
+      }
+      syncCardValidation(card, false);
+      decisions.push({
+        id: cid,
+        decision: dec,
+        business_note: noteVal,
+        human_verified_by: reviewer
+      });
+    });
+    if (missingNoteCards.length > 0) {
+      var missingIds = missingNoteCards.map(function (c) {
+        return c.getAttribute('data-candidate-id') || '';
+      });
+      setStatus(
+        'Cannot export: add a business note for ' + missingNoteCards.length +
+        ' Wrong definition item(s): ' + missingIds.join(', ') + '.',
+        true
+      );
+      if (domainSelect && domainSelect.value) {
+        domainSelect.value = '';
+        applyDomainFilter();
+      }
+      var firstNote = missingNoteCards[0].querySelector('.business-note');
+      if (firstNote) {
+        firstNote.focus();
+        if (typeof firstNote.scrollIntoView === 'function') {
+          firstNote.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+      return null;
+    }
+    if (decisions.length === 0) {
+      setStatus('Select at least one decision before exporting.', true);
+      return null;
+    }
+    return {
+      reviewer: reviewer,
+      decisions: decisions,
+      undecidedIds: undecidedIds
+    };
+  }
+
+  function performDownload(validated) {
+    hidePartialWarning();
+    var payload = {
+      schema_version: '1',
+      human_verified_by: validated.reviewer,
+      exported_at: new Date().toISOString(),
+      decisions: validated.decisions
+    };
+    var jsonText = JSON.stringify(payload, null, 2);
+    if (fallbackArea) {
+      fallbackArea.value = jsonText;
+      fallbackArea.style.display = 'block';
+    }
+    var remainingNote = validated.undecidedIds.length > 0
+      ? ' (' + validated.undecidedIds.length + ' undecided item(s) omitted).'
+      : '.';
+    try {
+      var blob = new Blob([jsonText], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'decisions.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setStatus('Exported ' + validated.decisions.length + ' decision(s) to decisions.json' + remainingNote, false);
+    } catch (err) {
+      setStatus('Copy the JSON below and save it as decisions.json' + remainingNote, false);
+    }
+  }
+
+  restoreDraft();
+  applyDomainFilter();
+
+  cards.forEach(function (card) {
+    card.addEventListener('change', function () {
+      syncCardValidation(card, false);
+      hidePartialWarning();
+      applyDomainFilter();
+      saveDraft();
+    });
+    var noteEl = card.querySelector('.business-note');
+    if (noteEl) {
+      noteEl.addEventListener('input', function () {
+        syncCardValidation(card, false);
+        saveDraft();
+      });
+    }
+  });
+
+  if (reviewerInput) {
+    reviewerInput.addEventListener('input', saveDraft);
+  }
+
+  if (domainSelect) {
+    domainSelect.addEventListener('change', applyDomainFilter);
+  }
+
+  if (clearDraftBtn) {
+    clearDraftBtn.addEventListener('click', function () {
+      try {
+        window.localStorage.removeItem(storageKey);
+      } catch (e) {
+        // Ignore unavailable localStorage.
+      }
+      applyState(initialState);
+      hidePartialWarning();
+      if (fallbackArea) {
+        fallbackArea.value = '';
+        fallbackArea.style.display = 'none';
+      }
+      applyDomainFilter();
+      setStatus('', false);
+      setAutosave('Saved draft cleared.');
+    });
+  }
+
+  if (exportBtn) {
+    exportBtn.addEventListener('click', function () {
+      var validated = collectValidatedPayload();
+      if (!validated) return;
+      if (validated.undecidedIds.length > 0) {
+        var previewIds = validated.undecidedIds.slice(0, 5).join(', ');
+        var extra = validated.undecidedIds.length > 5
+          ? ' and ' + (validated.undecidedIds.length - 5) + ' more'
+          : '';
+        if (partialText) {
+          partialText.textContent =
+            'Warning: ' + validated.undecidedIds.length + ' of ' + cards.length +
+            ' item(s) are still undecided (' + previewIds + extra +
+            '). Partial exports leave undecided rows blank in review.csv. ' +
+            'Review the remaining items or confirm a partial export below.';
+        }
+        if (partialBanner) {
+          partialBanner.hidden = false;
+        }
+        setStatus(
+          validated.undecidedIds.length + ' item(s) are still undecided. Confirm partial export above or finish reviewing.',
+          false
+        );
+        return;
+      }
+      performDownload(validated);
+    });
+  }
+
+  if (confirmPartialBtn) {
+    confirmPartialBtn.addEventListener('click', function () {
+      var validated = collectValidatedPayload();
+      if (!validated) return;
+      performDownload(validated);
+    });
+  }
+
+  if (cancelPartialBtn) {
+    cancelPartialBtn.addEventListener('click', function () {
+      hidePartialWarning();
+      setStatus('Partial export cancelled.', false);
+    });
+  }
+})();
+</script>
+</body>
+</html>

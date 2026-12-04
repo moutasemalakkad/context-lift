@@ -96,15 +96,34 @@ def executor_dialect(executor: Executor) -> str:
 
 @dataclass(frozen=True)
 class DbSpec:
-    kind: str                    # "sqlite", "duckdb" or "bigquery"
+    kind: str                    # "sqlite", "duckdb", "bigquery", "postgres", "snowflake", "databricks"
     spec: str                    # the --db value (parsed path for sqlite://)
     project: str | None = None   # billing project (bigquery)
     dataset: str | None = None   # "data_project.dataset" (bigquery), or None
+    role: str | None = None      # optional caller role / RLS identity
 
 
 def parse_db_spec(spec: str) -> DbSpec:
     if spec.startswith("duckdb://"):
         return DbSpec("duckdb", spec)
+    if spec.startswith(("postgresql://", "postgres://")):
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(spec)
+        role = (urllib.parse.parse_qs(parsed.query).get("role") or [None])[0]
+        return DbSpec("postgres", spec, role=role)
+    if spec.startswith("snowflake://"):
+        from .executor import parse_snowflake_uri
+
+        info = parse_snowflake_uri(spec)
+        return DbSpec("snowflake", spec, project=info.get("database"),
+                      dataset=info.get("schema"), role=info.get("role"))
+    if spec.startswith("databricks://"):
+        from .executor import parse_databricks_uri
+
+        info = parse_databricks_uri(spec)
+        return DbSpec("databricks", spec, project=info.get("catalog"),
+                      dataset=info.get("schema"), role=info.get("role"))
     if spec.startswith("sqlite://"):
         # Standard SQLAlchemy URI convention:
         #   sqlite:///relative.db   (3 slashes -> relative path "relative.db")
@@ -138,6 +157,12 @@ def is_bigquery(spec: str | None) -> bool:
     return bool(spec) and spec.startswith("bq://")
 
 
+def is_remote_warehouse(spec: str | None) -> bool:
+    return bool(spec) and spec.startswith((
+        "bq://", "postgresql://", "postgres://", "snowflake://", "databricks://",
+    ))
+
+
 def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
                   row_cap: int | None = DEFAULT_ROW_CAP,
                   maximum_bytes_billed: int = DEFAULT_MAX_BYTES,
@@ -145,12 +170,15 @@ def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SEC
                   use_query_cache: bool = True,
                   refuse_on_dry_run: bool = True,
                   max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
-                  memory_limit: str = "2GB") -> Executor:
-    """SQLiteExecutor for a SQLite path/URI, DuckDBExecutor for duckdb:// or
-    .duckdb/.ddb paths, BigQueryExecutor for bq://.
-    `use_query_cache` is BigQuery's result cache; SQLite/DuckDB have none.
-    `refuse_on_dry_run` off leaves the byte cap to BigQuery alone (see
-    BigQueryExecutor)."""
+                  memory_limit: str = "2GB",
+                  db_role: str | None = None) -> Executor:
+    """Instantiate the Executor named by `spec` (SQLite, DuckDB, Postgres,
+    Snowflake, Databricks, or BigQuery).
+
+    `db_role` passes an explicit caller role / RLS identity to warehouses that
+    support role scoping (`SET ROLE` on Postgres, `role=` on Snowflake, caller
+    role header on Databricks, role metadata on BigQuery).
+    """
     parsed = parse_db_spec(spec)
     if parsed.kind == "duckdb":
         from .executor import DuckDBExecutor
@@ -164,6 +192,33 @@ def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SEC
                               timeout_seconds=timeout_seconds,
                               memory_limit=memory_limit,
                               max_result_bytes=max_result_bytes)
+    if parsed.kind == "postgres":
+        from .executor import PostgresExecutor
+        return PostgresExecutor(
+            parsed.spec,
+            row_cap=row_cap,
+            timeout_seconds=timeout_seconds,
+            max_result_bytes=max_result_bytes,
+            db_role=db_role,
+        )
+    if parsed.kind == "snowflake":
+        from .executor import SnowflakeExecutor
+        return SnowflakeExecutor(
+            parsed.spec,
+            row_cap=row_cap,
+            timeout_seconds=timeout_seconds,
+            max_result_bytes=max_result_bytes,
+            db_role=db_role,
+        )
+    if parsed.kind == "databricks":
+        from .executor import DatabricksExecutor
+        return DatabricksExecutor(
+            parsed.spec,
+            row_cap=row_cap,
+            timeout_seconds=timeout_seconds,
+            max_result_bytes=max_result_bytes,
+            db_role=db_role,
+        )
     if parsed.kind == "sqlite":
         return SQLiteExecutor(parsed.spec, row_cap=row_cap, timeout_seconds=timeout_seconds,
                               max_result_bytes=max_result_bytes)
@@ -173,6 +228,7 @@ def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SEC
         maximum_bytes_billed=maximum_bytes_billed, row_cap=row_cap,
         timeout_seconds=timeout_seconds, use_query_cache=use_query_cache,
         refuse_on_dry_run=refuse_on_dry_run, max_result_bytes=max_result_bytes,
+        db_role=db_role,
     )
 
 
@@ -216,7 +272,7 @@ def describe_tables(executor: Executor, tables: list[str] | None = None,
     dialect = executor_dialect(executor)
     if dialect == "sqlite":
         return _sqlite_tables(executor, wanted)
-    if dialect == "duckdb":
+    if dialect in ("duckdb", "postgres", "snowflake", "databricks"):
         return _duckdb_tables(executor, wanted, datasets)
     if dialect == "bigquery":
         found: list[TableInfo] = []
@@ -228,7 +284,8 @@ def describe_tables(executor: Executor, tables: list[str] | None = None,
         return custom_hook(tables=tables, datasets=datasets)
     raise NotImplementedError(
         f"dialect {dialect!r} is not supported by describe_tables; supported built-ins "
-        "are 'sqlite', 'duckdb', and 'bigquery', or implement describe_tables() on the executor"
+        "are 'sqlite', 'duckdb', 'postgres', 'snowflake', 'databricks', and 'bigquery', "
+        "or implement describe_tables() on the executor"
     )
 
 

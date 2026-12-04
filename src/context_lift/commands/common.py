@@ -499,15 +499,19 @@ def _default_executor_for(args: argparse.Namespace, row_cap: int | None | object
         or getattr(args, "max_billed_bytes", None)
         or DEFAULT_MAX_BYTES
     )
+    db_role = getattr(args, "db_role", None)
     try:
         return make_executor(
             args.db, timeout_seconds=timeout, row_cap=effective_row_cap,
             maximum_bytes_billed=max_bytes,
             use_query_cache=use_query_cache,
-            max_result_bytes=DEFAULT_MAX_RESULT_BYTES)
+            max_result_bytes=DEFAULT_MAX_RESULT_BYTES,
+            db_role=db_role)
     except ImportError:
-        raise SystemExit(f"--db {args.db}: the [bigquery] extra is not installed in "
-                         f"this Python ({sys.executable}): uv pip install -e '.[bigquery]'")
+        kind = parse_db_spec(args.db).kind
+        extra = kind if kind in ("bigquery", "duckdb", "postgres", "snowflake", "databricks") else "bigquery"
+        raise SystemExit(f"--db {args.db}: the [{extra}] extra is not installed in "
+                         f"this Python ({sys.executable}): pip install 'contextlift[{extra}]'")
 
 
 def _executor_for(args: argparse.Namespace, *pos_args, **kwargs):
@@ -1121,6 +1125,58 @@ def _make_runner(
         return CommandRunner(
             cmd,
             timeout=getattr(args, "timeout", None) or 120.0,
+            usd_per_call=getattr(args, "usd_per_call", None),
+            max_turns=int(getattr(args, "max_turns", 1) or 1),
+            clarifier_cmd=getattr(args, "clarifier_cmd", None),
+        )
+
+    if choice.startswith("openai:") or choice == "openai":
+        from ..runners.openai_compat import OpenAICompatRunner
+
+        _, _, model_name = choice.partition(":")
+        resolved_model = (
+            model_name.strip()
+            or (getattr(args, "model", None) if getattr(args, "model", None) != "LATEST_GA_MODEL" else None)
+            or "gpt-4o-mini"
+        )
+        spec_db = getattr(args, "db", None) or _workspace_db_spec(args)
+        dialect = getattr(args, "dialect", None) or (
+            parse_db_spec(spec_db).kind if spec_db else "SQLite"
+        )
+        schema_path = getattr(args, "schema", None)
+        schema_txt = pathlib.Path(schema_path).read_text(encoding="utf-8") if schema_path else ""
+        return OpenAICompatRunner(
+            model=resolved_model,
+            base_url=getattr(args, "base_url", None),
+            dialect=dialect,
+            schema=schema_txt,
+            timeout=getattr(args, "timeout", None) or 120.0,
+            budget_usd=getattr(args, "budget", None),
+            usd_per_call=getattr(args, "usd_per_call", None),
+        )
+
+    if choice.startswith("anthropic:") or choice == "anthropic":
+        from ..runners.openai_compat import AnthropicRunner
+
+        _, _, model_name = choice.partition(":")
+        resolved_model = (
+            model_name.strip()
+            or (getattr(args, "model", None) if getattr(args, "model", None) != "LATEST_GA_MODEL" else None)
+            or "claude-sonnet-4-20250514"
+        )
+        spec_db = getattr(args, "db", None) or _workspace_db_spec(args)
+        dialect = getattr(args, "dialect", None) or (
+            parse_db_spec(spec_db).kind if spec_db else "SQLite"
+        )
+        schema_path = getattr(args, "schema", None)
+        schema_txt = pathlib.Path(schema_path).read_text(encoding="utf-8") if schema_path else ""
+        return AnthropicRunner(
+            model=resolved_model,
+            base_url=getattr(args, "base_url", None),
+            dialect=dialect,
+            schema=schema_txt,
+            timeout=getattr(args, "timeout", None) or 120.0,
+            budget_usd=getattr(args, "budget", None),
             usd_per_call=getattr(args, "usd_per_call", None),
         )
 
@@ -2295,8 +2351,8 @@ from ..conventions import MIN_TIMES as CONVENTION_MIN_TIMES
 
 
 DB_HELP = (
-    "path to a SQLite or .duckdb/.ddb database, duckdb://PATH, "
-    "or bq://PROJECT[/DATASET] for BigQuery"
+    "database URI or path: SQLite path, .duckdb / duckdb://PATH, "
+    "postgresql://..., snowflake://..., databricks://..., or bq://PROJECT[/DATASET]"
 )
 
 
@@ -2326,6 +2382,10 @@ def _add_warehouse_flags(command_parser: argparse.ArgumentParser,
     run pass $12.41 against an $8.89 estimate with nothing to halt it, and
     the help had promised a budget.
     """
+    command_parser.add_argument(
+        "--db-role", default=None, metavar="ROLE",
+        help="Explicit warehouse caller role / identity for RLS & masking policy honoring "
+             "(Postgres SET ROLE, Snowflake role=, Databricks caller header, BigQuery metadata)")
     command_parser.add_argument(
         "--max-bytes", type=_byte_size, default=DEFAULT_MAX_BYTES, metavar="SIZE",
         help="BigQuery: refuse any single query whose dry-run scans more than "

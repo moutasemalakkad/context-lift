@@ -13,12 +13,12 @@ Require contextlift
 
 Set Shell bash
 Set FontSize 13
-Set Width 1060
-Set Height 760
-Set Padding 18
+Set Width 1180
+Set Height 640
+Set Padding 20
 Set Theme "Catppuccin Mocha"
 Set Framerate 24
-Set TypingSpeed 55ms
+Set TypingSpeed 50ms
 
 # Set a bare prompt and clean /tmp path so the follow-up commands fit cleanly.
 Hide
@@ -26,8 +26,8 @@ Type "export TMPDIR=/tmp PS1='$ ' && clear"
 Enter
 Show
 
-Sleep 500ms
-Type "contextlift demo"
 Sleep 400ms
+Type "contextlift demo"
+Sleep 350ms
 Enter
-Sleep 7s
+Sleep 6s

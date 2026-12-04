@@ -24,16 +24,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA = ROOT / "docs" / "assets" / "results.json"
 
 # Geometry in SVG user units (CSS pixels at width=100%).
-WIDTH = 880
-PAD_L = 4          # keep glyphs off the left edge
-BAR_X = 312        # left edge of the diverging forest-plot area
-BAR_W = 366        # plot width (-20 to +50 points)
-NUM_X = 762        # right-aligned numeric lift + CI column (never collides with whiskers)
-VERDICT_X = 778    # left-aligned verdict + p-value column
-ROW_H = 46
-DIVIDER_GAP = 12   # subtle breathing room between proven gains and null/loss rows
-TOP = 30           # room for the axis labels above the first row
-BOT = 26           # room for the footnote under the last row
+WIDTH = 900
+PAD_L = 24         # card inner left padding
+BAR_X = 330        # left edge of the diverging forest-plot area
+BAR_W = 354        # plot width (-20 to +50 points)
+NUM_X = 768        # right-aligned numeric lift + CI column (never collides with whiskers)
+VERDICT_X = 784    # left-aligned verdict + p-value column
+ROW_H = 48
+DIVIDER_GAP = 14   # subtle breathing room between proven gains and null/loss rows
+HEADER_H = 44      # card micro-header bar above axis labels
+TOP = HEADER_H + 30  # room for the axis labels above the first row
+BOT = 34           # room for the footnote inside the card bottom
 BAR_H = 10         # translucent directional mass behind each point + whisker
 AXIS_MIN = -20.0   # must cover the widest negative interval (-17.0 on Toxicology)
 AXIS_MAX = 50.0    # must cover the widest positive interval (+43.6 on BIRD 3-db)
@@ -43,9 +44,11 @@ THEMES = {
     "light": dict(
         fg="#1f2328",
         dim="#59636e",
-        grid="#e1e6eb",
+        grid="#e6ebf0",
         zero="#8c959f",
-        bg="none",
+        card_bg="#ffffff",
+        card_border="#d0d7de",
+        header_rule="#e6ebf0",
         good="#1a7f37",
         weak="#6e7781",
         loss="#cf222e",
@@ -54,9 +57,11 @@ THEMES = {
     "dark": dict(
         fg="#f0f6fc",
         dim="#9198a1",
-        grid="#2b313a",
+        grid="#21262d",
         zero="#6e7681",
-        bg="none",
+        card_bg="#0d1117",
+        card_border="#30363d",
+        header_rule="#21262d",
         good="#3fb950",
         weak="#8b949e",
         loss="#f85149",
@@ -137,6 +142,16 @@ def draw(results: list[dict], theme: str) -> str:
         f'font-family="{font}" role="img" '
         f'aria-label="Accuracy lift across {len(results)} measured runs, '
         f'showing proven gains, null BI exports, and retrieval losses.">',
+        f'<rect x="1" y="1" width="{WIDTH - 2}" height="{height - 2}" rx="12" '
+        f'fill="{c["card_bg"]}" stroke="{c["card_border"]}" stroke-width="1"/>',
+        f'<text x="{PAD_L}" y="27" fill="{c["dim"]}" font-size="10.5" font-weight="600" '
+        f'letter-spacing="0.07em" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">'
+        f'MEASURED ACCURACY LIFT · COMMITTED RUNS · 95% PAIRED TANGO CI</text>',
+        f'<text x="{WIDTH - PAD_L}" y="27" fill="{c["dim"]}" font-size="10.5" '
+        f'text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">'
+        f'per-question percentage points</text>',
+        f'<line x1="{PAD_L}" y1="{HEADER_H - 4}" x2="{WIDTH - PAD_L}" '
+        f'y2="{HEADER_H - 4}" stroke="{c["header_rule"]}" stroke-width="1"/>',
     ]
 
     # Vertical gridlines and axis labels above the plot area.
@@ -163,7 +178,7 @@ def draw(results: list[dict], theme: str) -> str:
         if divider_idx is not None and i == divider_idx:
             div_y = TOP + i * ROW_H + DIVIDER_GAP / 2 - 4
             out.append(
-                f'<line x1="{PAD_L}" y1="{div_y:.1f}" x2="{WIDTH - 4}" '
+                f'<line x1="{PAD_L}" y1="{div_y:.1f}" x2="{WIDTH - PAD_L}" '
                 f'y2="{div_y:.1f}" stroke="{c["rule"]}" stroke-width="1" '
                 f'stroke-dasharray="3 3"/>'
             )
@@ -243,7 +258,7 @@ def draw(results: list[dict], theme: str) -> str:
         "Negative arm-vs-arm rows show the full blob outperforming selection."
     )
     out.append(
-        f'<text x="{PAD_L}" y="{height - 9}" fill="{c["dim"]}" '
+        f'<text x="{PAD_L}" y="{height - 14}" fill="{c["dim"]}" '
         f'font-size="10">{foot}</text>'
     )
     out.append("</svg>")

@@ -1,0 +1,33 @@
+# contextlift
+
+> GitHub-native Context CI for AI SQL agents, dbt semantic layers, and enterprise data warehouses. Pure Python stdlib core (zero core dependencies), Apache-2.0.
+
+contextlift measures whether written business context (Markdown rules, dbt MetricFlow YAML, Snowflake Semantic Views, Apache Ossie, LookML, or catalog docs) actually improves SQL execution accuracy on your real database. It runs fail-closed read-only SQL diffs, paired McNemar tests with 95% Tango intervals on sealed holdouts, zero-LLM Cross-Layer Conflict Radar, AST rule blame attribution, offline Business Steward sign-off packs, cryptographic attestation, and a certified stdio MCP runtime server.
+
+## Quickstart
+
+- Zero-install offline demo: `uvx contextlift demo`
+- Install with local DuckDB + YAML: `pip install "contextlift[duckdb,yaml]"`
+- Optional cloud warehouse extras: `[postgres]`, `[snowflake]`, `[databricks]`, `[bigquery]`
+- Bootstrap a workspace: `contextlift init --db duckdb://warehouse.duckdb --dbt .`
+- Run zero-LLM Cross-Layer Conflict Radar: `contextlift lint --spec spec/ --dbt . --db duckdb://warehouse.duckdb`
+- Run a paired round with attestation: `contextlift --workspace ws round --db ... --spec spec/ --golds golds.csv --attestation-out ws/attestation.json`
+- Serve certified context over MCP stdio: `contextlift serve-mcp --spec spec/ --attestation ws/attestation.json`
+
+## Core Documentation
+
+- [README](README.md): Overview, measured empirical results, GitHub Action, and stack matrix
+- [Quickstart](docs/QUICKSTART.md): 5-minute local DuckDB/dbt/OpenAI/Claude path and cloud warehouse guides
+- [Walkthrough](docs/WALKTHROUGH.md): Full two-round held-out measurement opening with an UNDERPOWERED refusal
+- [Formats](docs/FORMATS.md): Every CSV, JSON, spec directory, and workspace schema
+- [Methodology](docs/METHODOLOGY.md): Paired McNemar math, 95% Tango intervals, holdout sealing, and guardrails
+- [Case Study](docs/CASE_STUDY.md): All committed empirical campaigns, negative results, and retraction log
+- [Security & Data](docs/SECURITY-AND-DATA.md): Fail-closed read-only SQL execution rails and secret hygiene
+- [Authoring](docs/AUTHORING.md): Adding custom warehouses or runners via structural Python protocols
+
+## Optional
+
+- [Full LLM Reference](llms-full.txt): Complete CLI command map, architecture, and empirical benchmarks
+- [MCP Registry Manifest](server.json): Standard stdio MCP server definition for `contextlift serve-mcp`
+- [GitHub Action](action.yml): Composite PR gate action for GitHub Actions
+- [Pre-Commit Hook](.pre-commit-hooks.yaml): Local `contextlift-lint` pre-commit configuration

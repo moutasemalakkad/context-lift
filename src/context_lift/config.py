@@ -43,6 +43,7 @@ KNOWN_KEYS = frozenset({
     "reps",
     "timeout",
     "row_cap",
+    "policy",
 })
 
 _INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9_]*)$")
@@ -404,6 +405,10 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(out[num_key], bool) or not isinstance(out[num_key], (int, float)):
                 raise ValueError(f"config {num_key!r} must be a number, got {out[num_key]!r}")
             out[num_key] = float(out[num_key])
+
+    if "policy" in out and out["policy"] is not None:
+        if not isinstance(out["policy"], dict):
+            raise ValueError(f"config 'policy' must be a mapping, got {type(out['policy']).__name__}")
 
     return out
 

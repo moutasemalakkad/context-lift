@@ -99,6 +99,15 @@ class QuestionResult:
     # for a routing report), so a comparison can count answers that changed
     # at all against answers that changed correctness. None in older reports.
     answer: str | None = None
+    # Multi-turn, MCP, refusal, lookup, and cost telemetry (optional defaults
+    # preserve full compatibility with older saved reports).
+    turns: int = 0
+    tool_calls: tuple[dict, ...] = ()
+    clarification_asked: bool = False
+    cost_usd: float | None = None
+    warehouse_cost_usd: float | None = None
+    matched_example: str | None = None
+    refused: bool = False
 
 
 ROWS_PREVIEW_CAP = 5
@@ -141,19 +150,34 @@ class EvalReport:
 
     def to_dict(self) -> dict:
         """Serializable form, so a scored run survives the process that made it."""
+        rows: list[dict] = []
+        for r in self.results:
+            entry: dict = {
+                "id": r.id, "question": r.question, "verdict": r.verdict,
+                "execution_correct": r.execution_correct,
+                "adjusted_correct": r.adjusted_correct,
+                "judged": r.judged, "judge_verdict": r.judge_verdict,
+                "detail": r.detail, "rows_preview": r.rows_preview,
+                "answer": r.answer,
+            }
+            if r.turns:
+                entry["turns"] = r.turns
+            if r.tool_calls:
+                entry["tool_calls"] = list(r.tool_calls)
+            if r.clarification_asked:
+                entry["clarification_asked"] = True
+            if r.cost_usd is not None:
+                entry["cost_usd"] = r.cost_usd
+            if r.warehouse_cost_usd is not None:
+                entry["warehouse_cost_usd"] = r.warehouse_cost_usd
+            if r.matched_example is not None:
+                entry["matched_example"] = r.matched_example
+            if r.refused or r.verdict == REFUSED:
+                entry["refused"] = True
+            rows.append(entry)
         return {
             "n_total": self.n_total,
-            "results": [
-                {
-                    "id": r.id, "question": r.question, "verdict": r.verdict,
-                    "execution_correct": r.execution_correct,
-                    "adjusted_correct": r.adjusted_correct,
-                    "judged": r.judged, "judge_verdict": r.judge_verdict,
-                    "detail": r.detail, "rows_preview": r.rows_preview,
-                    "answer": r.answer,
-                }
-                for r in self.results
-            ],
+            "results": rows,
         }
 
     def correctness_vector(self, adjusted: bool = False) -> list[bool]:
@@ -221,11 +245,21 @@ def save_report(report: EvalReport, path: str | pathlib.Path) -> pathlib.Path:
     return atomic_write_json(path, report.to_dict(), indent=1)
 
 
+def _question_result_from_dict(raw: dict) -> QuestionResult:
+    allowed = {f.name for f in dataclasses.fields(QuestionResult)}
+    clean = {k: v for k, v in raw.items() if k in allowed}
+    if "tool_calls" in clean and isinstance(clean["tool_calls"], list):
+        clean["tool_calls"] = tuple(clean["tool_calls"])
+    if "refused" not in clean and clean.get("verdict") == REFUSED:
+        clean["refused"] = True
+    return QuestionResult(**clean)
+
+
 def load_report(path: str | pathlib.Path, confidence: float = 0.95) -> EvalReport:
     """Read a scored run back. Rates are recomputed, not stored, so a report
     reloaded at a different confidence level is still correct."""
     data = json.loads(pathlib.Path(path).read_text())
-    results = [QuestionResult(**r) for r in data["results"]]
+    results = [_question_result_from_dict(r) for r in data["results"]]
     return _report_from_results(results, confidence)
 
 
@@ -234,13 +268,12 @@ def _load_checkpoint_results(checkpoint: str | pathlib.Path) -> dict[str, Questi
     path = pathlib.Path(checkpoint)
     if not path.exists():
         return {}
-    allowed_fields = {f.name for f in dataclasses.fields(QuestionResult)}
     done: dict[str, QuestionResult] = {}
     for rec in JsonlCheckpoint(path).read_records():
         if "id" not in rec or "verdict" not in rec:
             continue
-        clean = {k: v for k, v in rec.items() if k in allowed_fields}
-        done[str(clean["id"])] = QuestionResult(**clean)
+        qr = _question_result_from_dict(rec)
+        done[str(qr.id)] = qr
     return done
 
 
@@ -394,6 +427,7 @@ def _evaluate_one(
         return QuestionResult(
             id_, question, REFUSED, False, False, False, "",
             refusal_detail,
+            refused=True,
         )
 
     pred = answers.pred(pred_sql)
@@ -491,6 +525,7 @@ def evaluate(
     workers: int = 1,
     error_classes: dict[str, str] | None = None,
     error_details: dict[str, str] | None = None,
+    telemetry: dict[str, dict] | None = None,
 ) -> EvalReport:
     """Score every prediction and return an EvalReport.
 
@@ -558,7 +593,22 @@ def evaluate(
             error_classes=error_classes,
             error_details=error_details,
         )
-        scored = dataclasses.replace(scored, answer=prediction[3])
+        meta = (telemetry or {}).get(prediction[0]) or {}
+        pred_exec = answers.known.get(prediction[3]) if prediction[3] is not None else None
+        wh_cost = getattr(pred_exec, "cost_usd", None) if pred_exec is not None else None
+        raw_tc = meta.get("tool_calls") or ()
+        tc_tuple = tuple(raw_tc) if isinstance(raw_tc, (list, tuple)) else ()
+        scored = dataclasses.replace(
+            scored,
+            answer=prediction[3],
+            turns=int(meta.get("turns") or 0),
+            tool_calls=tc_tuple,
+            clarification_asked=bool(meta.get("clarification_asked", False)),
+            cost_usd=meta.get("cost_usd"),
+            warehouse_cost_usd=wh_cost if wh_cost is not None else meta.get("warehouse_cost_usd"),
+            matched_example=meta.get("matched_example"),
+            refused=bool(scored.refused or scored.verdict == REFUSED or meta.get("refused", False)),
+        )
         with save_lock:
             slots[index] = scored
             if ckpt is not None:

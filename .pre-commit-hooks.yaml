@@ -1,0 +1,8 @@
+- id: contextlift-lint
+  name: Context-Lift Spec & Cross-Layer Lint
+  description: Run zero-LLM context lint and Cross-Layer Conflict Radar across rules, schemas, dbt, Snowflake Semantic Views, Apache Ossie, and LookML.
+  entry: contextlift lint
+  language: python
+  pass_filenames: false
+  files: \.(md|ya?ml|json|lkml|sql)$
+  args: ["--spec", "spec/"]

@@ -247,3 +247,179 @@ def _cmd_pr_summary(args: argparse.Namespace) -> int:
         return 0
     sys.stdout.write(rendered if rendered.endswith("\n") else rendered + "\n")
     return 0
+
+
+def _cmd_verify_attestation(args: argparse.Namespace) -> int:
+    """Verify hash integrity, optional HMAC signature, and hash chain on an attestation.json."""
+    from ..attest import verify_attestation
+
+    _require_file(args.file, "attestation JSON")
+    ok, errors = verify_attestation(
+        args.file,
+        sign_key=getattr(args, "sign_key", None),
+        require_signature=bool(getattr(args, "require_signature", False)),
+        prev_attestation=getattr(args, "prev", None),
+    )
+    payload = {
+        "file": str(args.file),
+        "verified": ok,
+        "errors": errors,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+    elif ok:
+        print(f"[ok] attestation verified: {args.file}")
+    else:
+        print(f"[FAIL] attestation invalid: {args.file}")
+        for err in errors:
+            print(f"  - {err}")
+    return 0 if ok else 1
+
+
+def _cmd_export_otel(args: argparse.Namespace) -> int:
+    """Export an attestation or round/ablate report as OpenTelemetry OTLP JSON."""
+    from ..attest import build_otel_export
+    from ..io_atomic import atomic_write_json
+
+    _require_file(args.input, "attestation or report JSON (--input)")
+    raw = json.loads(pathlib.Path(args.input).read_text(encoding="utf-8"))
+    otel = build_otel_export(raw, service_name=getattr(args, "service_name", "contextlift") or "contextlift")
+    if getattr(args, "out", None):
+        atomic_write_json(args.out, otel, indent=2)
+        if getattr(args, "json", False):
+            print(json.dumps(otel, indent=2))
+        else:
+            print(f"wrote OpenTelemetry JSON -> {args.out}")
+        return 0
+    print(json.dumps(otel, indent=2))
+    return 0
+
+
+def _cmd_ingest_failures(args: argparse.Namespace) -> int:
+    """Ingest vendor-neutral production failure JSONL into a Steward review sheet."""
+    from ..ingest import ingest_failures
+
+    executor = None
+    dialect = None
+    if getattr(args, "db", None):
+        executor = _executor_for(args)
+        dialect = parse_db_spec(args.db).kind
+    summary = ingest_failures(args.input, args.out, executor=executor, dialect=dialect)
+    if _emit_json(args, summary):
+        return 0
+    print(
+        f"ingested {summary.kept_rows} failure(s) from {summary.input_rows} row(s) -> {summary.out_path} "
+        f"(deduped {summary.duplicates_dropped}, read-only blocked {summary.read_only_blocked}"
+        + (f", db checked {summary.db_checked}, db failed {summary.db_failed}" if summary.db_checked else "")
+        + ")"
+    )
+    print(f"next: contextlift review --sheet {summary.out_path} --html"
+          + (f" --db {args.db}" if getattr(args, "db", None) else ""))
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    """Bootstrap contextlift.yaml, starter spec/, and initial candidates in a repo."""
+    from ..init_cmd import run_init
+
+    res = run_init(
+        getattr(args, "dir", ".") or ".",
+        db=getattr(args, "db", None),
+        sql_dir=getattr(args, "sql_dir", None),
+        force=bool(getattr(args, "force", False)),
+    )
+    if _emit_json(args, res):
+        return 0
+    print(f"initialized contextlift in {res.project_dir}")
+    print(f"  config : {res.config_path}")
+    print(f"  spec   : {res.spec_dir}")
+    if res.detected_db:
+        print(f"  db     : {res.detected_db}")
+    if res.detected_dbt:
+        print("  dbt    : detected dbt_project.yml")
+    if res.candidates_path:
+        print(f"  golds  : bootstrapped {res.candidates_count} candidate(s) -> {res.candidates_path}")
+    print("\nnext 3 steps:")
+    for idx, cmd in enumerate(res.next_commands, start=1):
+        print(f"  {idx}. {cmd}")
+    return 0
+
+
+def _cmd_compile(args: argparse.Namespace) -> int:
+    """Compile a contextlift spec to ossie, snowflake-yaml, or dbt-yaml with proof metadata."""
+    from ..compiler import compile_spec
+
+    spec = _spec_for(args)
+    rendered, meta = compile_spec(
+        spec,
+        args.target,
+        out_path=args.out,
+        attestation=getattr(args, "attestation", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(meta, indent=2))
+        return 0
+    if args.out:
+        print(
+            f"compiled spec -> {args.out} "
+            f"(target={meta['target']}, arm_id={meta['arm_id']}, "
+            f"{meta['tables']} tables, {meta['metrics']} metrics)"
+        )
+    else:
+        sys.stdout.write(rendered)
+    return 0
+
+
+def _cmd_serve_mcp(args: argparse.Namespace) -> int:
+    """Run the zero-dependency JSON-RPC 2.0 stdio MCP server over a certified Arm."""
+    from ..mcp_server import CertifiedContextMCPServer
+
+    spec = _spec_for(args)
+    server = CertifiedContextMCPServer(
+        spec,
+        db=getattr(args, "db", None),
+        attestation_path=getattr(args, "attestation", None),
+        sign_key=getattr(args, "sign_key", None),
+    )
+    return server.serve_stdio()
+
+
+def _cmd_suggest(args: argparse.Namespace) -> int:
+    """Propose lint- and leak-screened rule patches strictly from curate-set failures."""
+    from ..io_atomic import atomic_write_text
+    from ..suggest import suggest_patches
+
+    holdout_ids_path = getattr(args, "holdout_ids", None)
+    if holdout_ids_path is None and getattr(args, "workspace", None):
+        cand_h = pathlib.Path(args.workspace) / "holdout_ids.txt"
+        if cand_h.is_file():
+            holdout_ids_path = str(cand_h)
+
+    holdout_golds = None
+    if getattr(args, "holdout_golds", None):
+        _require_file(args.holdout_golds, "holdout golds CSV (--holdout-golds)")
+        holdout_golds = [
+            (r["id"], r.get("question", ""), r.get("gold_sql", ""))
+            for r in csv.DictReader(open(args.holdout_golds, newline="", encoding="utf-8"))
+        ]
+
+    res = suggest_patches(
+        args.report,
+        args.spec,
+        curate_ids_path=getattr(args, "curate_ids", None),
+        holdout_ids_path=holdout_ids_path,
+        attribution_path=getattr(args, "attribution", None),
+        holdout_golds=holdout_golds,
+        db=getattr(args, "db", None),
+        proposer_cmd=getattr(args, "proposer_cmd", None),
+    )
+    if getattr(args, "out", None):
+        atomic_write_text(args.out, res.to_markdown())
+        if not getattr(args, "json", False):
+            print(f"wrote {len(res.candidates)} candidate patch(es) -> {args.out}")
+    if getattr(args, "json", False):
+        print(json.dumps(res.to_dict(), indent=2))
+        return 0
+    if not getattr(args, "out", None):
+        sys.stdout.write(res.to_markdown())
+    return 0

@@ -205,12 +205,19 @@ from .commands.workspace_cmds import (
     _cmd_pin,
 )
 from .commands.tools_cmds import (
+    _cmd_compile,
     _cmd_doc_coverage,
     _cmd_estate_shape,
+    _cmd_export_otel,
+    _cmd_ingest_failures,
+    _cmd_init,
     _cmd_pr_summary,
     _cmd_resolvable_lift,
     _cmd_scan,
+    _cmd_serve_mcp,
     _cmd_spec_schema,
+    _cmd_suggest,
+    _cmd_verify_attestation,
 )
 from .commands.parser import (
     CORE_VERBS,

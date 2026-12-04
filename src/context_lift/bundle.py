@@ -40,7 +40,9 @@ from collections import Counter
 
 from . import __version__
 from .ablate import (UNGATED_WORD, AblationReport, ablate, pool,
-                     question_level_lift, safety_word, verdict_word)
+                     question_level_lift, questions_for_target, safety_word,
+                     verdict_word)
+from .attest import verify_attestation
 from .attribute import attribute, parse_rules
 from .backends_db import parse_db_spec
 from .harness import EvalReport, load_report
@@ -375,6 +377,9 @@ def _ablate_reading(ablation: AblationReport) -> dict:
     low, high = ablation.lift_interval()
     word, p_defended = verdict_word(ablation)
     test = ablation.defended
+    n_needed = None
+    if word == "NOT PROVEN" and abs(ablation.lift) > 0:
+        n_needed = questions_for_target(round(abs(ablation.lift) * 100.0, 1))
     return {"word": word, "p_text": fmt_p(p_defended),
             "without_text": f"{ablation.without_context.point:.1%}",
             "with_text": f"{ablation.with_context.point:.1%}",
@@ -382,8 +387,60 @@ def _ablate_reading(ablation: AblationReport) -> dict:
             "lift_interval_text": f"[{low:+.1%}, {high:+.1%}]".replace("%", ""),
             "fixed": test.c, "broke": test.b,
             "n_questions": ablation.n_defended, "n_reps": ablation.n_reps or 1,
+            "n_needed": n_needed,
             "sentences": ablation.verdict_sentences(),
             "broke_ids": list(ablation.broke_ids), "fixed_ids": list(ablation.fixed_ids)}
+
+
+def _safe_broke_shapes(
+    workspace: pathlib.Path,
+    manifest: dict,
+    broke_ids: list[str],
+) -> dict[str, int]:
+    """Count non-leaking failure shapes on broken holdout IDs without exposing
+    any holdout question text, SQL, or answer rows."""
+    if not broke_ids:
+        return {}
+    base_broke = {qid.split("#rep")[0] for qid in broke_ids}
+    with_inputs = manifest.get("inputs", {}).get("with_report")
+    records = with_inputs if isinstance(with_inputs, list) else ([with_inputs] if isinstance(with_inputs, dict) else [])
+    run_id = manifest.get("run_id") or ""
+    counts: Counter = Counter()
+    seen: set[str] = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        candidate_path = None
+        if rec.get("copy") and run_id:
+            p = workspace / "runs" / run_id / rec["copy"]
+            if p.is_file():
+                candidate_path = p
+        if candidate_path is None and rec.get("path"):
+            p = pathlib.Path(rec["path"])
+            if p.is_file():
+                candidate_path = p
+        if candidate_path is None:
+            continue
+        try:
+            rep = load_report(candidate_path)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        for res in rep.results:
+            bid = res.id.split("#rep")[0]
+            if bid not in base_broke or bid in seen or res.execution_correct:
+                continue
+            seen.add(bid)
+            verdict = (res.verdict or "").upper()
+            detail = res.detail or ""
+            if verdict == "MISMATCH" and _more_columns(detail):
+                counts["extra-column mismatch"] += 1
+            elif verdict in ("ERROR", "EXEC_ERROR", "SQL_ERROR", "TIMEOUT", "REFUSED"):
+                counts["execution or syntax error"] += 1
+            elif verdict == "EMPTY":
+                counts["empty result"] += 1
+            else:
+                counts["value mismatch"] += 1
+    return dict(counts.most_common())
 
 
 def _values(value) -> list:
@@ -449,7 +506,12 @@ def holdout_readings(workspace: pathlib.Path, index: dict) -> list[dict]:
             except (OSError, ValueError):
                 data = None
         if data and run["command"] == "ablate":
-            entry.update(_ablate_reading(_ablation_from_dict(data)))
+            reading_dict = _ablate_reading(_ablation_from_dict(data))
+            if reading_dict.get("broke_ids"):
+                reading_dict["broke_shapes"] = _safe_broke_shapes(
+                    workspace, manifest, reading_dict["broke_ids"]
+                )
+            entry.update(reading_dict)
         elif data and run["command"] == "climb":
             entry["rounds"] = [{"label": r["label"], "rate_text": f"{r['rate']['point']:.1%}"}
                                for r in data.get("rounds", [])]
@@ -1043,11 +1105,43 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
                                 arms[baseline]["label"], arms[candidate]["label"]),
     }
 
+    attestation_info = None
+    attestation_path = workspace / "attestation.json"
+    if attestation_path.is_file():
+        try:
+            att_raw = json.loads(attestation_path.read_text(encoding="utf-8"))
+            att_ok, att_errors = verify_attestation(att_raw)
+            sig = att_raw.get("signature") if isinstance(att_raw, dict) else None
+            policy_blk = att_raw.get("policy") if isinstance(att_raw, dict) else None
+            policy_passed = (
+                policy_blk.get("passed")
+                if isinstance(policy_blk, dict) and policy_blk.get("enforced")
+                else None
+            )
+            attestation_info = {
+                "present": True,
+                "ok": bool(att_ok),
+                "bundle_sha256": str(att_raw.get("content_sha256") or "")[:12] if isinstance(att_raw, dict) else "",
+                "signed": bool(sig),
+                "policy_passed": policy_passed,
+                "errors": list(att_errors),
+            }
+        except (OSError, ValueError, TypeError):
+            attestation_info = {
+                "present": True,
+                "ok": False,
+                "bundle_sha256": "",
+                "signed": False,
+                "policy_passed": None,
+                "errors": ["attestation.json could not be parsed"],
+            }
+
     return {
         "contextlift_version": __version__,
         "workspace": index["workspace"],
         "generated_at": index["generated_at"],
         "identity": identity,
+        "attestation": attestation_info,
         "n_holdout": n_holdout,
         "answer_key": answer_key,
         "context_file": cand.get("context_file") or "",
@@ -1466,6 +1560,26 @@ def _holdout_html(verdict: dict) -> str:
                 f"{reading['broke']} of {reading['n_questions']} reserved questions, each asked "
                 f"{_times(reading['n_reps'])}; p = {_e(reading['p_text'])} "
                 f"<span class='dim'>({_e(reading['run_id'])})</span></div>")
+            if reading.get("broke"):
+                unique_broke = list(dict.fromkeys(
+                    q.split("#rep")[0] for q in (reading.get("broke_ids") or [])
+                ))
+                shapes = reading.get("broke_shapes") or {}
+                shape_bits = ", ".join(f"{cnt} {lbl}" for lbl, cnt in shapes.items())
+                id_bits = ", ".join(_e(q) for q in unique_broke[:8])
+                if len(unique_broke) > 8:
+                    id_bits += f" and {len(unique_broke) - 8} more"
+                detail_parts = []
+                if shape_bits:
+                    detail_parts.append(_e(shape_bits))
+                if id_bits:
+                    detail_parts.append(f"IDs: <span class='mono'>{id_bits}</span>")
+                detail_str = "; ".join(detail_parts)
+                if detail_str:
+                    parts.append(
+                        f"<div class='dim'>Reserved regressions ({reading['broke']}): "
+                        f"{detail_str} (question text and SQL remain sealed).</div>"
+                    )
             for sentence in reading.get("sentences") or []:
                 parts.append(f"<div class='dim'>{_prose(sentence)}</div>")
         elif reading.get("rounds"):
@@ -1674,6 +1788,31 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
                 if hr.get("lift_interval_text")
                 else ""
             )
+            hr_extra_lines = []
+            if hr.get("broke"):
+                unique_broke = list(dict.fromkeys(
+                    q.split("#rep")[0] for q in (hr.get("broke_ids") or [])
+                ))
+                shapes = hr.get("broke_shapes") or {}
+                shape_bits = ", ".join(f"{cnt} {lbl}" for lbl, cnt in shapes.items())
+                id_bits = ", ".join(_e(q) for q in unique_broke[:6])
+                if len(unique_broke) > 6:
+                    id_bits += f" and {len(unique_broke) - 6} more"
+                pieces = []
+                if shape_bits:
+                    pieces.append(_e(shape_bits))
+                if id_bits:
+                    pieces.append(f"IDs: <span class='mono'>{id_bits}</span>")
+                if pieces:
+                    hr_extra_lines.append(
+                        f"<div class='dim' style='margin-top:4px'>Reserved regressions ({hr['broke']}): "
+                        f"{'; '.join(pieces)} (answers remain sealed).</div>"
+                    )
+            if hr_word == "NOT PROVEN" and hr.get("n_needed"):
+                hr_extra_lines.append(
+                    f"<div class='dim' style='margin-top:4px'>About <b>{hr['n_needed']} reserved questions</b> "
+                    "are needed to confirm a lift of this size (best case).</div>"
+                )
             holdout_panel = (
                 f"<div class='verdict v-{hr_class}'>"
                 f"<div class='eyebrow'>Reserved (holdout) questions &middot; "
@@ -1684,6 +1823,7 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
                 f"{_times(hr.get('n_reps', 1))}: "
                 f"<span class='green'>{hr['fixed']} fixed</span>, "
                 f"<span class='red'>{hr['broke']} broke</span>.</div>"
+                f"{''.join(hr_extra_lines)}"
                 "<div class='figs'>"
                 "<div class='fig'><div class='dim'>reserved without context</div>"
                 f"<div class='n'>{_e(hr['without_text'])}</div></div>"
@@ -1719,7 +1859,46 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
         f"<div class='plain'>{_e(PLAIN_WORD.get(word, ''))}</div>"
         f"<div>{ctx['luck_line']}</div>{sentence_html}{figs}</div>")
     cost = verdict.get("cost_per_correct") or {"text": "N/A", "reason": "no cost was recorded"}
+    pareto_note = ""
+    pareto = ab.get("pareto") if isinstance(ab, dict) else None
+    if isinstance(pareto, dict):
+        p_bits = []
+        if pareto.get("latency_delta_ms") is not None:
+            p_bits.append(f"latency {pareto['latency_delta_ms']:+.0f} ms")
+        if pareto.get("turns_delta") is not None:
+            p_bits.append(f"turns {pareto['turns_delta']:+.2f}")
+        if pareto.get("cost_delta_usd") is not None:
+            p_bits.append(f"cost {pareto['cost_delta_usd']:+.4f} USD")
+        if p_bits:
+            pareto_note = (
+                "<div class='dim' style='margin-top:4px'>Paired delta: "
+                f"{_e(', '.join(p_bits))}.</div>"
+            )
     badge_class, badge_label, badge_text = _holdout_badge(verdict, ctx["on_holdout"])
+    attest_card = ""
+    att = verdict.get("attestation")
+    if isinstance(att, dict) and att.get("present"):
+        att_ok = bool(att.get("ok"))
+        att_cls = "green" if att_ok else "red"
+        att_word = "VERIFIED" if att_ok else "INVALID"
+        att_bits = []
+        if att.get("bundle_sha256"):
+            att_bits.append(f"SHA-256 <span class='mono'>{_e(att['bundle_sha256'])}</span>")
+        att_bits.append("signed" if att.get("signed") else "hash-chained")
+        if att.get("policy_passed") is True:
+            att_bits.append("policy passed")
+        elif att.get("policy_passed") is False:
+            att_bits.append("policy failed")
+        att_detail = (
+            ", ".join(att_bits) + "."
+            if att_ok
+            else "; ".join(_e(e) for e in (att.get("errors") or ["hash verification failed"]))
+        )
+        attest_card = (
+            f"<div class='card v-{att_cls}'><div class='k'>Attestation</div>"
+            f"<div class='v {att_cls}'>{att_word}</div>"
+            f"<div class='dim'>{att_detail}</div></div>"
+        )
     cards = (
         "<div class='cards'>"
         f"<div class='card v-{ctx['safety_class']}'><div class='k'>Safety</div>"
@@ -1727,9 +1906,10 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
         f"<div>{_prose(ctx['safety_line'])}</div>"
         f"<div class='dim' style='margin-top:4px'>{_e(ctx['safety_note'])}</div></div>"
         f"<div class='card v-grey'><div class='k'>Cost per correct answer</div>"
-        f"<div class='v'>{_e(cost['text'])}</div><div class='dim'>{_prose(cost['reason'])}</div></div>"
+        f"<div class='v'>{_e(cost['text'])}</div><div class='dim'>{_prose(cost['reason'])}</div>{pareto_note}</div>"
         f"<div class='card v-{badge_class}'><div class='k'>Holdout audit</div>"
         f"<div class='v {badge_class}'>{_e(badge_label)}</div><div>{badge_text}</div></div>"
+        f"{attest_card}"
         "</div>")
     return holdout_panel + verdict_card + cards
 
@@ -1871,10 +2051,15 @@ def _rule_health_html(verdict: dict) -> str:
 
 
 def _steward_band_html(verdict: dict, ctx: dict) -> str:
+    split_scope = (
+        f"Reserved holdout ({ctx['n_q']} questions)"
+        if ctx["on_holdout"]
+        else f"Working set ({ctx['n_q']} questions)"
+    )
     return "\n".join([
         "<h2>Before you repeat this number</h2>",
         f"<div class='caveats'><ul>{''.join(ctx['caveats'])}</ul></div>",
-        "<h2>What the context fixed and broke</h2>",
+        f"<h2>{split_scope}: what the context fixed and broke</h2>",
         _changes_html(verdict),
         "<h2>Strict scoring against tolerating extra columns</h2>",
         _strict_tolerate_html(verdict, ctx["cand_label"]),
@@ -2182,17 +2367,18 @@ def render(verdict: dict) -> str:
             f"&rarr; {ab['with_context']['point'] * 100:.0f}%</b>. Question by question: "
             f"<span class='green'>{counts['fixed']} fixed</span>, <span class='red'>{counts['broke']} "
             f"broke</span>, {counts['unstable']} unstable, {counts['unchanged']} did not move.")
+    luck_unit = "time" if str(luck).strip() == "1" else "times"
     if ab["mcnemar"]["b"] + ab["mcnemar"]["c"] == 0:
         luck_line = "The two setups never disagreed on any question."
     elif pct >= 100:
         luck_line = EVEN_SWING
     elif word == "NOT PROVEN":
         luck_line = (f"A swing of {swing['c']} fixed and {swing['b']} broke happens by luck "
-                     f"about <b>{luck} times in 100</b>. The bar for \"proven\" is 5 in 100. "
+                     f"about <b>{luck} {luck_unit} in 100</b>. The bar for \"proven\" is 5 in 100. "
                      f"<b>More questions would decide it; asking the same {n_q} again would not.</b>")
     else:
         luck_line = (f"A swing of {swing['c']} fixed and {swing['b']} broke happens by luck "
-                     f"about <b>{luck} times in 100</b>; the bar for \"proven\" is 5 in 100.")
+                     f"about <b>{luck} {luck_unit} in 100</b>; the bar for \"proven\" is 5 in 100.")
     if ab["clustered"]:
         c = ab["clustered"]
         stats_line = (f"Counting each question once over its {_reps_phrase(n_reps)}: fixed "

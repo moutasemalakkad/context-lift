@@ -279,13 +279,16 @@ class Runner(Protocol):
 
 
 from .command import CommandRunner, build_agent_payload, parse_agent_response  # noqa: E402
+from .openai_compat import AnthropicRunner, OpenAICompatRunner  # noqa: E402
 from .prompt import PromptRunner  # noqa: E402
 
 __all__ = [
+    "AnthropicRunner",
     "Arm",
     "CommandRunner",
     "CostSheet",
     "Example",
+    "OpenAICompatRunner",
     "Prediction",
     "PromptRunner",
     "REFUSED",

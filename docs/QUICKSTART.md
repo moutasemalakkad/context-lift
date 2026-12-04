@@ -55,13 +55,15 @@ story is in [WALKTHROUGH.md](WALKTHROUGH.md).
 
 Choose the path that matches your stack:
 
-- **Path A:** Local DuckDB or SQLite with any LLM agent (OpenAI, Claude, Gemini,
-  dbt, Wren, or custom) in 5 minutes.
-- **Path B:** Enterprise BigQuery warehouse with query-log mining.
+- **Path A:** Local DuckDB, SQLite, or `dbt` with OpenAI, Anthropic, Ollama, or
+  any custom SQL agent in 5 minutes (`init` -> `lint` -> `review --html` ->
+  `round` -> `bundle` -> `serve-mcp`).
+- **Path B:** Enterprise cloud warehouses (Snowflake, PostgreSQL, Databricks,
+  and BigQuery query-log mining).
 
 ---
 
-### Path A: Local DuckDB or SQLite + Any LLM Agent in 5 Minutes
+### Path A: Local DuckDB, `dbt`, and OpenAI / Claude in 5 Minutes
 
 No cloud project, no BigQuery billing, and no repository checkout scripts
 required. Install the package with DuckDB and YAML support (skip `[duckdb]` if
@@ -71,14 +73,19 @@ using SQLite only):
 pip install "contextlift[duckdb,yaml]"
 ```
 
-1. **Create a small `contextlift.yaml` beside your work** so every command
-   reuses the same defaults:
+1. **Bootstrap `contextlift.yaml`, a starter `spec/`, and candidate golds** from
+   an existing DuckDB/SQLite database, `dbt` project, or `--sql-dir` of `.sql`
+   files:
 
-```yaml
-db: duckdb://warehouse.duckdb      # or: sqlite:///warehouse.sqlite
-golds: golds.csv                   # columns: id, question, gold_sql
-spec: spec/                        # rules/*.md and schema/*.yaml
-timeout: 60
+```bash
+contextlift init --db duckdb://warehouse.duckdb --dbt . --sql-dir queries/
+```
+
+   Or ingest production agent failures (JSONL with question, failed SQL, and
+   corrected SQL) straight into a PII-redacted Steward review queue:
+
+```bash
+contextlift ingest-failures --input prod_failures.jsonl --db duckdb://warehouse.duckdb --out review/
 ```
 
 2. **Audit your answer key, check split geometry, and reserve a holdout** (all
@@ -90,47 +97,91 @@ contextlift estate-shape golds.csv
 contextlift --workspace ws split --golds ws/runs/*/outputs/golds_clean.csv
 ```
 
-3. **Lint your rules against the live database and collect steward sign-off:**
+3. **Run zero-LLM Cross-Layer Conflict Radar and collect Steward sign-off:**
 
 ```bash
-contextlift lint --spec spec/ --db duckdb://warehouse.duckdb --golds golds.csv --json > lint.json
+contextlift lint --spec spec/ --dbt . --db duckdb://warehouse.duckdb --golds golds.csv --json > lint.json
 contextlift review --candidates golds.csv --out review/
 contextlift review --sheet review/review.csv --html --db duckdb://warehouse.duckdb
 ```
 
 Open `review/steward_review.html` in a browser to verify plain-English SQL
-contracts and sample rows with a business stakeholder, then import their signed
-`decisions.json` via `contextlift review --sheet review/review.csv --import-decisions decisions.json`.
+contracts and PII-masked currency sample rows with a business stakeholder, then
+import their signed `decisions.json` via
+`contextlift review --sheet review/review.csv --import-decisions decisions.json`.
 
-4. **Evaluate any agent's predictions (before vs after your context edit):**
-
-Export your agent's SQL predictions to two CSV files (`id,question,gold_sql,pred_sql`),
-one without the context edit (`control.csv`) and one with it (`treatment.csv`),
-then run one paired round, build the portable 3-band HTML report, and render a
-PR summary comment:
+4. **Evaluate any agent (OpenAI, Anthropic, Ollama/vLLM, CLI, or offline CSVs)**
+   with policy enforcement and signed attestation:
 
 ```bash
+# Built-in zero-dep HTTP runners (set OPENAI_API_KEY or ANTHROPIC_API_KEY)
+contextlift --workspace ws round \
+  --db duckdb://warehouse.duckdb \
+  --spec spec/ --golds golds.csv \
+  --runner openai:gpt-4.1-mini \
+  --target-lift 15 --budget 2 --yes \
+  --out round.json \
+  --attestation-out ws/attestation.json \
+  --otel-out ws/otel.json
+
+# Or evaluate offline CSV predictions (control.csv vs treatment.csv) for $0:
 contextlift --workspace ws round \
   --predictions-control control.csv \
   --predictions-treatment treatment.csv \
   --target-lift 15 --yes --budget 1 \
   --out round.json
-
-contextlift --workspace ws bundle --out verdict.html
-
-contextlift pr-summary \
-  --report round.json \
-  --lint lint.json \
-  --format markdown
 ```
 
-Want `contextlift` to invoke your agent CLI directly instead of importing CSVs?
-Pass `--backend command --command 'python my_agent.py'` on `round` or
-`generate`. See [FORMATS.md](FORMATS.md) for every file schema.
+5. **Ship the portable HTML report, PR bot comment, compiled layer, or certified MCP server:**
+
+```bash
+contextlift --workspace ws bundle --out verdict.html
+contextlift verify-attestation ws/attestation.json
+contextlift pr-summary --report round.json --lint lint.json --format markdown
+contextlift compile --spec spec/ --target snowflake-yaml --out semantic_view.yaml
+contextlift serve-mcp --spec spec/ --attestation ws/attestation.json
+```
+
+Want `contextlift` to invoke a custom multi-turn agent CLI directly? Pass
+`--backend command --command 'python my_agent.py' --max-turns 3` on `round` or
+`generate`. To draft curate-only rule patches from failing working questions
+(hard-refusing holdout IDs), run `contextlift suggest --spec spec/ --report round.json`.
+See [FORMATS.md](FORMATS.md) for every file schema.
 
 ---
 
-### Path B: Enterprise BigQuery Query-Log Mining
+### Path B: Enterprise Cloud Warehouses (Snowflake, PostgreSQL, Databricks, BigQuery)
+
+Every remote warehouse executor enforces fail-closed read-only SQL checks,
+query timeouts, and optional `--db-role` row-level security before executing
+any predicted statement.
+
+Install the extra for your warehouse:
+
+```bash
+pip install "contextlift[postgres,yaml]"     # PostgreSQL / AlloyDB / Cloud SQL
+pip install "contextlift[snowflake,yaml]"    # Snowflake + Semantic Views
+pip install "contextlift[databricks,yaml]"   # Databricks SQL Warehouses
+pip install "contextlift[bigquery,yaml]"     # Google BigQuery
+```
+
+Point `--db` at your connection URI (read credentials from environment
+variables rather than hardcoding secrets in `contextlift.yaml`):
+
+```bash
+# PostgreSQL (read-only transaction + statement_timeout + optional SET LOCAL ROLE)
+contextlift gate --db "postgres://reader@host:5432/analytics" --db-role analyst_ro --golds golds.csv
+
+# Snowflake (read-only role + Snowflake Semantic View cross-layer lint)
+contextlift lint --spec spec/ --snowflake-semantic semantic_view.yaml \
+  --db "snowflake://user@account/ANALYTICS/PUBLIC?warehouse=BI_WH&role=READONLY_ROLE"
+
+# Databricks SQL Warehouse
+contextlift gate --db "databricks://workspace.cloud.databricks.com/sql/1.0/warehouses/abc123?catalog=main&schema=finance" \
+  --golds golds.csv
+```
+
+#### BigQuery Query-Log Mining
 
 If you have a BigQuery warehouse without an answer key, the first two stages
 build one from the queries your analysts already wrote. Install the BigQuery

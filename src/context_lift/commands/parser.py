@@ -56,7 +56,21 @@ from .catalog_cmds import _cmd_catalog_list, _stored_overview_of, _cmd_catalog_p
 from .workspace_cmds import *
 from .workspace_cmds import _cmd_demo, _cmd_doctor, _cmd_next, _cmd_bundle, _cmd_import, _cmd_history, _cmd_worklist, _cmd_share, _print_index, _cmd_index, _cmd_pin
 from .tools_cmds import *
-from .tools_cmds import _cmd_doc_coverage, _cmd_estate_shape, _cmd_pr_summary, _cmd_resolvable_lift, _cmd_scan, _cmd_spec_schema
+from .tools_cmds import (
+    _cmd_compile,
+    _cmd_doc_coverage,
+    _cmd_estate_shape,
+    _cmd_export_otel,
+    _cmd_ingest_failures,
+    _cmd_init,
+    _cmd_pr_summary,
+    _cmd_resolvable_lift,
+    _cmd_scan,
+    _cmd_serve_mcp,
+    _cmd_spec_schema,
+    _cmd_suggest,
+    _cmd_verify_attestation,
+)
 
 
 
@@ -96,21 +110,22 @@ CORE_VERBS = ("demo", "doctor", "gate", "split", "lint", "round", "bundle", "nex
 VERB_GROUPS: dict[str, tuple[str, ...]] = {
     "the eight that complete one measurement": CORE_VERBS,
     "after you have a result": ("classes", "attribute", "history", "bisect",
-                                "triage", "worklist", "climb"),
-    "build a question set": ("log", "mine", "review", "draft-context",
-                             "draft-rules", "rewrite-questions", "audit-golds",
-                             "curate-examples", "build-examples",
+                                "triage", "worklist", "climb", "suggest"),
+    "build a question set": ("init", "log", "mine", "review", "ingest-failures",
+                             "draft-context", "draft-rules", "rewrite-questions",
+                             "audit-golds", "curate-examples", "build-examples",
                              "mine-context", "context-write", "estate-shape",
                              "doc-coverage", "resolvable-lift"),
     "ask and score by hand": ("generate", "score", "ablate", "arms", "leak",
                               "import"),
     "write context into a catalog and read it back": ("catalog-push", "catalog-pull", "catalog-list",
                           "catalog-route", "catalog-rollback", "spec-push",
-                          "semantic", "eval-room"),
+                          "semantic", "compile", "serve-mcp", "eval-room"),
     "look at the warehouse": ("schema", "profile", "sentinel", "spec-schema"),
     "retrieval, when context is chosen per question": (
         "routing-gate", "score-routing"),
-    "keep a record": ("index", "pin", "share", "scan", "pr-summary"),
+    "keep a record": ("index", "pin", "share", "scan", "pr-summary",
+                      "verify-attestation", "export-otel"),
 }
 
 
@@ -1183,6 +1198,11 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         "--lookml", help="a LookML project directory")
     semantic_source.add_argument(
         "--ossie", help="an Apache Ossie semantic model file (.yaml or .json)")
+    semantic_source.add_argument(
+        "--dbt", help="a dbt project directory, schema/MetricFlow YAML file, or target/manifest.json")
+    semantic_source.add_argument(
+        "--snowflake-semantic", dest="snowflake_semantic",
+        help="a Snowflake Semantic View specification file (.yaml or .json)")
     semantic_p.add_argument(
         "--allow-untested-version", action="store_true",
         help="read an Ossie file whose spec version this reader was not tested "
@@ -1390,12 +1410,20 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         help="allow an arm whose predictions are the gold statement on every "
              "question. Without it such an arm is a copy of the answer key and "
              "the round is INVALID; with it the check passes and says so")
-    round_p.add_argument("--runner", default="ca-api", metavar="ca-api|command|echo|gemini|MODULE:ATTR",
-                         help="runner implementation (default: ca-api)")
-    round_p.add_argument("--backend", default=None, choices=["ca-api", "command", "echo", "gemini"],
+    round_p.add_argument("--runner", default="ca-api",
+                         metavar="ca-api|openai:MODEL|anthropic:MODEL|command|echo|gemini|MODULE:ATTR",
+                         help="runner implementation (default: ca-api; supports stdlib openai:MODEL, anthropic:MODEL, command, echo, gemini)")
+    round_p.add_argument("--backend", default=None,
+                         choices=["ca-api", "command", "echo", "gemini", "openai", "anthropic"],
                          help="runner backend alias (overrides --runner)")
+    round_p.add_argument("--base-url", default=None, metavar="URL",
+                         help="with openai:/anthropic: runner: custom OpenAI-compatible or proxy API base URL (Ollama, vLLM, OpenRouter, LiteLLM)")
     round_p.add_argument("--command", dest="runner_command", default=None, metavar="PROGRAM",
                          help="with --backend command / --runner command: external agent executable")
+    round_p.add_argument("--max-turns", type=int, default=1, metavar="N",
+                         help="with --runner command: maximum clarification turns answered from arm context (default: 1)")
+    round_p.add_argument("--clarifier-cmd", default=None, metavar="PROGRAM",
+                         help="with --max-turns > 1: optional external program answering agent clarification prompts (never receives gold_sql)")
     round_p.add_argument("--runner-version", default=None, metavar="TEXT",
                          help="agent version label recorded on workspace arms")
     round_p.add_argument("--dialect", default=None, help="SQL dialect for prompt runners")
@@ -1412,6 +1440,18 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         "--domain", default=None, metavar="NAME",
         help="scope a multi-domain spec repo to spec/domains/NAME: the org rules "
              "plus that domain's rules, with peer domains left out")
+    round_p.add_argument(
+        "--db-role", default=None, metavar="ROLE",
+        help="explicit warehouse caller role / identity for RLS & masking")
+    round_p.add_argument(
+        "--attestation-out", default=None, metavar="FILE",
+        help="write deterministic hash-chained (optionally signed) attestation.json here")
+    round_p.add_argument(
+        "--sign-key", default=None, metavar="SECRET",
+        help="optional HMAC-SHA256 signing key for attestation.json (or set CONTEXTLIFT_SIGN_KEY)")
+    round_p.add_argument(
+        "--otel-out", default=None, metavar="FILE",
+        help="write OpenTelemetry OTLP-compatible JSON metrics and spans here")
     round_p.set_defaults(func=_cmd_round)
 
     examples_p = sub.add_parser(
@@ -1987,9 +2027,19 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     lint_p = sub.add_parser(
         "lint", help="refuse written context with a defect, before a round is "
                      "paid for")
-    lint_p.add_argument("--spec", required=True,
+    lint_p.add_argument("--spec", default=None,
                         help="the spec repo directory (rules/, schema/, "
                              "examples/)")
+    lint_p.add_argument("--dbt", default=None, metavar="PATH",
+                        help="dbt project dir, schema/MetricFlow YAML, or target/manifest.json")
+    lint_p.add_argument("--snowflake-semantic", dest="snowflake_semantic", default=None, metavar="PATH",
+                        help="Snowflake Semantic View YAML/JSON specification")
+    lint_p.add_argument("--ossie", default=None, metavar="PATH",
+                        help="Apache Ossie semantic model YAML/JSON file")
+    lint_p.add_argument("--lookml", default=None, metavar="PATH",
+                        help="LookML project directory")
+    lint_p.add_argument("--allow-untested-version", action="store_true",
+                        help="with --ossie: read an untested Ossie spec version")
     lint_p.add_argument(
         "--golds", default=None,
         help="the gold set CSV. Without it the checks that need to know what "
@@ -2116,6 +2166,107 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     pr_summary_p.add_argument("--out", default=None, metavar="FILE",
                               help="write the summary here instead of standard output")
     pr_summary_p.set_defaults(func=_cmd_pr_summary)
+
+    verify_att_p = sub.add_parser(
+        "verify-attestation",
+        help="verify tamper-evident hash, HMAC signature, and chain on an attestation.json",
+    )
+    verify_att_p.add_argument("file", help="path to attestation.json")
+    verify_att_p.add_argument("--sign-key", default=None, metavar="SECRET",
+                              help="HMAC-SHA256 key to verify signature (or CONTEXTLIFT_SIGN_KEY)")
+    verify_att_p.add_argument("--require-signature", action="store_true",
+                              help="fail if the attestation is unsigned")
+    verify_att_p.add_argument("--prev", default=None, metavar="FILE",
+                              help="previous attestation.json to verify the hash chain against")
+    verify_att_p.set_defaults(func=_cmd_verify_attestation)
+
+    otel_p = sub.add_parser(
+        "export-otel",
+        help="export a saved attestation or round JSON as OpenTelemetry OTLP JSON",
+    )
+    otel_p.add_argument("--input", required=True, metavar="FILE",
+                        help="attestation.json or round output JSON")
+    otel_p.add_argument("--out", default=None, metavar="FILE",
+                        help="write OTLP JSON here instead of stdout")
+    otel_p.add_argument("--service-name", default="contextlift", metavar="NAME")
+    otel_p.set_defaults(func=_cmd_export_otel)
+
+    ingest_p = sub.add_parser(
+        "ingest-failures",
+        help="ingest production agent failures JSONL into a PII-redacted Steward review sheet",
+    )
+    ingest_p.add_argument("--input", required=True, metavar="FILE.jsonl",
+                          help="production failures JSONL file")
+    ingest_p.add_argument("--out", required=True, metavar="FILE.csv",
+                          help="output review.csv ready for `contextlift review --html`")
+    ingest_p.add_argument("--db", default=None, help=DB_HELP)
+    ingest_p.add_argument("--db-role", default=None, metavar="ROLE")
+    ingest_p.set_defaults(func=_cmd_ingest_failures)
+
+    init_p = sub.add_parser(
+        "init",
+        help="detect local DuckDB/SQLite/dbt assets and bootstrap contextlift.yaml + starter spec",
+    )
+    init_p.add_argument("--dir", default=".", metavar="DIR",
+                        help="target project directory (default: current directory)")
+    init_p.add_argument("--db", default=None, help=DB_HELP)
+    init_p.add_argument("--sql-dir", default=None, metavar="DIR",
+                        help="optional folder of .sql files to bootstrap initial gold candidates")
+    init_p.add_argument("--force", action="store_true",
+                        help="overwrite existing contextlift.yaml")
+    init_p.set_defaults(func=_cmd_init)
+
+    compile_p = sub.add_parser(
+        "compile",
+        help="compile a verified spec to ossie, snowflake-yaml, or dbt-yaml with proof metadata",
+    )
+    compile_p.add_argument("--spec", required=True, metavar="DIR",
+                           help="source contextlift spec directory")
+    compile_p.add_argument("--target", required=True,
+                           choices=["ossie", "snowflake-yaml", "dbt-yaml"],
+                           help="output semantic format")
+    compile_p.add_argument("--out", default=None, metavar="FILE",
+                           help="write compiled output here (default: stdout)")
+    compile_p.add_argument("--attestation", default=None, metavar="FILE",
+                           help="optional attestation.json whose arm_id and verdict are stamped into the header")
+    compile_p.add_argument("--domain", default=None, metavar="NAME")
+    compile_p.set_defaults(func=_cmd_compile)
+
+    mcp_p = sub.add_parser(
+        "serve-mcp",
+        help="serve a certified Arm over JSON-RPC 2.0 stdio MCP (zero extra deps)",
+    )
+    mcp_p.add_argument("--spec", required=True, metavar="DIR",
+                       help="certified spec directory to expose over MCP")
+    mcp_p.add_argument("--db", default=None, help=DB_HELP)
+    mcp_p.add_argument("--attestation", default=None, metavar="FILE",
+                       help="optional signed attestation.json exposed by get_attestation_status")
+    mcp_p.add_argument("--sign-key", default=None, metavar="SECRET")
+    mcp_p.add_argument("--domain", default=None, metavar="NAME")
+    mcp_p.set_defaults(func=_cmd_serve_mcp)
+
+    suggest_p = sub.add_parser(
+        "suggest",
+        help="propose lint- and leak-screened rule patches strictly from curate-set failures",
+    )
+    suggest_p.add_argument("--report", required=True, metavar="FILE.json",
+                           help="saved curate-set score report JSON (holdout IDs are refused)")
+    suggest_p.add_argument("--spec", required=True, metavar="DIR",
+                           help="context spec directory to screen proposals against")
+    suggest_p.add_argument("--curate-ids", default=None, metavar="FILE",
+                           help="working-set question IDs file")
+    suggest_p.add_argument("--holdout-ids", default=None, metavar="FILE",
+                           help="reserved holdout IDs file (hard-refused if overlapping --report)")
+    suggest_p.add_argument("--holdout-golds", default=None, metavar="FILE.csv",
+                           help="reserved holdout golds CSV for leakage screening")
+    suggest_p.add_argument("--attribution", default=None, metavar="FILE.json",
+                           help="optional `attribute --json` output to tighten regressed rules")
+    suggest_p.add_argument("--db", default=None, help=DB_HELP)
+    suggest_p.add_argument("--proposer-cmd", default=None, metavar="PROGRAM",
+                           help="optional external command proposing candidate patches from curate failures")
+    suggest_p.add_argument("--out", default=None, metavar="FILE.md",
+                           help="write reviewable Markdown diff pack here")
+    suggest_p.set_defaults(func=_cmd_suggest)
 
     for _subparser in sub.choices.values():
         if not any("--json" in _act.option_strings for _act in _subparser._actions):

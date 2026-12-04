@@ -123,6 +123,11 @@ class SemanticModel:
     synonyms: dict[str, list[str]] = field(default_factory=dict)
     stated_questions: list[tuple[str, str]] = field(default_factory=list)
     spec_version: str = ""
+    # Column enum contracts (e.g. dbt `accepted_values` tests or Snowflake
+    # `sample_values`) keyed by `table.column`, plus verified `(question, sql)`
+    # pairs from Snowflake `verified_queries` or dbt singular SQL tests.
+    accepted_values: dict[str, list[str]] = field(default_factory=dict)
+    verified_queries: list[tuple[str, str]] = field(default_factory=list)
 
     # `unreadable` is (path, error) per file that failed to parse. Skipping a
     # bad file is right -- one unparseable file must not lose the other 141 --
@@ -872,3 +877,549 @@ def read_lookml(directory: str | pathlib.Path) -> SemanticModel:
                 right_alias=right_alias,
             ))
     return model
+
+
+# ---------------------------------------------------------------------------
+# Native dbt (schema.yml / MetricFlow YAML / target/manifest.json) reader
+# ---------------------------------------------------------------------------
+
+_DBT_AGG_SQL = {
+    "sum": "SUM({expr})",
+    "count": "COUNT({expr})",
+    "count_distinct": "COUNT(DISTINCT {expr})",
+    "average": "AVG({expr})",
+    "avg": "AVG({expr})",
+    "min": "MIN({expr})",
+    "max": "MAX({expr})",
+    "sum_boolean": "SUM(CASE WHEN {expr} THEN 1 ELSE 0 END)",
+}
+
+
+def _dbt_ref_table(model_ref: str) -> str:
+    """Resolve `ref('fct_orders')` or `source('raw', 'orders')` to a clean table name."""
+    raw = str(model_ref or "").strip()
+    m_ref = re.search(r"ref\(\s*['\"]([^'\"]+)['\"]\s*\)", raw)
+    if m_ref:
+        return m_ref.group(1)
+    m_src = re.search(r"source\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)", raw)
+    if m_src:
+        return f"{m_src.group(1)}.{m_src.group(2)}"
+    return raw
+
+
+def _extract_dbt_accepted_values(tests_list: object) -> list[str]:
+    """Extract string enum values from dbt `tests` or `data_tests` entries."""
+    if not isinstance(tests_list, list):
+        return []
+    found: list[str] = []
+    for entry in tests_list:
+        if not isinstance(entry, dict):
+            continue
+        av = entry.get("accepted_values")
+        if isinstance(av, dict):
+            vals = av.get("values") or (av.get("arguments") or {}).get("values") or []
+            for v in vals:
+                s = str(v).strip()
+                if s and s not in found:
+                    found.append(s)
+    return found
+
+
+def _ingest_dbt_yaml_doc(
+    doc: dict,
+    model: SemanticModel,
+    measure_sql: dict[str, tuple[str, str]],
+    primary_entities: dict[str, tuple[str, str]],
+) -> None:
+    """Fold one parsed dbt schema.yml / semantic_models.yml document into `model`."""
+    # 1. dbt models + columns + accepted_values
+    for node in (doc.get("models") or []):
+        if not isinstance(node, dict):
+            continue
+        tbl = str(node.get("name") or "").strip()
+        if not tbl:
+            continue
+        tbl_desc = str(node.get("description") or "").strip()
+        if tbl_desc:
+            model.instructions.append(f"{tbl}: {tbl_desc}")
+        for col in (node.get("columns") or []):
+            if not isinstance(col, dict):
+                continue
+            cname = str(col.get("name") or "").strip()
+            if not cname:
+                continue
+            cdesc = str(col.get("description") or "").strip()
+            model.dimensions.append(Dimension(
+                name=cname,
+                kind=str(col.get("data_type") or ""),
+                description=cdesc,
+                sql=cname,
+                source_table=tbl,
+            ))
+            vals = _extract_dbt_accepted_values(
+                (col.get("data_tests") or []) + (col.get("tests") or [])
+            )
+            if vals:
+                model.accepted_values[f"{tbl}.{cname}"] = vals
+
+    # 2. MetricFlow semantic_models (entities -> joins, dimensions, measures -> metrics)
+    foreign_entities: list[tuple[str, str, str]] = []
+    for sm in (doc.get("semantic_models") or []):
+        if not isinstance(sm, dict):
+            continue
+        sm_name = str(sm.get("name") or "").strip()
+        tbl = _dbt_ref_table(str(sm.get("model") or sm_name))
+        sm_desc = str(sm.get("description") or "").strip()
+        if sm_desc:
+            model.instructions.append(f"{tbl}: {sm_desc}")
+
+        for ent in (sm.get("entities") or []):
+            if not isinstance(ent, dict):
+                continue
+            ename = str(ent.get("name") or "").strip()
+            etype = str(ent.get("type") or "").strip().lower()
+            eexpr = str(ent.get("expr") or ename).strip()
+            if not ename:
+                continue
+            if etype == "primary":
+                primary_entities[ename] = (tbl, eexpr)
+            elif etype in ("foreign", "unique"):
+                foreign_entities.append((tbl, ename, eexpr))
+
+        for dim in (sm.get("dimensions") or []):
+            if not isinstance(dim, dict):
+                continue
+            dname = str(dim.get("name") or "").strip()
+            if not dname:
+                continue
+            model.dimensions.append(Dimension(
+                name=dname,
+                kind=str(dim.get("type") or ""),
+                description=str(dim.get("description") or "").strip(),
+                sql=str(dim.get("expr") or dname).strip(),
+                source_table=tbl,
+            ))
+
+        for meas in (sm.get("measures") or []):
+            if not isinstance(meas, dict):
+                continue
+            mname = str(meas.get("name") or "").strip()
+            if not mname:
+                continue
+            agg = str(meas.get("agg") or "").strip().lower()
+            expr = str(meas.get("expr") or mname).strip()
+            template = _DBT_AGG_SQL.get(agg)
+            full_sql = template.format(expr=expr) if template else expr
+            measure_sql[mname] = (full_sql, tbl)
+            if meas.get("create_metric"):
+                model.metrics.append(Metric(
+                    name=mname,
+                    kind=agg,
+                    description=str(meas.get("description") or "").strip(),
+                    sql=full_sql,
+                    source_table=tbl,
+                ))
+
+    for left_tbl, ename, left_expr in foreign_entities:
+        if ename in primary_entities:
+            right_tbl, right_expr = primary_entities[ename]
+            if left_tbl != right_tbl:
+                model.joins.append(JoinPath(
+                    left=left_tbl,
+                    right=right_tbl,
+                    on=f"{left_tbl}.{left_expr} = {right_tbl}.{right_expr}",
+                    relationship="many_to_one",
+                ))
+
+    # 3. MetricFlow top-level metrics
+    for met in (doc.get("metrics") or []):
+        if not isinstance(met, dict):
+            continue
+        mname = str(met.get("name") or "").strip()
+        if not mname:
+            continue
+        mtype = str(met.get("type") or "").strip().lower()
+        tparams = met.get("type_params") or {}
+        if not isinstance(tparams, dict):
+            tparams = {}
+        filt = str(met.get("filter") or "").strip()
+        sql_expr = ""
+        src_tbl = ""
+        if mtype in ("simple", "cumulative"):
+            meas_ref = tparams.get("measure")
+            meas_name = meas_ref.get("name") if isinstance(meas_ref, dict) else str(meas_ref or "")
+            if isinstance(meas_ref, dict) and meas_ref.get("filter") and not filt:
+                filt = str(meas_ref.get("filter"))
+            if meas_name in measure_sql:
+                sql_expr, src_tbl = measure_sql[meas_name]
+            else:
+                sql_expr = meas_name
+        elif mtype == "ratio":
+            num = tparams.get("numerator")
+            den = tparams.get("denominator")
+            num_name = num.get("name") if isinstance(num, dict) else str(num or "")
+            den_name = den.get("name") if isinstance(den, dict) else str(den or "")
+            num_sql = measure_sql[num_name][0] if num_name in measure_sql else num_name
+            den_sql = measure_sql[den_name][0] if den_name in measure_sql else den_name
+            sql_expr = f"({num_sql}) / NULLIF(({den_sql}), 0)"
+            src_tbl = measure_sql.get(num_name, ("", ""))[1]
+        elif mtype == "derived":
+            sql_expr = str(tparams.get("expr") or "").strip()
+        else:
+            sql_expr = str(met.get("sql") or tparams.get("expr") or "").strip()
+        model.metrics.append(Metric(
+            name=mname,
+            kind=mtype,
+            description=str(met.get("description") or "").strip(),
+            sql=sql_expr,
+            source_table=src_tbl,
+            restricted_to=filt,
+        ))
+
+
+def _read_dbt_manifest(path: pathlib.Path) -> SemanticModel:
+    """Read a dbt `target/manifest.json` using pure stdlib JSON."""
+    import json
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise SystemExit(f"{path} is not a dbt manifest.json object")
+    model = SemanticModel(source=f"dbt manifest: {path.name}")
+    measure_sql: dict[str, tuple[str, str]] = {}
+    primary_entities: dict[str, tuple[str, str]] = {}
+
+    nodes = data.get("nodes") or {}
+    if isinstance(nodes, dict):
+        for node in nodes.values():
+            if not isinstance(node, dict):
+                continue
+            rtype = str(node.get("resource_type") or "")
+            if rtype == "model":
+                tbl = str(node.get("alias") or node.get("name") or "").strip()
+                if not tbl:
+                    continue
+                schema = str(node.get("schema") or "").strip()
+                qual = f"{schema}.{tbl}" if schema else tbl
+                desc = str(node.get("description") or "").strip()
+                if desc:
+                    model.instructions.append(f"{qual}: {desc}")
+                cols = node.get("columns") or {}
+                if isinstance(cols, dict):
+                    for cname, cinfo in cols.items():
+                        if not isinstance(cinfo, dict):
+                            continue
+                        model.dimensions.append(Dimension(
+                            name=str(cname),
+                            kind=str(cinfo.get("data_type") or ""),
+                            description=str(cinfo.get("description") or "").strip(),
+                            sql=str(cname),
+                            source_table=qual,
+                        ))
+            elif rtype == "test":
+                meta = node.get("test_metadata") or {}
+                if isinstance(meta, dict) and meta.get("name") == "accepted_values":
+                    kwargs = meta.get("kwargs") or {}
+                    col = str(node.get("column_name") or kwargs.get("column_name") or "").strip()
+                    vals = [str(v).strip() for v in (kwargs.get("values") or []) if str(v).strip()]
+                    depends = (node.get("depends_on") or {}).get("nodes") or []
+                    tbl_name = ""
+                    if depends and depends[0] in nodes:
+                        parent = nodes[depends[0]]
+                        s = str(parent.get("schema") or "").strip()
+                        n = str(parent.get("alias") or parent.get("name") or "").strip()
+                        tbl_name = f"{s}.{n}" if s and n else n
+                    if col and vals:
+                        key = f"{tbl_name}.{col}" if tbl_name else col
+                        model.accepted_values[key] = vals
+                elif not meta:
+                    raw_sql = str(node.get("raw_code") or node.get("raw_sql") or "").strip()
+                    tname = str(node.get("name") or "").strip()
+                    if raw_sql and tname:
+                        model.verified_queries.append((f"dbt singular test: {tname}", raw_sql))
+
+    # Manifest semantic_models & metrics
+    sm_list = list((data.get("semantic_models") or {}).values()) if isinstance(data.get("semantic_models"), dict) else []
+    met_list = list((data.get("metrics") or {}).values()) if isinstance(data.get("metrics"), dict) else []
+    if sm_list or met_list:
+        _ingest_dbt_yaml_doc(
+            {"semantic_models": sm_list, "metrics": met_list},
+            model,
+            measure_sql,
+            primary_entities,
+        )
+    return model
+
+
+def read_dbt(path: str | pathlib.Path) -> SemanticModel:
+    """Read dbt metadata from a project directory, schema/MetricFlow YAML file, or manifest.json.
+
+    `manifest.json` uses pure stdlib JSON. YAML files lazy-import PyYAML via
+    `export.safe_load_yaml` so the core stays `dependencies = []`.
+    """
+    target = pathlib.Path(path)
+    if not target.exists():
+        raise SystemExit(f"dbt path does not exist: {target}")
+    if target.is_file() and target.suffix.lower() == ".json":
+        return _read_dbt_manifest(target)
+
+    from .export import safe_load_yaml
+
+    model = SemanticModel(source=f"dbt: {target.name}")
+    measure_sql: dict[str, tuple[str, str]] = {}
+    primary_entities: dict[str, tuple[str, str]] = {}
+
+    if target.is_file():
+        yaml_files = [target]
+        sql_test_files: list[pathlib.Path] = []
+    else:
+        # If target/manifest.json exists and no YAML files are present, read manifest directly.
+        yaml_files = sorted(
+            p for p in target.rglob("*")
+            if p.is_file()
+            and p.suffix.lower() in (".yml", ".yaml")
+            and p.name != "dbt_project.yml"
+            and "target" not in p.parts
+            and "dbt_packages" not in p.parts
+        )
+        tests_dir = target / "tests"
+        sql_test_files = sorted(tests_dir.rglob("*.sql")) if tests_dir.is_dir() else []
+        if not yaml_files and (target / "target" / "manifest.json").is_file():
+            return _read_dbt_manifest(target / "target" / "manifest.json")
+
+    parsed_docs: list[dict] = []
+    for ypath in yaml_files:
+        try:
+            doc = safe_load_yaml(ypath.read_text(encoding="utf-8"), source_name=str(ypath))
+        except Exception as exc:  # noqa: BLE001
+            model.unreadable.append((str(ypath), str(exc)))
+            continue
+        if isinstance(doc, dict):
+            parsed_docs.append(doc)
+
+    # Pass 1: models & semantic_models first so measure_sql and primary_entities populate
+    for doc in parsed_docs:
+        _ingest_dbt_yaml_doc(
+            {"models": doc.get("models"), "semantic_models": doc.get("semantic_models")},
+            model,
+            measure_sql,
+            primary_entities,
+        )
+    # Pass 2: top-level metrics referencing measures across files
+    for doc in parsed_docs:
+        if doc.get("metrics"):
+            _ingest_dbt_yaml_doc({"metrics": doc.get("metrics")}, model, measure_sql, primary_entities)
+
+    for spath in sql_test_files:
+        raw_sql = spath.read_text(encoding="utf-8").strip()
+        if raw_sql:
+            model.verified_queries.append((f"dbt singular test: {spath.stem}", raw_sql))
+
+    return model
+
+
+# ---------------------------------------------------------------------------
+# Snowflake Semantic View YAML / JSON reader
+# ---------------------------------------------------------------------------
+
+def _sf_base_table_name(base_table: object, fallback: str) -> str:
+    if isinstance(base_table, str) and base_table.strip():
+        return base_table.strip()
+    if isinstance(base_table, dict):
+        parts = [
+            str(base_table.get(k) or "").strip()
+            for k in ("database", "schema", "table")
+            if str(base_table.get(k) or "").strip()
+        ]
+        if parts:
+            return ".".join(parts)
+    return fallback
+
+
+def read_snowflake_semantic(path: str | pathlib.Path) -> SemanticModel:
+    """Read a Snowflake Semantic View specification (.yaml, .yml, or .json)."""
+    import json
+
+    target = pathlib.Path(path)
+    if not target.is_file():
+        raise SystemExit(f"Snowflake semantic view file not found: {target}")
+    raw_text = target.read_text(encoding="utf-8")
+    if target.suffix.lower() == ".json":
+        doc = json.loads(raw_text)
+    else:
+        from .export import safe_load_yaml
+        doc = safe_load_yaml(raw_text, source_name="a Snowflake Semantic View YAML file")
+    if not isinstance(doc, dict):
+        raise SystemExit(f"{target} is not a Snowflake Semantic View mapping")
+
+    name = str(doc.get("name") or target.stem).strip()
+    model = SemanticModel(source=f"Snowflake Semantic View: {name}")
+    desc = str(doc.get("description") or "").strip()
+    if desc:
+        model.instructions.append(desc)
+    custom = str(doc.get("custom_instructions") or "").strip()
+    if custom:
+        model.instructions.append(custom)
+
+    table_of: dict[str, str] = {}
+    for tbl in (doc.get("tables") or []):
+        if not isinstance(tbl, dict):
+            continue
+        logical = str(tbl.get("name") or "").strip()
+        physical = _sf_base_table_name(tbl.get("base_table"), logical)
+        if logical:
+            table_of[logical] = physical
+        tdesc = str(tbl.get("description") or "").strip()
+        if tdesc:
+            model.instructions.append(f"{physical}: {tdesc}")
+        syns = [str(s).strip() for s in (tbl.get("synonyms") or []) if str(s).strip()]
+        if syns and physical:
+            model.synonyms[physical] = syns
+
+        pk_cols: set[str] = set()
+        pk = tbl.get("primary_key")
+        if isinstance(pk, dict):
+            pk_cols.update(str(c) for c in (pk.get("columns") or []))
+        elif isinstance(pk, list):
+            pk_cols.update(str(c) for c in pk)
+
+        for key_group in ("dimensions", "time_dimensions"):
+            for dim in (tbl.get(key_group) or []):
+                if not isinstance(dim, dict):
+                    continue
+                dname = str(dim.get("name") or "").strip()
+                if not dname:
+                    continue
+                dexpr = str(dim.get("expr") or dname).strip()
+                model.dimensions.append(Dimension(
+                    name=dname,
+                    kind=str(dim.get("data_type") or key_group.rstrip("s")),
+                    description=str(dim.get("description") or "").strip(),
+                    sql=dexpr,
+                    source_table=physical,
+                    is_key=dname in pk_cols,
+                ))
+                dsyns = [str(s).strip() for s in (dim.get("synonyms") or []) if str(s).strip()]
+                if dsyns:
+                    model.synonyms[dname] = dsyns
+                samples = [str(v).strip() for v in (dim.get("sample_values") or []) if str(v).strip()]
+                if samples:
+                    model.accepted_values[f"{physical}.{dname}"] = samples
+
+        for mgroup in ("facts", "measures", "metrics"):
+            for item in (tbl.get(mgroup) or []):
+                if not isinstance(item, dict):
+                    continue
+                mname = str(item.get("name") or "").strip()
+                if not mname:
+                    continue
+                expr = str(item.get("expr") or mname).strip()
+                agg = str(item.get("default_aggregation") or "").strip().lower()
+                if agg and agg in _DBT_AGG_SQL and "(" not in expr:
+                    expr = _DBT_AGG_SQL[agg].format(expr=expr)
+                model.metrics.append(Metric(
+                    name=mname,
+                    kind=agg or mgroup.rstrip("s"),
+                    description=str(item.get("description") or "").strip(),
+                    sql=expr,
+                    source_table=physical,
+                    restricted_to=str(item.get("filter") or "").strip(),
+                ))
+                msyns = [str(s).strip() for s in (item.get("synonyms") or []) if str(s).strip()]
+                if msyns:
+                    model.synonyms[mname] = msyns
+
+    # Top-level metrics (if present outside tables)
+    for item in (doc.get("metrics") or []):
+        if not isinstance(item, dict):
+            continue
+        mname = str(item.get("name") or "").strip()
+        if not mname:
+            continue
+        model.metrics.append(Metric(
+            name=mname,
+            kind="metric",
+            description=str(item.get("description") or "").strip(),
+            sql=str(item.get("expr") or "").strip(),
+            source_table="",
+            restricted_to=str(item.get("filter") or "").strip(),
+        ))
+
+    for rel in (doc.get("relationships") or []):
+        if not isinstance(rel, dict):
+            continue
+        left = table_of.get(str(rel.get("left_table") or ""), str(rel.get("left_table") or ""))
+        right = table_of.get(str(rel.get("right_table") or ""), str(rel.get("right_table") or ""))
+        pairs = []
+        for col_pair in (rel.get("relationship_columns") or []):
+            if isinstance(col_pair, dict):
+                lc = str(col_pair.get("left_column") or "").strip()
+                rc = str(col_pair.get("right_column") or "").strip()
+                if lc and rc:
+                    pairs.append(f"{left}.{lc} = {right}.{rc}")
+        model.joins.append(JoinPath(
+            left=left,
+            right=right,
+            on=" AND ".join(pairs),
+            relationship=str(rel.get("relationship_type") or rel.get("name") or ""),
+        ))
+
+    for vq in (doc.get("verified_queries") or []):
+        if not isinstance(vq, dict):
+            continue
+        q = str(vq.get("question") or "").strip()
+        s = str(vq.get("sql") or "").strip()
+        if q and s:
+            model.verified_queries.append((q, s))
+            model.stated_questions.append((q, name))
+
+    return model
+
+
+def semantic_model_to_spec(model: SemanticModel, label: str = "semantic"):
+    """Convert any `SemanticModel` (dbt, Snowflake, LookML, Ossie) into a `Spec`."""
+    from .export import Spec, TableSchema
+    from .runners import Example, Term
+
+    spec = Spec(root=pathlib.Path(f"({label})"))
+    for dim in model.dimensions:
+        tbl = dim.source_table or "default"
+        ts = spec.schemas.setdefault(tbl, TableSchema())
+        ts.columns[dim.name] = {
+            "description": dim.description,
+            "synonyms": list(model.synonyms.get(dim.name) or []),
+            "tags": [dim.kind] if dim.kind else [],
+        }
+
+    rule_lines: list[str] = []
+    for met in model.metrics:
+        tbl_prefix = f"On `{met.source_table}`: " if met.source_table else ""
+        filt = f" (filter: `{met.restricted_to}`)" if met.restricted_to else ""
+        desc = f" {met.description}" if met.description else ""
+        rule_lines.append(f'- "{met.name}" -> {tbl_prefix}`{met.sql}`{filt}.{desc}')
+        spec.terms.append(Term(
+            name=met.name,
+            definition=f"{tbl_prefix}{met.sql}{filt}.{desc}".strip(),
+            synonyms=tuple(model.synonyms.get(met.name) or ()),
+        ))
+
+    for col_key, vals in sorted(model.accepted_values.items()):
+        quoted = ", ".join(f"'{v}'" for v in vals)
+        rule_lines.append(f"- `{col_key}` valid values: `{col_key} IN ({quoted})`.")
+        if "." in col_key:
+            tbl, col = col_key.rsplit(".", 1)
+            ts = spec.schemas.setdefault(tbl, TableSchema())
+            ts.columns.setdefault(col, {"description": "", "synonyms": [], "tags": []})
+
+    if rule_lines:
+        spec.rules.append((f"00-{label}.md", "\n".join(rule_lines)))
+
+    for j in model.joins:
+        spec.relationships.append({
+            "left": j.left,
+            "right": j.right,
+            "on": j.on,
+            "relationship": j.relationship,
+        })
+    for q, sql in model.verified_queries:
+        spec.examples.append(Example(question=q, sql=sql))
+    return spec
