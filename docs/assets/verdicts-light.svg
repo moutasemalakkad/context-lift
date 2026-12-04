@@ -28,8 +28,8 @@
   <g class="row" style="animation-delay:0.12s">
     <text class="title" x="12" y="90">Definitions written by people</text>
     <text class="sub" x="12" y="110">BIRD, 3 databases · 39 questions</text>
-    <line class="ci" x1="568.1" y1="94" x2="450.2" y2="94" stroke="#1a7f37" pathLength="1" style="animation-delay:0.28s"/>
-    <line class="ci" x1="568.1" y1="94" x2="678.5" y2="94" stroke="#1a7f37" pathLength="1" style="animation-delay:0.28s"/>
+    <path class="ci" d="M568.1 94 L450.2 94" stroke="#1a7f37" pathLength="1" style="animation-delay:0.28s"/>
+    <path class="ci" d="M568.1 94 L678.5 94" stroke="#1a7f37" pathLength="1" style="animation-delay:0.28s"/>
     <line class="cap" x1="450.2" y1="88.5" x2="450.2" y2="99.5" stroke="#1a7f37" style="animation-delay:0.46s"/>
     <line class="cap" x1="678.5" y1="88.5" x2="678.5" y2="99.5" stroke="#1a7f37" style="animation-delay:0.46s"/>
     <circle class="dot" cx="568.1" cy="94" r="5.5" fill="#1a7f37" style="transform-origin:568.1px 94px;animation-delay:0.16s"/>
@@ -41,8 +41,8 @@
   <g class="row" style="animation-delay:0.50s">
     <text class="title" x="12" y="158">BI metadata, scraped</text>
     <text class="sub" x="12" y="178">LookML, no descriptions · 102 questions</text>
-    <line class="ci" x1="454.5" y1="162" x2="417.8" y2="162" stroke="#6e7781" pathLength="1" style="animation-delay:0.66s"/>
-    <line class="ci" x1="454.5" y1="162" x2="493.8" y2="162" stroke="#6e7781" pathLength="1" style="animation-delay:0.66s"/>
+    <path class="ci" d="M454.5 162 L417.8 162" stroke="#6e7781" pathLength="1" style="animation-delay:0.66s"/>
+    <path class="ci" d="M454.5 162 L493.8 162" stroke="#6e7781" pathLength="1" style="animation-delay:0.66s"/>
     <line class="cap" x1="417.8" y1="156.5" x2="417.8" y2="167.5" stroke="#6e7781" style="animation-delay:0.84s"/>
     <line class="cap" x1="493.8" y1="156.5" x2="493.8" y2="167.5" stroke="#6e7781" style="animation-delay:0.84s"/>
     <circle class="dot" cx="454.5" cy="162" r="5.5" fill="#6e7781" style="transform-origin:454.5px 162px;animation-delay:0.54s"/>
@@ -54,8 +54,8 @@
   <g class="row" style="animation-delay:0.88s">
     <text class="title" x="12" y="226">Perfect retrieval</text>
     <text class="sub" x="12" y="246">vs. sending all 22 KB · 139 questions</text>
-    <line class="ci" x1="397.4" y1="230" x2="352.2" y2="230" stroke="#cf222e" pathLength="1" style="animation-delay:1.04s"/>
-    <line class="ci" x1="397.4" y1="230" x2="439.4" y2="230" stroke="#cf222e" pathLength="1" style="animation-delay:1.04s"/>
+    <path class="ci" d="M397.4 230 L352.2 230" stroke="#cf222e" pathLength="1" style="animation-delay:1.04s"/>
+    <path class="ci" d="M397.4 230 L439.4 230" stroke="#cf222e" pathLength="1" style="animation-delay:1.04s"/>
     <line class="cap" x1="352.2" y1="224.5" x2="352.2" y2="235.5" stroke="#cf222e" style="animation-delay:1.22s"/>
     <line class="cap" x1="439.4" y1="224.5" x2="439.4" y2="235.5" stroke="#cf222e" style="animation-delay:1.22s"/>
     <circle class="dot" cx="397.4" cy="230" r="5.5" fill="#cf222e" style="transform-origin:397.4px 230px;animation-delay:0.92s"/>

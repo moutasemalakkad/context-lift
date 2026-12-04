@@ -121,8 +121,8 @@ def render_wordmark(theme: Theme) -> str:
   </style>
   <g aria-hidden="true">
     <line class="zero" x1="14" y1="15" x2="14" y2="55"/>
-    <line class="ci" x1="37" y1="35" x2="22" y2="35" pathLength="1"/>
-    <line class="ci" x1="37" y1="35" x2="52" y2="35" pathLength="1"/>
+    <path class="ci" d="M37 35 L22 35" pathLength="1"/>
+    <path class="ci" d="M37 35 L52 35" pathLength="1"/>
     <line class="cap" x1="22" y1="29.5" x2="22" y2="40.5"/>
     <line class="cap" x1="52" y1="29.5" x2="52" y2="40.5"/>
     <circle class="dot" cx="37" cy="35" r="5.4"/>
@@ -206,8 +206,8 @@ def render_verdicts(theme: Theme, results_data: dict) -> str:
             f"""{sep_line}  <g class="row" style="animation-delay:{delay:.2f}s">
     <text class="title" x="12" y="{cy - 4}">{title_esc}</text>
     <text class="sub" x="12" y="{cy + 16}">{sub_esc}</text>
-    <line class="ci" x1="{px:.1f}" y1="{cy}" x2="{x_lo:.1f}" y2="{cy}" stroke="{color}" pathLength="1" style="animation-delay:{delay + 0.16:.2f}s"/>
-    <line class="ci" x1="{px:.1f}" y1="{cy}" x2="{x_hi:.1f}" y2="{cy}" stroke="{color}" pathLength="1" style="animation-delay:{delay + 0.16:.2f}s"/>
+    <path class="ci" d="M{px:.1f} {cy} L{x_lo:.1f} {cy}" stroke="{color}" pathLength="1" style="animation-delay:{delay + 0.16:.2f}s"/>
+    <path class="ci" d="M{px:.1f} {cy} L{x_hi:.1f} {cy}" stroke="{color}" pathLength="1" style="animation-delay:{delay + 0.16:.2f}s"/>
     <line class="cap" x1="{x_lo:.1f}" y1="{cy - 5.5:.1f}" x2="{x_lo:.1f}" y2="{cy + 5.5:.1f}" stroke="{color}" style="animation-delay:{delay + 0.34:.2f}s"/>
     <line class="cap" x1="{x_hi:.1f}" y1="{cy - 5.5:.1f}" x2="{x_hi:.1f}" y2="{cy + 5.5:.1f}" stroke="{color}" style="animation-delay:{delay + 0.34:.2f}s"/>
     <circle class="dot" cx="{px:.1f}" cy="{cy}" r="5.5" fill="{color}" style="transform-origin:{px:.1f}px {cy}px;animation-delay:{delay + 0.04:.2f}s"/>

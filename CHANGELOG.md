@@ -7,10 +7,52 @@ project uses [semantic versioning][semver].
 work before that release happened in a private repository, and a changelog
 written backwards from commits nobody outside could read would be fiction:
 invented entries, invented dates, invented reasons. What came before is in the
-git history and in `docs/CASE_STUDY.md`, which records the measurements
+git history and in `docs/research/CASE_STUDY.md`, which records the measurements
 themselves rather than a story about them.
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-04
+
+Context CI release on PyPI: <https://pypi.org/project/contextlift/0.3.0/>
+
+### Added
+
+- **Multi-warehouse fail-closed executors (beta)**: `PostgresExecutor`,
+  `SnowflakeExecutor`, and `DatabricksExecutor` behind optional extras
+  (`[postgres]`, `[snowflake]`, `[databricks]`), all enforcing `read_only_violation`,
+  timeout bounds, row caps, and `--db-role` caller role scoping across `lint`,
+  `gate`, `score`, `round`, `ablate`, `climb`, `triage`, and `ingest-failures`.
+- **Zero-dependency HTTP runners and Pareto telemetry**: pure-stdlib
+  `openai:<model>` (including OpenAI-compatible `--base-url` servers such as
+  Ollama and vLLM) and `anthropic:<model>` runners with SSRF metadata/private-IP
+  blocking (`--allow-private-endpoint` opt-in), multi-turn clarification
+  (`--max-turns`, `--clarifier-cmd`), and Pareto efficiency deltas in `ablate`,
+  `bundle`, and `pr-summary`.
+- **Multi-layer semantic readers and Cross-Layer Conflict Radar**: `dbt`
+  (`schema.yml`, MetricFlow YAML, `target/manifest.json`), Snowflake Semantic
+  Views, Apache Ossie, and LookML readers wired into zero-LLM `lint` cross-layer
+  metric and enum contradiction checks.
+- **GitHub Action, pre-commit hooks, merge policy, attestations, and OTel**:
+  composite `action.yml`, reusable `.github/workflows/contextlift-pr-gate.yml`,
+  `.pre-commit-hooks.yaml` (`contextlift-lint`, `contextlift-gate`,
+  `contextlift-scan`), declarative `policy:` merge gates in `contextlift.yaml`,
+  hash-chained HMAC-SHA256 `attestation.json` (`verify-attestation`,
+  `seal_metadata`), and zero-SDK OpenTelemetry JSON export (`export-otel`).
+- **Control-plane and bootstrap verbs**: `init` (auto-detecting local
+  DuckDB/SQLite, `--dbt`, and `--sql-dir` with read-only schema introspection
+  into starter `spec/schema/*.json`), `ingest-failures` (PII-redacted JSONL to
+  Steward `review.csv`), bidirectional `compile` (`ossie`, `snowflake-yaml`,
+  `dbt-yaml` with honest statistical certification vs HMAC integrity headers),
+  zero-dependency local stdio `serve-mcp` (6 tools including live spec-hash and
+  arm-binding verification via `get_attestation_status`), and curate-only
+  `suggest`.
+- **Brand visuals, poster README, rebuilt docs, and multi-page Docs Site**:
+  frameless animated `wordmark-{dark,light}.svg` and `verdicts-{dark,light}.svg`
+  (SVG 1.1 `<path pathLength="1">` compatible), pure-stdlib Hatchling PyPI README
+  image rewriter (`scripts/hatch_pypi_readme.py`), 11 focused user-facing docs
+  pages (archiving long-form monographs in `docs/research/`), and a pure-stdlib
+  multi-page GitHub Pages Docs Site (`scripts/build_site.py`).
 
 ## [0.2.1] - 2026-12-03
 

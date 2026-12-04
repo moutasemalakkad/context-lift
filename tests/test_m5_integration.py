@@ -338,9 +338,9 @@ def test_the_guides_describe_the_v020_command_surface(guide):
     assert "Ten commands take the flag" not in text
 
 
-def test_the_package_is_0_2_x_with_no_dependencies():
+def test_the_package_is_0_3_x_with_no_dependencies():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    m = re.search(r'^version = "(0\.2\.\d+)"$', pyproject, re.MULTILINE)
+    m = re.search(r'^version = "(0\.3\.\d+)"$', pyproject, re.MULTILINE)
     assert m is not None
     assert re.search(r"^dependencies = \[\]$", pyproject, re.MULTILINE)
-    assert __version__ == m.group(1) == "0.2.1"
+    assert __version__ == m.group(1) == "0.3.0"
