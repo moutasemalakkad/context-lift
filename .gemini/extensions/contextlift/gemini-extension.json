@@ -1,6 +1,6 @@
 {
   "name": "contextlift",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Measure whether written business context makes a data agent more accurate on real SQL execution. Use when testing rules, dbt metrics, semantic views, LookML, or worked examples before merging, or auditing an evaluation gold set.",
   "contextFileName": "GEMINI.md"
 }

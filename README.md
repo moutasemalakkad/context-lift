@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: moutasemalakkad/context-lift@v0.3.1   # lints, comments on the PR, fails on a refusal
+      - uses: moutasemalakkad/context-lift@v0.3.2   # lints, comments on the PR, fails on a refusal
         with: { spec-dir: spec/, dbt-dir: dbt/ }
 ```
 

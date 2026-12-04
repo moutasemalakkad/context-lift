@@ -1,5 +1,5 @@
 name: "Context-Lift Context CI"
-description: "Lint business context across Markdown, dbt, Snowflake, Ossie, and LookML; gate SQL accuracy on sealed holdouts; post one PR summary comment."
+description: "Lint SQL context across Markdown, dbt, Snowflake, Ossie, and LookML; gate lift on sealed holdouts; post a PR summary."
 author: "Moutasem Akkad"
 branding:
   icon: "check-circle"
@@ -91,7 +91,7 @@ inputs:
     required: false
     default: "duckdb,yaml"
   version:
-    description: "Optional contextlift PyPI version; defaults to the action tag version when pinned (e.g. @v0.3.1) or latest."
+    description: "Optional contextlift PyPI version; defaults to the action tag version when pinned (e.g. @v0.3.2) or latest."
     required: false
     default: ""
   post-comment:

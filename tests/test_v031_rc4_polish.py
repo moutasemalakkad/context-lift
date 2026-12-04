@@ -190,6 +190,10 @@ def test_rc4_02_ci_workflows_and_windows_mode_guard():
     assert "CL_EXTRAS_RAW: ${{ inputs.extras }}" in pr_gate
     assert '"none"' in pr_gate
 
+    action_yml = (REPO / "action.yml").read_text(encoding="utf-8")
+    m_desc = re.search(r'^description:\s*"([^"]+)"', action_yml, re.M)
+    assert m_desc is not None and len(m_desc.group(1)) < 125
+
 
 # ---------------------------------------------------------------------------
 # Item 3 [P1]: Steward anti-join phrasing restricted to actual join key columns

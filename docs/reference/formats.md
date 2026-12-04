@@ -117,7 +117,7 @@ Written by `round --attestation-out` (and `.contextlift/attestation.json` under 
 ```json
 {
   "schema_version": "1.0",
-  "contextlift_version": "0.3.1",
+  "contextlift_version": "0.3.2",
   "timestamp": "2026-12-03T12:00:00Z",
   "prev_attestation_sha256": null,
   "arms": { "control_arm_id": "...", "treatment_arm_id": "..." },

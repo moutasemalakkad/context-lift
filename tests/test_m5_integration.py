@@ -348,4 +348,4 @@ def test_the_package_is_0_3_x_with_no_dependencies():
     m = re.search(r'^version = "(0\.3\.\d+)"$', pyproject, re.MULTILINE)
     assert m is not None
     assert re.search(r"^dependencies = \[\]$", pyproject, re.MULTILINE)
-    assert __version__ == m.group(1) == "0.3.1"
+    assert __version__ == m.group(1) == "0.3.2"

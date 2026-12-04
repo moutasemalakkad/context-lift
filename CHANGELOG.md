@@ -12,6 +12,27 @@ themselves rather than a story about them.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-04
+
+Windows portability and GitHub Marketplace patch release on PyPI: <https://pypi.org/project/contextlift/0.3.2/>
+
+### Fixed
+
+- **Windows UTF-8 bundle and workspace I/O**: passed explicit `encoding="utf-8"`
+  across `bundle.py`, `workspace_cmds.py`, and `push.py` so HTML/JSON verdict
+  bundles never fall back to Windows `cp1252`.
+- **Windows `msvcrt` file lock contention and metadata reads**: moved Windows
+  `FileLock` byte-range locks to a high sentinel offset (`1 << 30`) so mandatory
+  locks serialize processes without blocking JSON metadata reads at byte 0, and
+  translated non-blocking `PermissionError` / `EACCES` / `EAGAIN` / `EDEADLK`
+  into `BlockingIOError`.
+- **Windows SQLite demo URIs**: formatted Windows `contextlift demo` SQLite URIs
+  with forward slashes and Windows-safe quoting so printed follow-up commands
+  execute cleanly and pass `tests/test_demo.py` on Windows.
+- **GitHub Marketplace `action.yml` metadata**: shortened the root
+  `description` field in `action.yml` under the 125-character GitHub Marketplace
+  limit (117 characters) with a permanent regression check.
+
 ## [0.3.1] - 2026-12-04
 
 Hardening, verdict integrity, and lean-docs release on PyPI: <https://pypi.org/project/contextlift/0.3.1/>
