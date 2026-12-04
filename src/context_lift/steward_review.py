@@ -28,12 +28,13 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import csv
 import difflib
 import hashlib
 import html
 import json
+import math
 import os
 import pathlib
 import re
@@ -106,6 +107,8 @@ class AnswerContract:
     ordering: tuple[str, ...] = ()
     limit: int | None = None
     notes: tuple[str, ...] = ()
+    join_rules: tuple[str, ...] = ()
+    cte_steps: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -118,6 +121,8 @@ class AnswerContract:
             "ordering": list(self.ordering),
             "limit": self.limit,
             "notes": list(self.notes),
+            "join_rules": list(self.join_rules),
+            "cte_steps": list(self.cte_steps),
         }
 
 
@@ -714,107 +719,865 @@ def _extract_clauses(clean_sql: str) -> dict[str, str]:
     return out
 
 
-def _describe_metric_expr(expr: str) -> str:
-    alias = ""
-    m_alias = _ALIAS_TAIL.search(expr)
-    core = expr
-    if m_alias:
-        alias = m_alias.group(1)
-        core = expr[: m_alias.start()].strip()
+_JOIN_KEYWORDS: tuple[str, ...] = (
+    "LEFT OUTER JOIN",
+    "RIGHT OUTER JOIN",
+    "FULL OUTER JOIN",
+    "LEFT JOIN",
+    "RIGHT JOIN",
+    "FULL JOIN",
+    "INNER JOIN",
+    "CROSS JOIN",
+    "NATURAL JOIN",
+    "JOIN",
+)
 
-    ratio = _extract_ratio_parts(core)
-    if ratio:
-        num, den, is_pct = ratio
-        desc = f"Ratio of {num} to {den}"
-        if is_pct and alias:
-            return f"{desc} (percentage, as {alias})"
-        if is_pct:
-            return f"{desc} (percentage)"
-        return f"{desc} (as {alias})" if alias else desc
+_SQL_NON_ALIAS_KEYWORDS = frozenset({
+    "ON", "USING", "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "QUALIFY",
+    "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL",
+    "UNION", "INTERSECT", "EXCEPT", "SET", "VALUES", "SELECT", "FROM",
+})
 
-    agg = _find_first_agg(core)
-    if agg:
-        label, inner = agg
-        if inner == "*":
-            desc = "Count of rows" if label == "Count" else f"{label} of rows"
+_VALID_START_COL = re.compile(
+    r"(?:^|_)(?:valid_from|effective_from|eff_from|start_dt|start_date|"
+    r"from_dt|from_date|valid_start|effective_start|eff_start|"
+    r"begin_dt|begin_date|active_from)(?:$|_)",
+    re.I,
+)
+_VALID_END_COL = re.compile(
+    r"(?:^|_)(?:valid_to|valid_thru|valid_through|valid_until|"
+    r"effective_to|eff_to|end_dt|end_date|to_dt|to_date|"
+    r"valid_end|effective_end|eff_end|expire_dt|expiry_dt|"
+    r"expires_at|active_to)(?:$|_)",
+    re.I,
+)
+_CURRENT_FLAG_COL = re.compile(
+    r"(?:^|_)(?:is_current|current_flag|current_flg|current_ind|"
+    r"is_latest|latest_flag|is_active_version)(?:$|_)",
+    re.I,
+)
+_SOFT_DELETE_TS_COL: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:^|_)(?:deleted_at|deleted_on|deleted_dt|deleted_ts|deleted_date|del_dt)(?:$|_)", re.I), "deleted"),
+    (re.compile(r"(?:^|_)(?:voided_at|voided_on|void_dt|void_date|voided_ts)(?:$|_)", re.I), "voided"),
+    (re.compile(r"(?:^|_)(?:cancelled_at|canceled_at|cancel_dt|cancelled_dt|canceled_dt|cancel_date)(?:$|_)", re.I), "cancelled"),
+    (re.compile(r"(?:^|_)(?:archived_at|archived_on|archive_dt|archived_dt)(?:$|_)", re.I), "archived"),
+    (re.compile(r"(?:^|_)(?:removed_at|deactivated_at|purged_at)(?:$|_)", re.I), "removed"),
+)
+_NEG_BOOL_FLAG_COL: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:^|_)(?:is_internal|internal_flag|internal_flg|internal_ind)(?:$|_)", re.I), "internal"),
+    (re.compile(r"(?:^|_)(?:is_void|is_voided|void_flag|void_flg|void_ind)(?:$|_)", re.I), "void"),
+    (re.compile(r"(?:^|_)(?:is_tax|tax_flag|tax_flg|tax_ind)(?:$|_)", re.I), "tax"),
+    (re.compile(r"(?:^|_)(?:is_deleted|deleted_flag|deleted_flg|del_flag)(?:$|_)", re.I), "deleted"),
+    (re.compile(r"(?:^|_)(?:is_test|is_testing|test_flag|test_flg|is_dummy|is_demo|is_sandbox|is_synthetic)(?:$|_)", re.I), "test"),
+    (re.compile(r"(?:^|_)(?:is_spam|spam_flag|spam_flg)(?:$|_)", re.I), "spam"),
+    (re.compile(r"(?:^|_)(?:is_bot|bot_flag|bot_flg)(?:$|_)", re.I), "bot"),
+    (re.compile(r"(?:^|_)(?:is_archived|archived_flag|archived_flg)(?:$|_)", re.I), "archived"),
+    (re.compile(r"(?:^|_)(?:is_cancelled|is_canceled|cancelled_flag|canceled_flag)(?:$|_)", re.I), "cancelled"),
+    (re.compile(r"(?:^|_)(?:is_fraud|is_fraudulent|fraud_flag)(?:$|_)", re.I), "fraud"),
+    (re.compile(r"(?:^|_)(?:is_excluded|excluded_flag)(?:$|_)", re.I), "excluded"),
+    (re.compile(r"(?:^|_)(?:is_duplicate|is_dup|duplicate_flag)(?:$|_)", re.I), "duplicate"),
+    (re.compile(r"(?:^|_)(?:is_reversed|is_reversal|reversed_flag)(?:$|_)", re.I), "reversed"),
+    (re.compile(r"(?:^|_)(?:is_refund|is_refunded|refund_flag)(?:$|_)", re.I), "refund"),
+    (re.compile(r"(?:^|_)(?:is_staff|is_employee|staff_flag)(?:$|_)", re.I), "staff"),
+)
+_FALSY_LITERALS = frozenset({"0", "'0'", "false", "'false'", "'f'", "'n'", "'no'"})
+_TRUTHY_LITERALS = frozenset({"1", "'1'", "true", "'true'", "'t'", "'y'", "'yes'"})
+
+
+def _normalize_table_key(raw: str) -> str:
+    cleaned = raw.strip("`\"'[] ")
+    if not cleaned:
+        return ""
+    parts = [p.strip("`\"'[]") for p in cleaned.split(".") if p.strip("`\"'[]")]
+    return ".".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else "")
+
+
+def _strip_aliases_in_expr(expr: str) -> str:
+    """Strip table alias prefixes (such as l., fx., ap.) outside quoted strings
+    while keeping string literals, decimal numbers, and column names intact."""
+    text = " ".join(expr.strip().split())
+    if not text:
+        return ""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    ident_re = re.compile(r"[`\"]?([A-Za-z_]\w*)[`\"]?")
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(text[i])
+                if text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        prev_is_ident = bool(out) and (out[-1][-1].isalnum() or out[-1][-1] in ("_", "."))
+        if not prev_is_ident and (ch.isalpha() or ch in ("_", "`", '"')):
+            m1 = ident_re.match(text, i)
+            if m1:
+                pos = m1.end()
+                parts = [m1.group(1)]
+                while pos < n and text[pos] == ".":
+                    m_next = ident_re.match(text, pos + 1)
+                    if not m_next:
+                        break
+                    parts.append(m_next.group(1))
+                    pos = m_next.end()
+                if len(parts) >= 2:
+                    out.append(parts[-1])
+                    i = pos
+                    continue
+                # Strip backticks/double-quotes on bare identifiers too
+                if ch in ("`", '"'):
+                    out.append(parts[0])
+                    i = m1.end()
+                    continue
+        out.append(ch)
+        i += 1
+    return " ".join("".join(out).split())
+
+
+def _split_top_level_or(clause: str) -> list[str]:
+    """Split a boolean expression on top-level OR outside parens and quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    i = 0
+    n = len(clause)
+    or_pat = re.compile(r"\bOR\b", re.I)
+    while i < n:
+        ch = clause[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and i + 1 < n and clause[i + 1] == "'":
+                buf.append("'")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or not (clause[i - 1].isalnum() or clause[i - 1] == "_")):
+            mo = or_pat.match(clause, i)
+            if mo:
+                piece = "".join(buf).strip()
+                if piece:
+                    parts.append(piece)
+                buf = []
+                i = mo.end()
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_top_level_add_sub(expr: str) -> list[tuple[str, str]]:
+    """Split an arithmetic expression on top-level binary + and - operators."""
+    terms: list[tuple[str, str]] = []
+    buf: list[str] = []
+    sign = "+"
+    depth = 0
+    in_single = False
+    in_double = False
+    in_backtick = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and i + 1 < n and expr[i + 1] == "'":
+                buf.append("'")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            buf.append(ch)
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`":
+            in_backtick = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and ch in ("+", "-"):
+            left = "".join(buf).rstrip()
+            # Treat as binary only when preceded by an operand (not start, operator,
+            # keyword like THEN/ELSE/WHEN, or scientific exponent like 1e-5).
+            is_sci = bool(left) and left[-1] in ("e", "E") and len(left) >= 2 and left[-2].isdigit()
+            is_unary = (
+                not left
+                or left[-1] in ("(", ",", "*", "/", "+", "-", "=", "<", ">")
+                or bool(re.search(r"\b(?:WHEN|THEN|ELSE|AND|OR|NOT|CASE|IN|AS)\s*$", left, re.I))
+                or is_sci
+            )
+            if not is_unary:
+                terms.append((sign, left.strip()))
+                sign = ch
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        terms.append((sign, tail))
+    return terms
+
+
+def _parse_case_expr(text: str) -> tuple[list[tuple[str, str]], str | None] | None:
+    """Parse a complete `CASE ... END` expression into ([(cond, val), ...], else_val)."""
+    cleaned = _unwrap_outer_parens(text)
+    if not re.match(r"^CASE\b", cleaned, re.I) or not re.search(r"\bEND\s*$", cleaned, re.I):
+        return None
+    # Scan tokens at paren depth 0 outside quotes, tracking nested CASE..END depth.
+    tokens: list[tuple[str, int, int]] = []
+    kw_pat = re.compile(r"\b(CASE|WHEN|THEN|ELSE|END)\b", re.I)
+    depth_paren = 0
+    depth_case = 0
+    in_single = False
+    in_double = False
+    in_backtick = False
+    i = 0
+    n = len(cleaned)
+    end_pos = -1
+    while i < n:
+        ch = cleaned[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and cleaned[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "`":
+            in_backtick = True
+            i += 1
+            continue
+        if ch == "(":
+            depth_paren += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+            i += 1
+            continue
+        if depth_paren == 0 and (ch.isalpha() or ch == "_"):
+            if i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] == "_"):
+                m = kw_pat.match(cleaned, i)
+                if m:
+                    kw = m.group(1).upper()
+                    if kw == "CASE":
+                        depth_case += 1
+                        if depth_case == 1:
+                            tokens.append((kw, m.start(), m.end()))
+                    elif kw == "END":
+                        if depth_case == 1:
+                            tokens.append((kw, m.start(), m.end()))
+                            end_pos = m.end()
+                        depth_case = max(0, depth_case - 1)
+                    elif depth_case == 1:
+                        tokens.append((kw, m.start(), m.end()))
+                    i = m.end()
+                    continue
+        i += 1
+    if not tokens or tokens[0][0] != "CASE" or tokens[-1][0] != "END":
+        return None
+    if end_pos != len(cleaned.rstrip()):
+        return None
+
+    # Detect simple CASE <subject> WHEN <val> ... vs searched CASE WHEN <cond> ...
+    first_when_idx = next((idx for idx, t in enumerate(tokens) if t[0] == "WHEN"), None)
+    if first_when_idx is None:
+        return None
+    subject = cleaned[tokens[0][2] : tokens[first_when_idx][1]].strip()
+
+    branches: list[tuple[str, str]] = []
+    else_val: str | None = None
+    idx = first_when_idx
+    while idx < len(tokens) - 1:
+        kw, _st, en = tokens[idx]
+        if kw == "WHEN":
+            if idx + 1 >= len(tokens) or tokens[idx + 1][0] != "THEN":
+                return None
+            cond_raw = cleaned[en : tokens[idx + 1][1]].strip()
+            then_en = tokens[idx + 1][2]
+            next_st = tokens[idx + 2][1] if idx + 2 < len(tokens) else tokens[-1][1]
+            val_raw = cleaned[then_en:next_st].strip()
+            cond = f"{subject} = {cond_raw}" if subject else cond_raw
+            branches.append((cond, val_raw))
+            idx += 2
+        elif kw == "ELSE":
+            else_val = cleaned[en : tokens[-1][1]].strip()
+            break
         else:
-            desc = f"{label} of {inner}"
-        return f"{desc} (as {alias})" if alias else desc
+            idx += 1
+    return (branches, else_val) if branches else None
 
-    cleaned = _strip_table_alias(core)
-    return f"{cleaned} (as {alias})" if alias and alias.lower() != cleaned.lower() else cleaned
+
+def _unwrap_col_expr(expr: str) -> str:
+    """Peel COALESCE/IFNULL/LOWER/UPPER/TRIM/CAST wrappers around a column expression."""
+    cur = _unwrap_outer_parens(expr)
+    while True:
+        prev = cur
+        for fn in ("COALESCE", "IFNULL", "NVL", "LOWER", "UPPER", "TRIM", "LTRIM", "RTRIM"):
+            args = _extract_func_args(cur, fn)
+            if args and args[0].strip():
+                cur = _unwrap_outer_parens(args[0])
+                break
+        else:
+            for fn in ("CAST", "SAFE_CAST"):
+                cast_args = _extract_func_args(cur, fn)
+                if cast_args and len(cast_args) == 1:
+                    m_as = re.search(
+                        r"\s+AS\s+[A-Za-z_]\w*(?:\s*\([^()]*\))?\s*$",
+                        cast_args[0],
+                        re.I,
+                    )
+                    if m_as:
+                        cur = _unwrap_outer_parens(cast_args[0][: m_as.start()])
+                        break
+        if cur == prev:
+            break
+    return cur
+
+
+def _is_literal_or_const(expr: str) -> bool:
+    """True when `expr` is a literal or constant expression (not a table column)."""
+    text = _unwrap_outer_parens(expr).strip()
+    if not text:
+        return True
+    if re.fullmatch(r"'(?:''|[^'])*'", text):
+        return True
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", text):
+        return True
+    low = text.lower()
+    if low in ("true", "false", "null", "current_date", "current_timestamp", "current_time"):
+        return True
+    if re.match(r"^(?:date|timestamp|datetime|time|interval)\s+'", text, re.I):
+        return True
+    if re.match(r"^(?:current_date|current_timestamp|now|getdate|today)\s*\(\s*\)$", text, re.I):
+        return True
+    return False
+
+
+def _parse_table_and_alias(spec: str) -> tuple[str, str]:
+    """Parse `table_name [AS alias]` or `(subquery) [AS alias]` into (table_key, alias)."""
+    cleaned = spec.strip()
+    if not cleaned:
+        return "", ""
+    if cleaned.startswith("("):
+        close_idx = _find_matching_paren(cleaned, 0)
+        if close_idx < 0:
+            return "", ""
+        tail = cleaned[close_idx + 1 :].strip()
+        m_al = re.match(r"^(?:AS\s+)?[`\"]?([A-Za-z_]\w*)[`\"]?", tail, re.I)
+        alias = m_al.group(1) if m_al and m_al.group(1).upper() not in _SQL_NON_ALIAS_KEYWORDS else ""
+        return alias or "subquery", alias
+    m_tbl = re.match(r"^([`\"'\[]?[A-Za-z_][\w.\-`\"'\]]*)", cleaned)
+    if not m_tbl:
+        return "", ""
+    table_key = _normalize_table_key(m_tbl.group(1))
+    rest = cleaned[m_tbl.end() :].strip()
+    alias = ""
+    if rest:
+        m_al = re.match(r"^(?:AS\s+)?[`\"]?([A-Za-z_]\w*)[`\"]?", rest, re.I)
+        if m_al and m_al.group(1).upper() not in _SQL_NON_ALIAS_KEYWORDS:
+            alias = m_al.group(1)
+    if not alias and table_key:
+        alias = table_key.split(".")[-1]
+    return table_key, alias
+
+
+def _extract_from_joins(from_clause: str) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Parse a FROM clause into (alias_map, joins) where each join carries
+    `join_kind`, `target_table`, `alias`, and `on_clause`."""
+    if not from_clause or not from_clause.strip():
+        return {}, []
+    alias_map: dict[str, str] = {}
+    joins: list[dict[str, str]] = []
+    hits = _top_level_keyword_positions(from_clause, _JOIN_KEYWORDS)
+
+    base_part = from_clause[: hits[0][1]].strip() if hits else from_clause.strip()
+    for piece in _split_top_level(base_part, ","):
+        t_key, t_alias = _parse_table_and_alias(piece)
+        if t_key:
+            short = t_key.split(".")[-1].lower()
+            alias_map[short] = t_key
+            if t_alias:
+                alias_map[t_alias.lower()] = t_key
+
+    for idx, (kw, _start, end) in enumerate(hits):
+        next_start = hits[idx + 1][1] if idx + 1 < len(hits) else len(from_clause)
+        seg = from_clause[end:next_start].strip()
+        kw_upper = " ".join(kw.upper().split())
+        if "LEFT" in kw_upper:
+            join_kind = "left join"
+        elif "RIGHT" in kw_upper:
+            join_kind = "right join"
+        elif "FULL" in kw_upper:
+            join_kind = "full join"
+        elif "CROSS" in kw_upper:
+            join_kind = "cross join"
+        else:
+            join_kind = "join"
+
+        cond_hits = _top_level_keyword_positions(seg, ("ON", "USING"))
+        if cond_hits:
+            first_kw, c_start, c_end = cond_hits[0]
+            target_spec = seg[:c_start].strip()
+            on_clause = seg[c_end:].strip() if first_kw == "ON" else ""
+        else:
+            target_spec = seg
+            on_clause = ""
+
+        t_key, t_alias = _parse_table_and_alias(target_spec)
+        if t_key:
+            short = t_key.split(".")[-1].lower()
+            alias_map[short] = t_key
+            if t_alias:
+                alias_map[t_alias.lower()] = t_key
+        if on_clause:
+            joins.append({
+                "join_kind": join_kind,
+                "target_table": t_key or t_alias or "joined table",
+                "alias": t_alias,
+                "on_clause": on_clause,
+            })
+    return alias_map, joins
+
+
+def _find_top_level_comparison(pred: str) -> tuple[str, str, str] | None:
+    """Split a single comparison `lhs <op> rhs` at paren depth 0 outside quotes."""
+    text = _unwrap_outer_parens(pred)
+    if not text:
+        return None
+    depth = 0
+    in_single = False
+    in_double = False
+    in_backtick = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "`":
+            in_backtick = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0:
+            two = text[i : i + 2]
+            if two in ("!=", "<>", ">=", "<="):
+                lhs = text[:i].strip()
+                rhs = text[i + 2 :].strip()
+                if lhs and rhs:
+                    return lhs, two, rhs
+            if ch in ("=", ">", "<"):
+                lhs = text[:i].strip()
+                rhs = text[i + 1 :].strip()
+                if lhs and rhs:
+                    return lhs, ch, rhs
+        i += 1
+    return None
+
+
+def _split_col_ref(expr: str) -> tuple[str, str] | None:
+    """If `expr` (after unwrapping casts/case funcs) is a column reference, return (alias, col)."""
+    core = _unwrap_col_expr(expr)
+    cleaned = _clean_ident(core)
+    if not cleaned or _is_literal_or_const(cleaned):
+        return None
+    m_qual = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)", cleaned)
+    if m_qual:
+        return m_qual.group(1).lower(), m_qual.group(2)
+    m_bare = re.fullmatch(r"([A-Za-z_]\w*)", cleaned)
+    if m_bare and m_bare.group(1).upper() not in _SQL_NON_ALIAS_KEYWORDS:
+        return "", m_bare.group(1)
+    return None
+
+
+def _is_equi_join_key_pred(pred: str) -> bool:
+    """True when `pred` is a pure cross-table equi-join key link (e.g. a.id = b.id)."""
+    if len(_split_top_level_or(pred)) > 1:
+        return False
+    comp = _find_top_level_comparison(pred)
+    if comp is None:
+        return False
+    lhs, op, rhs = comp
+    if op != "=":
+        return False
+    if _is_literal_or_const(lhs) or _is_literal_or_const(rhs):
+        return False
+    left_ref = _split_col_ref(lhs)
+    right_ref = _split_col_ref(rhs)
+    if left_ref is None or right_ref is None:
+        return False
+    l_alias, _l_col = left_ref
+    r_alias, _r_col = right_ref
+    # Same-table equality (e.g. t.created_dt = t.updated_dt) is a filter, not a join key.
+    if l_alias and r_alias and l_alias == r_alias:
+        return False
+    return True
+
+
+def _extract_interval_bound(
+    pred: str,
+    target_alias: str = "",
+) -> tuple[str, str, str, bool] | None:
+    """Detect one half of an SCD-2 / date-as-of join interval.
+
+    Returns (bound_kind: 'lower' | 'upper', date_col, bound_col, open_ended) or None.
+    """
+    text = _unwrap_outer_parens(pred)
+    # Handle open-ended OR form: `(valid_to IS NULL OR txn_dt < valid_to)`
+    or_parts = _split_top_level_or(text)
+    if len(or_parts) == 2:
+        null_col = ""
+        cmp_part = ""
+        for part in or_parts:
+            p = _unwrap_outer_parens(part)
+            m_null = re.match(r"^(.+?)\s+IS\s+NULL$", p, re.I)
+            if m_null:
+                null_ref = _split_col_ref(m_null.group(1))
+                if null_ref:
+                    null_col = null_ref[1].lower()
+            else:
+                cmp_part = p
+        if null_col and cmp_part:
+            inner = _extract_interval_bound(cmp_part, target_alias=target_alias)
+            if inner and inner[0] == "upper" and inner[2].lower() == null_col:
+                return ("upper", inner[1], inner[2], True)
+        return None
+
+    comp = _find_top_level_comparison(text)
+    if comp is None:
+        return None
+    lhs, op, rhs = comp
+    if op not in (">=", ">", "<=", "<"):
+        return None
+    if _is_literal_or_const(lhs) or _is_literal_or_const(rhs):
+        return None
+
+    open_ended = bool(
+        _extract_func_args(lhs, "COALESCE")
+        or _extract_func_args(rhs, "COALESCE")
+        or _extract_func_args(lhs, "IFNULL")
+        or _extract_func_args(rhs, "IFNULL")
+    )
+    l_ref = _split_col_ref(lhs)
+    r_ref = _split_col_ref(rhs)
+    if l_ref is None or r_ref is None:
+        return None
+    l_al, l_col = l_ref
+    r_al, r_col = r_ref
+    t_al = target_alias.lower()
+
+    # Check lower bound: date >= start  OR  start <= date
+    if op in (">=", ">"):
+        if _VALID_START_COL.search(r_col) or (t_al and r_al == t_al and l_al != t_al and not _VALID_END_COL.search(r_col)):
+            return ("lower", l_col, r_col, False)
+        if _VALID_END_COL.search(l_col) or (t_al and l_al == t_al and r_al != t_al and not _VALID_START_COL.search(l_col)):
+            return ("upper", r_col, l_col, open_ended)
+    if op in ("<=", "<"):
+        if _VALID_END_COL.search(r_col) or (t_al and r_al == t_al and l_al != t_al and not _VALID_START_COL.search(r_col)):
+            return ("upper", l_col, r_col, open_ended)
+        if _VALID_START_COL.search(l_col) or (t_al and l_al == t_al and r_al != t_al and not _VALID_END_COL.search(l_col)):
+            return ("lower", r_col, l_col, False)
+    return None
+
+
+def _pair_scd2_predicates(
+    preds: list[str],
+    target_alias: str = "",
+) -> tuple[list[str], list[str]]:
+    """Pair SCD-2 / date-as-of predicates into plain-English rules.
+
+    Returns (scd2_rules, remaining_predicates).
+    """
+    scd2_rules: list[str] = []
+    consumed: set[int] = set()
+
+    # Pass 1: BETWEEN valid_from AND valid_to
+    between_re = re.compile(r"^(.+?)\s+BETWEEN\s+(.+?)\s+AND\s+(.+)$", re.I)
+    for idx, pred in enumerate(preds):
+        text = _unwrap_outer_parens(pred)
+        mb = between_re.match(text)
+        if not mb:
+            continue
+        date_ref = _split_col_ref(mb.group(1))
+        lo_raw = mb.group(2).strip()
+        hi_raw = mb.group(3).strip()
+        if _is_literal_or_const(lo_raw) or _is_literal_or_const(hi_raw):
+            continue
+        lo_ref = _split_col_ref(lo_raw)
+        hi_ref = _split_col_ref(hi_raw)
+        if date_ref and lo_ref and hi_ref:
+            is_validity = (
+                bool(_VALID_START_COL.search(lo_ref[1]))
+                or bool(_VALID_END_COL.search(hi_ref[1]))
+                or (target_alias and lo_ref[0] == target_alias.lower() and hi_ref[0] == target_alias.lower())
+            )
+            if is_validity:
+                consumed.add(idx)
+                scd2_rules.append(
+                    f"matched as of {date_ref[1]} between {lo_ref[1]} and {hi_ref[1]} (effective-dated)"
+                )
+
+    # Pass 2: paired lower (>= / >) and upper (< / <= / IS NULL OR <) bounds
+    lowers: list[tuple[int, str, str]] = []
+    uppers: list[tuple[int, str, str, bool]] = []
+    for idx, pred in enumerate(preds):
+        if idx in consumed:
+            continue
+        bound = _extract_interval_bound(pred, target_alias=target_alias)
+        if bound is None:
+            continue
+        kind, d_col, b_col, open_ended = bound
+        if kind == "lower":
+            lowers.append((idx, d_col, b_col))
+        else:
+            uppers.append((idx, d_col, b_col, open_ended))
+
+    for l_idx, d_col, start_col in lowers:
+        if l_idx in consumed:
+            continue
+        match_upper = next(
+            (u for u in uppers if u[0] not in consumed and u[1].lower() == d_col.lower()),
+            None,
+        )
+        if match_upper is not None:
+            u_idx, _ud, end_col, open_ended = match_upper
+            consumed.add(l_idx)
+            consumed.add(u_idx)
+            if open_ended:
+                scd2_rules.append(
+                    f"matched as of {d_col} between {start_col} and {end_col} "
+                    f"(open-ended when {end_col} is empty)"
+                )
+            else:
+                scd2_rules.append(
+                    f"matched as of {d_col} between {start_col} and {end_col} (effective-dated)"
+                )
+
+    remaining = [p for idx, p in enumerate(preds) if idx not in consumed]
+    return scd2_rules, remaining
+
+
+def _humanize_value_expr(val: str) -> str:
+    """Strip wrappers and table aliases from a predicate RHS value cleanly."""
+    cleaned = _unwrap_outer_parens(val)
+    for fn in ("COALESCE", "IFNULL", "NVL"):
+        args = _extract_func_args(cleaned, fn)
+        if args and args[0].strip():
+            first = _strip_aliases_in_expr(args[0])
+            if len(args) >= 2 and args[1].strip():
+                second = _strip_aliases_in_expr(args[1])
+                return f"{first} (default {second})"
+            return first
+    for fn in ("CAST", "SAFE_CAST"):
+        cast_args = _extract_func_args(cleaned, fn)
+        if cast_args and len(cast_args) == 1:
+            m_as = re.search(
+                r"\s+AS\s+[A-Za-z_]\w*(?:\s*\([^()]*\))?\s*$",
+                cast_args[0],
+                re.I,
+            )
+            if m_as:
+                return _strip_aliases_in_expr(cast_args[0][: m_as.start()])
+    return _strip_aliases_in_expr(cleaned)
 
 
 def _classify_predicate(pred: str) -> tuple[str, str]:
     """Return ('exclusion' | 'inclusion', plain_english_text) for one predicate."""
-    text = " ".join(pred.strip().split())
-    # Unwrap balanced outer parens
-    while text.startswith("(") and text.endswith(")"):
-        depth = 0
-        balanced = True
-        for i, ch in enumerate(text):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and i < len(text) - 1:
-                    balanced = False
-                    break
-        if balanced and depth == 0:
-            text = text[1:-1].strip()
-        else:
-            break
+    text = _unwrap_outer_parens(" ".join(pred.strip().split()))
+    if not text:
+        return "inclusion", ""
+
+    # Compound AND/OR inside a single predicate (for example inside CASE WHEN)
+    or_parts = _split_top_level_or(text)
+    if len(or_parts) > 1:
+        sub_descs = [_classify_predicate(p)[1] for p in or_parts]
+        return "inclusion", " or ".join(d for d in sub_descs if d)
+    and_parts = _split_top_level_and(text)
+    if len(and_parts) > 1:
+        sub_res = [_classify_predicate(p) for p in and_parts]
+        all_excl = all(k == "exclusion" for k, _ in sub_res)
+        return ("exclusion" if all_excl else "inclusion"), " and ".join(d for _, d in sub_res if d)
 
     # Explicit exclusions first
     m = re.match(r"^(.+?)\s+NOT\s+IN\s*\((.+)\)$", text, re.I)
     if m:
-        col = _strip_table_alias(m.group(1))
-        vals = _clean_ident(m.group(2))
+        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        vals = _strip_aliases_in_expr(_clean_ident(m.group(2)))
         return "exclusion", f"excludes {col} in ({vals})"
 
     m = re.match(r"^(.+?)\s*(?:!=|<>)\s*(.+)$", text)
     if m:
-        col = _strip_table_alias(m.group(1))
-        val = _clean_ident(m.group(2))
+        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        val = _humanize_value_expr(m.group(2))
         return "exclusion", f"excludes {col} = {val}"
 
     m = re.match(r"^(.+?)\s+NOT\s+I?LIKE\s+(.+)$", text, re.I)
     if m:
-        col = _strip_table_alias(m.group(1))
-        val = _clean_ident(m.group(2))
+        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        val = _humanize_value_expr(m.group(2))
         return "exclusion", f"excludes {col} matching {val}"
 
     m = re.match(r"^(.+?)\s+IS\s+NOT\s+NULL$", text, re.I)
     if m:
-        col = _strip_table_alias(m.group(1))
-        return "exclusion", f"excludes missing {col} (IS NOT NULL)"
+        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        return "exclusion", f"excludes missing {col}"
 
     m = re.match(r"^NOT\s+(.+)$", text, re.I)
     if m:
-        return "exclusion", f"excludes {_clean_ident(m.group(1))}"
+        inner = _unwrap_outer_parens(m.group(1))
+        return "exclusion", f"excludes {_strip_aliases_in_expr(inner)}"
+
+    # IS NULL: soft-delete / void / cancel timestamps are exclusions; other columns are inclusions
+    m = re.match(r"^(.+?)\s+IS\s+NULL$", text, re.I)
+    if m:
+        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        for pat, label in _SOFT_DELETE_TS_COL:
+            if pat.search(col):
+                return "exclusion", f"excludes {label} rows ({col} is empty)"
+        return "inclusion", f"{col} is empty"
 
     # Inclusions
     m = re.match(r"^(.+?)\s+IN\s*\((.+)\)$", text, re.I)
     if m:
-        col = _strip_table_alias(m.group(1))
-        vals = _clean_ident(m.group(2))
+        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        vals = _strip_aliases_in_expr(_clean_ident(m.group(2)))
         return "inclusion", f"{col} in ({vals})"
 
     m = re.match(r"^(.+?)\s+BETWEEN\s+(.+?)\s+AND\s+(.+)$", text, re.I)
     if m:
-        col = _strip_table_alias(m.group(1))
-        return "inclusion", f"{col} between {_clean_ident(m.group(2))} and {_clean_ident(m.group(3))}"
+        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        lo = _humanize_value_expr(m.group(2))
+        hi = _humanize_value_expr(m.group(3))
+        return "inclusion", f"{col} between {lo} and {hi}"
 
-    m = re.match(r"^(.+?)\s+IS\s+NULL$", text, re.I)
-    if m:
-        col = _strip_table_alias(m.group(1))
-        return "inclusion", f"{col} is missing (IS NULL)"
-
-    m = re.match(r"^(.+?)\s*(>=|<=|>|<|=)\s*(.+)$", text)
-    if m:
-        col = _strip_table_alias(m.group(1))
-        op = m.group(2)
-        val = _clean_ident(m.group(3))
+    comp = _find_top_level_comparison(text)
+    if comp is not None:
+        lhs_raw, op, rhs_raw = comp
+        col = _strip_aliases_in_expr(_unwrap_col_expr(lhs_raw))
+        val = _humanize_value_expr(rhs_raw)
+        if op == "=":
+            val_low = val.strip().lower()
+            if val_low in _FALSY_LITERALS:
+                for pat, noun in _NEG_BOOL_FLAG_COL:
+                    if pat.search(col):
+                        return "exclusion", f"excludes {noun} rows ({col} is {val})"
+            if val_low in _TRUTHY_LITERALS and _CURRENT_FLAG_COL.search(col):
+                return "inclusion", f"current record only ({col} equals {val})"
         op_words = {
             "=": "equals",
             ">=": "at least",
@@ -824,7 +1587,402 @@ def _classify_predicate(pred: str) -> tuple[str, str]:
         }
         return "inclusion", f"{col} {op_words[op]} {val}"
 
-    return "inclusion", _clean_ident(text)
+    return "inclusion", _strip_aliases_in_expr(_clean_ident(text))
+
+
+@dataclass
+class _CteProfile:
+    """Structured plain-English summary of a single CTE definition."""
+
+    name: str
+    real_sources: tuple[str, ...]
+    grain: tuple[str, ...]
+    inclusions: tuple[str, ...]
+    exclusions: tuple[str, ...]
+    join_rules: tuple[str, ...]
+    col_descs: dict[str, str]
+    col_raw_exprs: dict[str, str]
+    metric_descs: tuple[str, ...]
+    has_agg: bool
+
+
+@dataclass
+class _ExprContext:
+    """Mutable collection context passed while humanizing one SELECT expression."""
+
+    cte_profiles: dict[str, _CteProfile]
+    alias_map: dict[str, str]
+    used_zero_fallback: bool = False
+    inline_exclusions: list[str] = None  # type: ignore[assignment]
+    referenced_ctes: list[str] = None  # type: ignore[assignment]
+    expand_cte_inline: bool = False
+
+    def __post_init__(self) -> None:
+        if self.inline_exclusions is None:
+            self.inline_exclusions = []
+        if self.referenced_ctes is None:
+            self.referenced_ctes = []
+
+
+def _resolve_cte_col_ref(
+    expr: str,
+    ctx: _ExprContext,
+) -> tuple[_CteProfile, str] | None:
+    """If `expr` refers to a column exported by a CTE, return (cte_profile, col_name)."""
+    if not ctx.cte_profiles:
+        return None
+    cleaned = _clean_ident(_unwrap_outer_parens(expr))
+    m_qual = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)", cleaned)
+    if m_qual:
+        al = m_qual.group(1).lower()
+        col = m_qual.group(2)
+        target = ctx.alias_map.get(al, al).split(".")[-1].lower()
+        profile = ctx.cte_profiles.get(target) or ctx.cte_profiles.get(al)
+        if profile is not None and col.lower() in profile.col_descs:
+            return profile, col
+        return None
+    m_bare = re.fullmatch(r"([A-Za-z_]\w*)", cleaned)
+    if m_bare:
+        col = m_bare.group(1)
+        matches = [p for p in ctx.cte_profiles.values() if col.lower() in p.col_descs]
+        if len(matches) == 1:
+            return matches[0], col
+    return None
+
+
+def _split_top_level_mul(expr: str) -> list[str]:
+    """Split an expression on top-level `*` operators outside parens and quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    in_backtick = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and i + 1 < n and expr[i + 1] == "'":
+                buf.append("'")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            buf.append(ch)
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`":
+            in_backtick = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and ch == "*":
+            piece = "".join(buf).strip()
+            if piece:
+                parts.append(piece)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _humanize_func_expr(core: str, ctx: _ExprContext) -> str | None:
+    """Humanize common scalar SQL wrappers (COALESCE, CAST, ROUND, DATE_TRUNC, EXTRACT)."""
+    for fn in ("COALESCE", "IFNULL", "NVL"):
+        args = _extract_func_args(core, fn)
+        if args and args[0].strip():
+            if len(args) >= 3:
+                last = args[-1].strip()
+                if last in ("0", "0.0", "0.00"):
+                    ctx.used_zero_fallback = True
+                    items = [_humanize_sql_expr(a, ctx) for a in args[:-1] if a.strip()]
+                    return f"first available of {', '.join(items)}" if len(items) > 1 else items[0]
+                items = [_humanize_sql_expr(a, ctx) for a in args if a.strip()]
+                return f"first available of {', '.join(items)}"
+            first = _humanize_sql_expr(args[0], ctx)
+            if len(args) >= 2 and args[1].strip() in ("0", "0.0", "0.00"):
+                ctx.used_zero_fallback = True
+                return first
+            if len(args) >= 2 and args[1].strip():
+                second = _humanize_sql_expr(args[1], ctx)
+                return f"{first} (or {second} if missing)"
+            return first
+
+    for fn in ("ROUND", "NULLIF"):
+        args = _extract_func_args(core, fn)
+        if args and args[0].strip():
+            return _humanize_sql_expr(args[0], ctx)
+
+    for fn in ("CAST", "SAFE_CAST"):
+        cast_args = _extract_func_args(core, fn)
+        if cast_args and len(cast_args) == 1:
+            m_as = re.search(
+                r"\s+AS\s+[A-Za-z_]\w*(?:\s*\([^()]*\))?\s*$",
+                cast_args[0],
+                re.I,
+            )
+            if m_as:
+                return _humanize_sql_expr(cast_args[0][: m_as.start()], ctx)
+
+    trunc_args = _extract_func_args(core, "DATE_TRUNC")
+    if trunc_args and len(trunc_args) >= 2:
+        unit = trunc_args[0].strip().strip("'\"")
+        col = _strip_aliases_in_expr(trunc_args[1])
+        return f"{unit} of {col}"
+
+    ext_args = _extract_func_args(core, "EXTRACT")
+    if ext_args and len(ext_args) == 1:
+        m_ext = re.match(r"^([A-Za-z_]+)\s+FROM\s+(.+)$", ext_args[0].strip(), re.I)
+        if m_ext:
+            return f"{m_ext.group(1).lower()} of {_strip_aliases_in_expr(m_ext.group(2))}"
+
+    return None
+
+
+def _humanize_agg_call(core: str, ctx: _ExprContext, *, in_ratio_den: bool = False) -> str | None:
+    """If `core` is a single aggregate call like SUM(...), COUNT(...), AVG(...), humanize it."""
+    m = re.match(r"^(COUNT|SUM|AVG|MIN|MAX)\s*\(", core, re.I)
+    if not m:
+        return None
+    open_idx = m.end() - 1
+    close_idx = _find_matching_paren(core, open_idx)
+    if close_idx != len(core) - 1:
+        return None
+    fn = m.group(1).upper()
+    inner_raw = core[open_idx + 1 : close_idx].strip()
+
+    is_distinct = False
+    if fn == "COUNT" and re.match(r"^DISTINCT\b", inner_raw, re.I):
+        is_distinct = True
+        inner_raw = re.sub(r"^DISTINCT\s+", "", inner_raw, count=1, flags=re.I).strip()
+
+    if inner_raw == "*":
+        if in_ratio_den:
+            return "total records"
+        return "Count of rows" if fn == "COUNT" else f"{_AGG_LABELS[fn]} of rows"
+
+    label = "Distinct count" if is_distinct else _AGG_LABELS[fn]
+
+    # Conditional aggregate: SUM(CASE WHEN ... THEN ... ELSE 0 END)
+    parsed_case = _parse_case_expr(inner_raw)
+    if parsed_case is not None:
+        branches, else_val = parsed_case
+        else_zero_or_null = (
+            else_val is None
+            or else_val.strip().upper() == "NULL"
+            or else_val.strip() in ("0", "0.0", "0.00")
+        )
+        if len(branches) == 1 and else_zero_or_null:
+            cond_raw, val_raw = branches[0]
+            cond_kind, cond_desc = _classify_predicate(cond_raw)
+            val_clean = val_raw.strip()
+            if cond_kind == "exclusion" and cond_desc and cond_desc not in ctx.inline_exclusions:
+                ctx.inline_exclusions.append(cond_desc)
+            if fn == "SUM" and val_clean in ("1", "1.0"):
+                if cond_kind == "exclusion":
+                    return f"number of records, {cond_desc}"
+                return f"number of records where {cond_desc}"
+            val_desc = _humanize_sql_expr(val_raw, ctx)
+            if cond_kind == "exclusion":
+                return f"{label} of {val_desc}, {cond_desc}"
+            return f"{label} of {val_desc} where {cond_desc}"
+
+    inner_desc = _humanize_sql_expr(inner_raw, ctx)
+    if " minus " in inner_desc or " plus " in inner_desc:
+        return f"{label} of ({inner_desc})"
+    return f"{label} of {inner_desc}"
+
+
+def _humanize_sql_expr(
+    expr: str,
+    ctx: _ExprContext,
+    *,
+    in_ratio_den: bool = False,
+) -> str:
+    """Recursively translate a SQL metric/column expression into clean plain English."""
+    core = _unwrap_outer_parens(expr)
+    if not core:
+        return ""
+    # Strip Postgres `::type` casts cleanly when trailing
+    core = re.sub(r"::[A-Za-z_]\w*(?:\s*\([^()]*\))?\s*$", "", core).strip()
+
+    # 1. Ratio expression (SAFE_DIVIDE or top-level `/`)
+    ratio = _extract_ratio_parts(core)
+    if ratio is not None:
+        raw_num, raw_den, is_pct = ratio
+        num_desc = _humanize_sql_expr(raw_num, ctx)
+        den_desc = _humanize_sql_expr(raw_den, ctx, in_ratio_den=True)
+        if " minus " in num_desc or " plus " in num_desc:
+            num_desc = f"({num_desc})"
+        desc = f"Ratio of {num_desc} to {den_desc}"
+        return f"{desc} (percentage)" if is_pct else desc
+
+    # 2. Compound top-level addition / subtraction (e.g. inv - crm + adj, or SUM(a) - SUM(b))
+    terms = _split_top_level_add_sub(core)
+    if len(terms) >= 2:
+        prev_expand = ctx.expand_cte_inline
+        ctx.expand_cte_inline = True
+        try:
+            rendered_parts: list[str] = []
+            for idx, (sign, term) in enumerate(terms):
+                term_desc = _humanize_sql_expr(term, ctx)
+                if idx == 0:
+                    rendered_parts.append(f"-{term_desc}" if sign == "-" else term_desc)
+                else:
+                    op_word = "minus" if sign == "-" else "plus"
+                    rendered_parts.append(f"{op_word} {term_desc}")
+            return " ".join(rendered_parts)
+        finally:
+            ctx.expand_cte_inline = prev_expand
+
+    # 2b. Compound top-level multiplication (e.g. COALESCE(l.amt, 0) * fx.rate)
+    factors = _split_top_level_mul(core)
+    if len(factors) >= 2:
+        prev_expand = ctx.expand_cte_inline
+        ctx.expand_cte_inline = True
+        try:
+            rendered_factors = [_humanize_sql_expr(f, ctx) for f in factors]
+            return " * ".join(rendered_factors)
+        finally:
+            ctx.expand_cte_inline = prev_expand
+
+    # 3. Scalar wrapper functions (COALESCE, CAST, ROUND, DATE_TRUNC, EXTRACT)
+    fn_desc = _humanize_func_expr(core, ctx)
+    if fn_desc is not None:
+        return fn_desc
+
+    # 4. Aggregate call (SUM, COUNT, AVG, MIN, MAX)
+    agg_desc = _humanize_agg_call(core, ctx, in_ratio_den=in_ratio_den)
+    if agg_desc is not None:
+        return agg_desc
+
+    # 5. Standalone CASE WHEN ... END expression
+    parsed_case = _parse_case_expr(core)
+    if parsed_case is not None:
+        branches, else_val = parsed_case
+        if (
+            len(branches) == 1
+            and branches[0][1].strip() in ("1", "1.0")
+            and (else_val is not None and else_val.strip() in ("0", "0.0"))
+        ):
+            _ck, cond_desc = _classify_predicate(branches[0][0])
+            return f"flag (1 when {cond_desc}, otherwise 0)"
+        parts = []
+        for cond_raw, val_raw in branches:
+            _ck, cond_desc = _classify_predicate(cond_raw)
+            val_desc = _humanize_sql_expr(val_raw, ctx)
+            parts.append(f"{val_desc} when {cond_desc}")
+        if else_val is not None:
+            parts.append(f"otherwise {_humanize_sql_expr(else_val, ctx)}")
+        return f"conditional ({'; '.join(parts)})"
+
+    # 6. Reference to a CTE column
+    cte_ref = _resolve_cte_col_ref(core, ctx)
+    if cte_ref is not None:
+        profile, col_name = cte_ref
+        if profile.name not in ctx.referenced_ctes:
+            ctx.referenced_ctes.append(profile.name)
+        col_desc = profile.col_descs.get(col_name.lower(), col_name)
+        if ctx.expand_cte_inline:
+            src_note = f" from {', '.join(profile.real_sources)}" if profile.real_sources else ""
+            if col_desc.lower() == col_name.lower():
+                return f"{col_name}{src_note}"
+            return f"{col_name} ({col_desc}{src_note})"
+        return col_desc
+
+    # 7. Other single function calls (e.g. ABS(COALESCE(x, 0)), GREATEST(a, 0)): humanize args
+    m_fn = re.match(r"^([A-Za-z_]\w*)\s*\(", core)
+    if m_fn:
+        open_idx = m_fn.end() - 1
+        close_idx = _find_matching_paren(core, open_idx)
+        if close_idx == len(core) - 1:
+            fn_name = m_fn.group(1)
+            fn_args = _split_top_level(core[open_idx + 1 : close_idx], ",")
+            if fn_args:
+                human_args = [_humanize_sql_expr(a, ctx) for a in fn_args]
+                return f"{fn_name}({', '.join(human_args)})"
+
+    # 8. Simple expression fallback: strip table aliases
+    return _strip_aliases_in_expr(core)
+
+
+def _describe_metric_expr(
+    expr: str,
+    *,
+    cte_profiles: dict[str, _CteProfile] | None = None,
+    alias_map: dict[str, str] | None = None,
+) -> tuple[str, _ExprContext]:
+    alias = ""
+    m_alias = _ALIAS_TAIL.search(expr)
+    core = expr
+    if m_alias:
+        alias = m_alias.group(1)
+        core = expr[: m_alias.start()].strip()
+
+    ctx = _ExprContext(
+        cte_profiles=cte_profiles or {},
+        alias_map=alias_map or {},
+    )
+    if not alias:
+        direct_cte = _resolve_cte_col_ref(core, ctx)
+        if direct_cte is not None:
+            alias = direct_cte[1]
+    desc = _humanize_sql_expr(core, ctx)
+
+    # Combine trailing parenthetical qualifiers cleanly
+    is_pct_tail = desc.endswith(" (percentage)")
+    if is_pct_tail:
+        desc = desc[: -len(" (percentage)")]
+
+    qualifiers: list[str] = []
+    if is_pct_tail:
+        qualifiers.append("percentage")
+    if ctx.used_zero_fallback:
+        qualifiers.append("treating missing values as 0")
+    if alias and alias.lower() != desc.lower():
+        qualifiers.append(f"as {alias}")
+
+    if qualifiers:
+        desc = f"{desc} ({', '.join(qualifiers)})"
+    return desc, ctx
 
 
 def _expr_is_agg_or_ratio(item: str) -> bool:
@@ -832,25 +1990,96 @@ def _expr_is_agg_or_ratio(item: str) -> bool:
     return bool(_extract_ratio_parts(core) or _find_first_agg(core))
 
 
-def _collect_predicates(
+def _collect_clause_filters(
     clause_map: dict[str, str],
     inclusions: list[str],
     exclusions: list[str],
-) -> None:
+    join_rules: list[str],
+    *,
+    scope_tag: str = "",
+) -> dict[str, str]:
+    """Collect inclusions, exclusions, and join/as-of rules from FROM JOINs,
+    WHERE, and HAVING in a single SELECT block. Returns the block's alias_map."""
+    alias_map, joins = _extract_from_joins(clause_map.get("FROM", ""))
+
+    # 1. JOIN ... ON non-key predicates and SCD-2 date-as-of rules
+    for join in joins:
+        target = join["target_table"]
+        join_kind = join["join_kind"]
+        on_body = _unwrap_outer_parens(join["on_clause"])
+        if not on_body:
+            continue
+        raw_preds = _split_top_level_and(on_body)
+        non_key_preds = [p for p in raw_preds if not _is_equi_join_key_pred(p)]
+        if not non_key_preds:
+            continue
+        scd2_rules, remaining = _pair_scd2_predicates(non_key_preds, target_alias=join["alias"])
+        per_join_rules: list[str] = list(scd2_rules)
+        join_scope = f"in {target} {join_kind}"
+        for pred in remaining:
+            kind, desc = _classify_predicate(pred)
+            if not desc:
+                continue
+            per_join_rules.append(desc)
+            tagged = f"{desc} ({join_scope})"
+            if kind == "exclusion":
+                if tagged not in exclusions:
+                    exclusions.append(tagged)
+            else:
+                if tagged not in inclusions:
+                    inclusions.append(tagged)
+        if per_join_rules:
+            rule_line = f"{target} ({join_kind}): {'; '.join(per_join_rules)}"
+            if scope_tag:
+                rule_line = f"{scope_tag} -> {rule_line}"
+            if rule_line not in join_rules:
+                join_rules.append(rule_line)
+
+    # 2. WHERE and HAVING predicates (with SCD-2 interval pairing on WHERE too)
     for clause_name in ("WHERE", "HAVING"):
         body = clause_map.get(clause_name, "")
         if not body:
             continue
-        for pred in _split_top_level_and(body):
+        preds = _split_top_level_and(body)
+        if clause_name == "WHERE":
+            scd2_where, preds = _pair_scd2_predicates(preds)
+            for s_rule in scd2_where:
+                entry = f"{scope_tag}: {s_rule}" if scope_tag else s_rule
+                if entry not in join_rules:
+                    join_rules.append(entry)
+        for pred in preds:
             kind, desc = _classify_predicate(pred)
+            if not desc:
+                continue
             if clause_name == "HAVING":
                 desc = f"group filter: {desc}"
+            if scope_tag:
+                desc = f"{desc} ({scope_tag})"
             if kind == "exclusion":
                 if desc not in exclusions:
                     exclusions.append(desc)
             else:
                 if desc not in inclusions:
                     inclusions.append(desc)
+    return alias_map
+
+
+def _collect_predicates(
+    clause_map: dict[str, str],
+    inclusions: list[str],
+    exclusions: list[str],
+) -> None:
+    """Backward-compatible wrapper collecting WHERE, HAVING, and JOIN ON filters."""
+    _collect_clause_filters(clause_map, inclusions, exclusions, [])
+
+
+def _extract_tables_from_sql(sql_fragment: str) -> list[str]:
+    found: list[str] = []
+    for m in _TABLE_REF.finditer(sql_fragment):
+        key = _normalize_table_key(m.group(1))
+        if key and key not in found:
+            found.append(key)
+    return found
 
 
 def summarize_sql_contract(
@@ -864,8 +2093,8 @@ def summarize_sql_contract(
     if comment and comment.strip():
         notes_list.append(comment.strip())
 
-    # Extract CTE bodies so tables, WHERE/HAVING filters, GROUP BY grain, and
-    # aggregated CTE expressions are preserved instead of lost behind the outer SELECT.
+    # Extract CTE bodies so tables, JOIN ON / WHERE / HAVING filters, GROUP BY
+    # grain, and aggregated CTE expressions are preserved instead of lost.
     cte_bodies = _extract_cte_bodies(clean_sql)
     ctes = {name.lower() for name, _ in cte_bodies} | {
         m.group(1).lower() for m in _CTE_HEAD.finditer(clean_sql)
@@ -873,31 +2102,115 @@ def summarize_sql_contract(
 
     # Sources (real tables, excluding CTE aliases)
     sources: list[str] = []
-    for m in _TABLE_REF.finditer(clean_sql):
-        raw = m.group(1).strip("`\"'[]")
-        parts = [p.strip("`\"'[]") for p in raw.split(".")]
-        key = ".".join(parts[-2:]) if len(parts) >= 2 else parts[-1]
-        if not key or key.lower() in ctes:
+    for key in _extract_tables_from_sql(clean_sql):
+        if key.lower() in ctes:
             continue
         if key not in sources:
             sources.append(key)
 
+    # Profile each CTE in declaration order
     cte_clauses_list: list[tuple[str, dict[str, str]]] = [
         (name, _extract_clauses(body)) for name, body in cte_bodies
     ]
-    cte_agg_by_alias: dict[str, str] = {}
+    cte_profiles: dict[str, _CteProfile] = {}
+    cte_profiles_ordered: list[_CteProfile] = []
     cte_has_agg = False
-    for _cte_name, cte_clauses in cte_clauses_list:
+
+    for (cte_name, cte_body), (_n2, cte_clauses) in zip(cte_bodies, cte_clauses_list):
+        c_inc: list[str] = []
+        c_exc: list[str] = []
+        c_jrules: list[str] = []
+        c_alias_map = _collect_clause_filters(cte_clauses, c_inc, c_exc, c_jrules)
+
+        # Resolve this CTE's real warehouse sources (following upstream CTEs)
+        c_real_sources: list[str] = []
+        for tbl in _extract_tables_from_sql(cte_body):
+            tl = tbl.lower()
+            if tl in cte_profiles:
+                for upstream_src in cte_profiles[tl].real_sources:
+                    if upstream_src not in c_real_sources:
+                        c_real_sources.append(upstream_src)
+            elif tl not in ctes:
+                if tbl not in c_real_sources:
+                    c_real_sources.append(tbl)
+
+        c_grain = tuple(
+            _humanize_sql_expr(g, _ExprContext(cte_profiles, c_alias_map))
+            for g in (_split_top_level(cte_clauses["GROUP BY"], ",") if cte_clauses.get("GROUP BY") else [])
+        )
+        c_grain_lower = {g.lower() for g in c_grain}
+
         cte_select = cte_clauses.get("SELECT", "")
         cte_select = re.sub(r"^DISTINCT\s+", "", cte_select, count=1, flags=re.I)
+        col_descs: dict[str, str] = {}
+        col_raw_exprs: dict[str, str] = {}
+        c_metric_descs: list[str] = []
+        c_has_agg = False
+
         for c_item in (_split_top_level(cte_select, ",") if cte_select else []):
-            if _expr_is_agg_or_ratio(c_item):
+            m_al = _ALIAS_TAIL.search(c_item)
+            core_item = c_item[: m_al.start()].strip() if m_al else c_item.strip()
+            out_col = m_al.group(1) if m_al else _strip_table_alias(core_item)
+            desc_no_alias, expr_ctx = _describe_metric_expr(
+                core_item, cte_profiles=cte_profiles, alias_map=c_alias_map
+            )
+            desc_full, _ = _describe_metric_expr(
+                c_item, cte_profiles=cte_profiles, alias_map=c_alias_map
+            )
+            for inl_exc in expr_ctx.inline_exclusions:
+                tag = f"{inl_exc} (in {out_col} metric)" if out_col else inl_exc
+                if tag not in c_exc:
+                    c_exc.append(tag)
+            item_is_agg = _expr_is_agg_or_ratio(c_item)
+            if item_is_agg:
+                c_has_agg = True
                 cte_has_agg = True
-                m_alias = _ALIAS_TAIL.search(c_item)
-                if m_alias:
-                    cte_agg_by_alias[m_alias.group(1).lower()] = c_item
+                c_metric_descs.append(desc_full)
+            elif out_col and out_col.lower() not in c_grain_lower and expr_ctx.referenced_ctes:
+                c_metric_descs.append(desc_full)
+            if out_col:
+                col_descs[out_col.lower()] = desc_no_alias
+                col_raw_exprs[out_col.lower()] = c_item
+
+        profile = _CteProfile(
+            name=cte_name,
+            real_sources=tuple(c_real_sources),
+            grain=c_grain,
+            inclusions=tuple(c_inc),
+            exclusions=tuple(c_exc),
+            join_rules=tuple(c_jrules),
+            col_descs=col_descs,
+            col_raw_exprs=col_raw_exprs,
+            metric_descs=tuple(c_metric_descs),
+            has_agg=c_has_agg,
+        )
+        cte_profiles[cte_name.lower()] = profile
+        cte_profiles_ordered.append(profile)
 
     clauses = _extract_clauses(clean_sql)
+    inclusions: list[str] = []
+    exclusions: list[str] = []
+    join_rules: list[str] = []
+
+    # Tag CTE-level filters with CTE name when multiple distinct CTEs carry filters
+    multi_cte_sources = len(cte_profiles_ordered) >= 2 and len(sources) >= 2
+    for profile in cte_profiles_ordered:
+        scope = f"in {profile.name}" if multi_cte_sources else ""
+        for inc in profile.inclusions:
+            tagged = f"{inc} ({scope})" if (scope and "(" not in inc) else (f"{profile.name}: {inc}" if scope else inc)
+            if tagged not in inclusions:
+                inclusions.append(tagged)
+        for exc in profile.exclusions:
+            tagged = f"{exc} ({scope})" if (scope and "(" not in exc) else (f"{profile.name}: {exc}" if scope else exc)
+            if tagged not in exclusions:
+                exclusions.append(tagged)
+        for jr in profile.join_rules:
+            tagged = f"{profile.name}: {jr}" if scope else jr
+            if tagged not in join_rules:
+                join_rules.append(tagged)
+
+    outer_alias_map = _collect_clause_filters(clauses, inclusions, exclusions, join_rules)
+
     select_body = clauses.get("SELECT", "")
     distinct_prefix = False
     if re.match(r"^DISTINCT\b", select_body, re.I):
@@ -913,52 +2226,111 @@ def summarize_sql_contract(
             select_items = _split_top_level(last_cte_sel, ",")
 
     group_items = (
-        [_strip_table_alias(g) for g in _split_top_level(clauses["GROUP BY"], ",")]
+        [
+            _humanize_sql_expr(g, _ExprContext(cte_profiles, outer_alias_map))
+            for g in _split_top_level(clauses["GROUP BY"], ",")
+        ]
         if clauses.get("GROUP BY") else []
     )
     outer_has_direct_agg = any(_expr_is_agg_or_ratio(item) for item in select_items)
     # Inherit GROUP BY grain from the last aggregating CTE when outer SELECT
-    # projects/orders CTE output without its own GROUP BY or new aggregation.
+    # projects/combines CTE output without its own GROUP BY or new aggregation.
     if not group_items and not outer_has_direct_agg:
-        for _cte_name, cte_clauses in reversed(cte_clauses_list):
-            if cte_clauses.get("GROUP BY"):
-                group_items = [
-                    _strip_table_alias(g)
-                    for g in _split_top_level(cte_clauses["GROUP BY"], ",")
-                ]
+        for profile in reversed(cte_profiles_ordered):
+            if profile.grain:
+                group_items = list(profile.grain)
                 break
     group_lower = {g.lower() for g in group_items}
 
     metrics: list[str] = []
     has_agg = False
+    referenced_ctes_all: list[str] = []
+    outer_combines_multiple_ctes = False
+
     for item in select_items:
         is_agg = _expr_is_agg_or_ratio(item)
         if is_agg:
             has_agg = True
-            metrics.append(_describe_metric_expr(item))
+            desc, expr_ctx = _describe_metric_expr(
+                item, cte_profiles=cte_profiles, alias_map=outer_alias_map
+            )
+            metrics.append(desc)
+            for inl_exc in expr_ctx.inline_exclusions:
+                if inl_exc not in exclusions:
+                    exclusions.append(inl_exc)
+            for cname in expr_ctx.referenced_ctes:
+                if cname not in referenced_ctes_all:
+                    referenced_ctes_all.append(cname)
         else:
-            bare = _strip_table_alias(_ALIAS_TAIL.sub("", item).strip())
-            cte_expr = cte_agg_by_alias.get(bare.lower())
-            if cte_expr is not None:
-                has_agg = True
-                m_outer_alias = _ALIAS_TAIL.search(item)
-                if m_outer_alias:
-                    resolved = _ALIAS_TAIL.sub("", cte_expr).strip() + f" AS {m_outer_alias.group(1)}"
-                else:
-                    resolved = cte_expr
-                metrics.append(_describe_metric_expr(resolved))
-            elif bare.lower() not in group_lower:
-                metrics.append(_describe_metric_expr(item))
+            m_item_alias = _ALIAS_TAIL.search(item)
+            item_alias = m_item_alias.group(1) if m_item_alias else ""
+            core_no_alias = item[: m_item_alias.start()].strip() if m_item_alias else item.strip()
+            bare = _strip_aliases_in_expr(core_no_alias)
+            if bare.lower() in group_lower or (item_alias and item_alias.lower() in group_lower):
+                continue
+            human_core = _humanize_sql_expr(
+                core_no_alias, _ExprContext(cte_profiles, outer_alias_map)
+            )
+            if human_core.lower() in group_lower:
+                continue
+            desc, expr_ctx = _describe_metric_expr(
+                item, cte_profiles=cte_profiles, alias_map=outer_alias_map
+            )
+            if len(expr_ctx.referenced_ctes) >= 2:
+                outer_combines_multiple_ctes = True
+            for cname in expr_ctx.referenced_ctes:
+                if cname not in referenced_ctes_all:
+                    referenced_ctes_all.append(cname)
+                if cte_profiles[cname.lower()].has_agg:
+                    has_agg = True
+            for inl_exc in expr_ctx.inline_exclusions:
+                if inl_exc not in exclusions:
+                    exclusions.append(inl_exc)
+            metrics.append(desc)
+
     if not metrics and select_items:
-        metrics = [_describe_metric_expr(item) for item in select_items]
+        metrics = [
+            _describe_metric_expr(item, cte_profiles=cte_profiles, alias_map=outer_alias_map)[0]
+            for item in select_items
+        ]
     if distinct_prefix and metrics:
         metrics[0] = f"Distinct {metrics[0]}"
 
-    inclusions: list[str] = []
-    exclusions: list[str] = []
-    for _cte_name, cte_clauses in cte_clauses_list:
-        _collect_predicates(cte_clauses, inclusions, exclusions)
-    _collect_predicates(clauses, inclusions, exclusions)
+    # Build multi-CTE calculation steps when multiple CTEs aggregate independently
+    # or the outer query combines columns from multiple CTEs.
+    cte_steps: list[str] = []
+    agg_cte_profiles = [p for p in cte_profiles_ordered if p.has_agg]
+    show_cte_steps = outer_combines_multiple_ctes or len(agg_cte_profiles) >= 2
+    if show_cte_steps:
+        step_profiles = [
+            p for p in cte_profiles_ordered
+            if p.has_agg or p.name in referenced_ctes_all
+        ]
+        for p in step_profiles:
+            src_label = f" (from {', '.join(p.real_sources)})" if p.real_sources else ""
+            step_parts = []
+            if p.metric_descs:
+                step_parts.append(f"computes {', '.join(p.metric_descs)}")
+            else:
+                step_parts.append("prepares intermediate rows")
+            if p.grain:
+                step_parts.append(f"aggregated separately per {', '.join(p.grain)}")
+            elif p.has_agg:
+                step_parts.append("aggregated separately into a single total")
+            detail = f"{p.name}{src_label}: {', '.join(step_parts)}"
+            if p.inclusions:
+                detail += f"; filtered to {'; '.join(p.inclusions)}"
+            if p.exclusions:
+                detail += f"; {'; '.join(p.exclusions)}"
+            if p.join_rules:
+                detail += f"; join rules: {'; '.join(p.join_rules)}"
+            cte_steps.append(detail)
+        if len(agg_cte_profiles) >= 2:
+            src_note = f" across {', '.join(sources[:5])}" if sources else ""
+            cte_steps.append(
+                f"Each CTE aggregates independently at its own grain before combining "
+                f"in the outer query, avoiding row fan-out{src_note}."
+            )
 
     if group_items:
         grain = tuple(group_items)
@@ -972,11 +2344,13 @@ def summarize_sql_contract(
         for item in _split_top_level(clauses["ORDER BY"], ","):
             m_dir = re.search(r"\b(ASC|DESC)\b\s*(?:NULLS\s+(?:FIRST|LAST))?$", item, re.I)
             if m_dir:
-                col = _strip_table_alias(item[: m_dir.start()].strip())
+                col_raw = item[: m_dir.start()].strip()
+                col = _humanize_sql_expr(col_raw, _ExprContext({}, outer_alias_map))
                 direction = "highest first" if m_dir.group(1).upper() == "DESC" else "lowest first"
                 ordering.append(f"{col} ({direction})")
             else:
-                ordering.append(f"{_strip_table_alias(item)} (lowest first)")
+                col = _humanize_sql_expr(item, _ExprContext({}, outer_alias_map))
+                ordering.append(f"{col} (lowest first)")
 
     limit: int | None = None
     if clauses.get("LIMIT"):
@@ -997,6 +2371,8 @@ def summarize_sql_contract(
         parts.append(f"filtered to {'; '.join(inclusions[:3])}")
     if exclusions:
         parts.append(f"with {'; '.join(exclusions[:3])}")
+    if join_rules:
+        parts.append(f"using join rules: {'; '.join(join_rules[:2])}")
     if limit is not None:
         parts.append(f"limited to top {limit} row(s)")
     summary = ", ".join(parts) + "."
@@ -1011,6 +2387,8 @@ def summarize_sql_contract(
         ordering=tuple(ordering),
         limit=limit,
         notes=tuple(notes_list),
+        join_rules=tuple(join_rules),
+        cte_steps=tuple(cte_steps),
     )
 
 
@@ -1069,7 +2447,74 @@ def _column_is_pii(col_name: str) -> str | None:
     return None
 
 
-def _mask_cell_value(col_name: str, value: Any) -> str:
+_NON_GROUPING_INT_COL_RE = re.compile(
+    r"(?:^|_)(?:id|ids|key|code|cd|num|no|nbr|year|yr|fy|month|mo|day|date|dt|time|"
+    r"zip|postal|port|sku|upc|ean|asin|isbn|version|ver|rank|seq|idx|index|"
+    r"epoch|timestamp|ts)(?:$|_)",
+    re.I,
+)
+_RATE_LIKE_COL_RE = re.compile(
+    r"(?:^|_)(?:rate|ratio|fx|exchange|factor|weight|coeff|multiplier|share|"
+    r"prob|probability|ctr|cvr)(?:$|_)",
+    re.I,
+)
+_LEADING_ZERO_CODE_RE = re.compile(r"^[+-]?0\d+")
+
+
+def _format_decimal_preview(col_name: str, dec: Decimal) -> str:
+    """Format a float or Decimal for human readability in Steward preview tables:
+    strips IEEE-754 float tails, groups large aggregates with commas and up to
+    2 decimals (clean integers for exact .0 values), preserves small rates/ratios
+    like 0.0045, and never adds commas to ID, code, year, or timestamp columns."""
+    if dec.is_nan() or dec.is_infinite():
+        return str(dec)
+    if dec == 0:
+        return "0"
+
+    neg = dec < 0
+    abs_d = -dec if neg else dec
+    no_commas = bool(_NON_GROUPING_INT_COL_RE.search(col_name or ""))
+
+    if abs_d < 1:
+        # Snap IEEE-754 float tails (for example 0.0045000000000000005 -> 0.0045)
+        if abs_d >= Decimal("1e-12"):
+            try:
+                abs_d = Decimal(f"{float(abs_d):.10g}")
+            except (InvalidOperation, ValueError, OverflowError):
+                pass
+        if abs_d < 1:
+            if abs_d >= Decimal("0.01"):
+                q = abs_d.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                txt = format(q, "f").rstrip("0").rstrip(".")
+            elif abs_d >= Decimal("0.000001"):
+                exp = abs_d.adjusted()
+                places = max(4, -exp + 3)
+                q = abs_d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+                txt = format(q, "f").rstrip("0").rstrip(".")
+            else:
+                txt = f"{abs_d:.4g}"
+            if not txt or txt == "0":
+                return "0"
+            return ("-" if neg else "") + txt
+
+    is_rate = bool(_RATE_LIKE_COL_RE.search(col_name or "")) and abs_d < 10
+    quant = Decimal("0.0001") if is_rate else Decimal("0.01")
+    q = abs_d.quantize(quant, rounding=ROUND_HALF_UP)
+    int_part, _, frac_part = format(q, "f").partition(".")
+    frac_clean = frac_part.rstrip("0")
+    int_fmt = int_part if no_commas else f"{int(int_part):,}"
+    rendered = f"{int_fmt}.{frac_clean}" if frac_clean else int_fmt
+    if rendered == "0":
+        return "0"
+    return ("-" if neg else "") + rendered
+
+
+def _mask_cell_value(
+    col_name: str,
+    value: Any,
+    *,
+    format_numbers: bool = True,
+) -> str:
     if value is None:
         return "NULL"
     col_tag = _column_is_pii(col_name)
@@ -1077,16 +2522,34 @@ def _mask_cell_value(col_name: str, value: Any) -> str:
         return col_tag
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (float, Decimal)):
-        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not format_numbers:
+            return str(value)
+        try:
+            return _format_decimal_preview(col_name, Decimal(str(value)))
+        except InvalidOperation:
+            return str(value)
+    if isinstance(value, Decimal):
+        if not format_numbers:
+            return str(value)
+        return _format_decimal_preview(col_name, value)
     if isinstance(value, int):
         if abs(value) >= 10**9:
             return "[REDACTED_ID]"
-        return str(value)
+        if not format_numbers or _NON_GROUPING_INT_COL_RE.search(col_name or ""):
+            return str(value)
+        return f"{value:,}"
     text = str(value)
     stripped = text.strip()
-    if _ISO_DATE_RE.match(stripped) or _DECIMAL_STR_RE.match(stripped):
+    if _ISO_DATE_RE.match(stripped):
         return stripped
+    if _DECIMAL_STR_RE.match(stripped):
+        if not format_numbers or _LEADING_ZERO_CODE_RE.match(stripped):
+            return stripped
+        try:
+            return _format_decimal_preview(col_name, Decimal(stripped))
+        except InvalidOperation:
+            return stripped
     masked = _EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     masked = _UUID_RE.sub("[REDACTED_ID]", masked)
     masked = _SSN_RE.sub("[REDACTED_SSN]", masked)
@@ -1099,14 +2562,21 @@ def _mask_cell_value(col_name: str, value: Any) -> str:
 
 
 def mask_preview_rows(
-    rows: Sequence[dict[str, Any]], max_rows: int = 5
+    rows: Sequence[dict[str, Any]],
+    max_rows: int = 5,
+    *,
+    format_numbers: bool = True,
 ) -> list[dict[str, str]]:
-    """Truncate result rows to at most `max_rows` (default 5) and mask PII."""
+    """Truncate result rows to at most `max_rows` (default 5), mask PII, and
+    cleanly format numeric preview values."""
     if max_rows < 0:
         raise ValueError(f"max_rows must be >= 0, got {max_rows}")
     out: list[dict[str, str]] = []
     for row in list(rows)[:max_rows]:
-        out.append({str(col): _mask_cell_value(str(col), val) for col, val in row.items()})
+        out.append({
+            str(col): _mask_cell_value(str(col), val, format_numbers=format_numbers)
+            for col, val in row.items()
+        })
     return out
 
 
@@ -1128,8 +2598,14 @@ def _load_candidates(
     return [{str(k): ("" if v is None else str(v)) for k, v in row.items()} for row in candidates]
 
 
-def row_domains(row: dict[str, Any]) -> tuple[str, ...]:
-    """Extract normalized domain/tag labels from candidate metadata columns."""
+_GENERIC_SCHEMAS = frozenset({
+    "main", "public", "default", "dbo", "temp", "tmp",
+    "information_schema", "pg_catalog", "sqlite_master",
+})
+
+
+def explicit_row_domains(row: dict[str, Any]) -> tuple[str, ...]:
+    """Extract normalized domain/tag labels strictly from explicit CSV metadata columns."""
     seen: dict[str, str] = {}
     for col in ("domain", "domains", "domain_tags", "tags"):
         raw = row.get(col)
@@ -1144,6 +2620,75 @@ def row_domains(row: dict[str, Any]) -> tuple[str, ...]:
             if key not in seen:
                 seen[key] = cleaned
     return tuple(seen.values())
+
+
+def _schema_from_table_name(table: str) -> str:
+    """Extract a non-generic schema/dataset name from a schema-qualified table."""
+    parts = [p.strip("`\"'[]") for p in (table or "").split(".") if p.strip("`\"'[]")]
+    if len(parts) < 2:
+        return ""
+    schema = parts[-2]
+    if schema.lower() in _GENERIC_SCHEMAS:
+        return ""
+    return schema
+
+
+def inferred_row_schema_domains(row: dict[str, Any]) -> tuple[str, ...]:
+    """Infer domain labels from non-generic table schemas in `table` or `gold_sql`."""
+    seen: dict[str, str] = {}
+    table_schema = _schema_from_table_name(str(row.get("table") or ""))
+    if table_schema:
+        seen[table_schema.lower()] = table_schema
+    if not seen:
+        sql = str(row.get("gold_sql") or "")
+        if sql.strip():
+            clean_sql, _ = _extract_comments_and_clean_sql(sql)
+            ctes = {name.lower() for name, _ in _extract_cte_bodies(clean_sql)} | {
+                m.group(1).lower() for m in _CTE_HEAD.finditer(clean_sql)
+            }
+            for src in _extract_tables_from_sql(clean_sql):
+                if src.lower() in ctes:
+                    continue
+                schema = _schema_from_table_name(src)
+                if schema and schema.lower() not in seen:
+                    seen[schema.lower()] = schema
+    return tuple(seen.values())
+
+
+def row_domains(row: dict[str, Any], *, include_schema: bool = True) -> tuple[str, ...]:
+    """Extract normalized domain labels from explicit metadata columns, falling
+    back to non-generic table-schema inference when `include_schema` is True."""
+    explicit = explicit_row_domains(row)
+    if explicit or not include_schema:
+        return explicit
+    return inferred_row_schema_domains(row)
+
+
+def _row_matches_domain_prefix(row: dict[str, Any], wanted: str) -> bool:
+    """True when a row's table or SQL source tables match a domain schema or prefix."""
+    candidates: list[str] = []
+    tbl = str(row.get("table") or "").strip()
+    if tbl:
+        candidates.append(tbl)
+    sql = str(row.get("gold_sql") or "").strip()
+    if sql:
+        clean_sql, _ = _extract_comments_and_clean_sql(sql)
+        ctes = {name.lower() for name, _ in _extract_cte_bodies(clean_sql)} | {
+            m.group(1).lower() for m in _CTE_HEAD.finditer(clean_sql)
+        }
+        for src in _extract_tables_from_sql(clean_sql):
+            if src.lower() not in ctes:
+                candidates.append(src)
+    for ref in candidates:
+        parts = [p.strip("`\"'[]").lower() for p in ref.split(".") if p.strip("`\"'[]")]
+        if not parts:
+            continue
+        if wanted in parts[:-1]:
+            return True
+        tail = parts[-1]
+        if tail == wanted or tail.startswith(f"{wanted}_"):
+            return True
+    return False
 
 
 def _ai_precheck_info(row: dict[str, str]) -> tuple[str, str]:
@@ -1169,21 +2714,24 @@ def _ai_precheck_info(row: dict[str, str]) -> tuple[str, str]:
 
 def _human_signoff_info(row: dict[str, str]) -> tuple[str, str, str]:
     """Return (label, status_class, preselected_decision) for genuine human
-    sign-off ONLY (never populated from model-reviewed drafts)."""
+    sign-off ONLY (never populated from model-reviewed drafts, and never
+    rendering a green approval badge on rejected rows)."""
     source = (row.get("source") or "").strip()
     verifier = (row.get(HUMAN_VERIFIED_COLUMN) or "").strip()
     if source != PERSON_SOURCE:
         return "Human sign-off: pending", "human-pending", ""
     keep = (row.get("keep") or "").strip().lower()
     reason = (row.get("reason") or "").strip().lower()
-    if keep in YES:
-        decision = "approve"
-    elif keep in NO:
-        decision = "not_a_question" if reason == "not_a_question" else "wrong_definition"
-    else:
-        decision = ""
-    who = f" by {verifier}" if verifier else ""
-    return f"Human sign-off: verified{who}", "human-verified", decision
+    who = f" (by {verifier})" if verifier else ""
+    if keep in YES or keep in ("approve", "approved"):
+        return f"Human decision: Approved{who}", "human-approved", "approve"
+    if keep in NO or keep in ("wrong_definition", "not_a_question", "reject", "rejected"):
+        if reason == "not_a_question" or keep == "not_a_question":
+            return f"Human decision: Not a business question{who}", "human-not-a-question", "not_a_question"
+        if reason in ("does_not_match", "wrong_definition") or keep == "wrong_definition":
+            return f"Human decision: Wrong definition{who}", "human-wrong-definition", "wrong_definition"
+        return f"Human decision: Rejected{who}", "human-rejected", "wrong_definition"
+    return "Human sign-off: pending", "human-pending", ""
 
 
 def _render_preview_table(rows: Sequence[dict[str, Any]]) -> str:
@@ -1231,23 +2779,27 @@ def _render_card(
             f"</label>"
         )
 
-    contract_rows = [
-        ("Metrics", ", ".join(contract.metrics) or "none detected"),
-        ("Sources", ", ".join(contract.sources) or (table or "not specified")),
-        ("Grain", ", ".join(contract.grain) or "not specified"),
-        ("Inclusions", "; ".join(contract.inclusions) or "none"),
-        ("Exclusions", "; ".join(contract.exclusions) or "none"),
+    contract_rows: list[tuple[str, str, bool]] = [
+        ("Metrics", ", ".join(contract.metrics) or "none detected", False),
+        ("Sources", ", ".join(contract.sources) or (table or "not specified"), False),
+        ("Grain", ", ".join(contract.grain) or "not specified", False),
+        ("Inclusions", "; ".join(contract.inclusions) or "none", False),
+        ("Exclusions", "; ".join(contract.exclusions) or "none", False),
     ]
+    if contract.join_rules:
+        contract_rows.append(("Join & As-Of Rules", "; ".join(contract.join_rules), True))
+    if contract.cte_steps:
+        contract_rows.append(("Calculation Steps", "; ".join(contract.cte_steps), True))
     if contract.ordering:
-        contract_rows.append(("Ordering", ", ".join(contract.ordering)))
+        contract_rows.append(("Ordering", ", ".join(contract.ordering), False))
     if contract.limit is not None:
-        contract_rows.append(("Limit", f"top {contract.limit} row(s)"))
+        contract_rows.append(("Limit", f"top {contract.limit} row(s)", False))
     if contract.notes:
-        contract_rows.append(("SQL notes", "; ".join(contract.notes)))
+        contract_rows.append(("SQL notes", "; ".join(contract.notes), True))
 
     dl_items = "".join(
-        f"<div class=\"kv\"><dt>{_e(k)}</dt><dd>{_e(v)}</dd></div>"
-        for k, v in contract_rows
+        f"<div class=\"{'kv kv-wide' if wide else 'kv'}\"><dt>{_e(k)}</dt><dd>{_e(v)}</dd></div>"
+        for k, v, wide in contract_rows
     )
 
     preview_html = _render_preview_table(preview_rows) if preview_rows else ""
@@ -1317,8 +2869,12 @@ _STEWARD_CSS = """
   --ai-ink: #3730a3;
   --pending-bg: #fef3c7;
   --pending-ink: #78350f;
-  --verified-bg: #dcfce7;
-  --verified-ink: #166534;
+  --approved-bg: #dcfce7;
+  --approved-ink: #166534;
+  --rejected-bg: #fee2e2;
+  --rejected-ink: #991b1b;
+  --notq-bg: #e2e8f0;
+  --notq-ink: #334155;
   --error-ink: #b91c1c;
   --error-bg: #fef2f2;
 }
@@ -1447,7 +3003,10 @@ button.warn-confirm-btn:hover { opacity: 0.92; }
 .ai-draft { background: var(--ai-bg); color: var(--ai-ink); border: 1px solid #c7d2fe; }
 .ai-none { background: #f1f5f9; color: var(--muted); }
 .human-pending { background: var(--pending-bg); color: var(--pending-ink); }
-.human-verified { background: var(--verified-bg); color: var(--verified-ink); }
+.human-approved { background: var(--approved-bg); color: var(--approved-ink); border: 1px solid #86efac; }
+.human-wrong-definition,
+.human-rejected { background: var(--rejected-bg); color: var(--rejected-ink); border: 1px solid #fca5a5; }
+.human-not-a-question { background: var(--notq-bg); color: var(--notq-ink); border: 1px solid #cbd5e1; }
 h2.question { margin: 4px 0 14px; font-size: 1.15rem; }
 .section-label {
   font-size: 0.76rem;
@@ -1466,6 +3025,7 @@ h2.question { margin: 4px 0 14px; font-size: 1.15rem; }
 }
 .contract-summary { margin: 0 0 10px; font-size: 0.95rem; }
 .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 14px; margin: 0; }
+.kv-wide { grid-column: 1 / -1; }
 .kv dt { font-size: 0.78rem; color: var(--muted); font-weight: 700; }
 .kv dd { margin: 0; font-size: 0.9rem; word-break: break-word; }
 .preview-wrap { margin-bottom: 12px; }
@@ -1903,6 +3463,8 @@ def render_steward_review_html(
     title: str = "Business Steward Review Pack",
     previews: dict[str, Sequence[dict[str, Any]]] | None = None,
     domain: str | None = None,
+    domain_warning: str | None = None,
+    pre_filtered: bool = False,
 ) -> pathlib.Path:
     """Render a self-contained offline HTML review pack for Business Stewards.
 
@@ -1910,31 +3472,49 @@ def render_steward_review_html(
     - Strict CSP and complete HTML escaping on all dynamic strings.
     - SQL is collapsed inside `<details><summary>View SQL</summary>` by default.
     - AI pre-checks are displayed separately from `human_verified_by` sign-off.
-    - Supports optional `--domain` pre-filtering and client-side domain filter UI.
+    - Supports optional `--domain` pre-filtering (fail-closed when domain
+      metadata is missing) and client-side domain filter UI.
     """
     rows = _load_candidates(candidates)
     active_domain = (domain or "").strip() or None
-    if active_domain:
-        # When candidate rows carry domain/tag metadata, pre-filter cleanly to the active domain.
-        has_domain_meta = any(row_domains(r) for r in rows)
+    warning_text = (domain_warning or "").strip() or None
+
+    if active_domain and not pre_filtered:
+        total_before = len(rows)
         wanted = active_domain.lower()
-        if has_domain_meta:
+        has_explicit = any(explicit_row_domains(r) for r in rows)
+        if has_explicit:
+            avail = sorted({d for r in rows for d in explicit_row_domains(r)}, key=str.lower)
             rows = [
                 r for r in rows
-                if any(d.lower() == wanted for d in row_domains(r))
+                if any(d.lower() == wanted for d in explicit_row_domains(r))
             ]
+            if not rows and total_before > 0 and not warning_text:
+                avail_note = f" Available domains in sheet: {', '.join(avail)}." if avail else ""
+                warning_text = (
+                    f"Domain filter '{active_domain}' matched 0 of {total_before} candidate(s)."
+                    f"{avail_note}"
+                )
         else:
-            def _table_prefix_match(row: dict[str, str]) -> bool:
-                parts = [
-                    p.strip("`\"'[]").lower()
-                    for p in (row.get("table") or "").split(".")
-                    if p.strip()
-                ]
-                return wanted in parts[:-1] or (len(parts) == 1 and parts[0] == wanted)
-
-            prefix_matched = [r for r in rows if _table_prefix_match(r)]
+            prefix_matched = [r for r in rows if _row_matches_domain_prefix(r, wanted)]
             if prefix_matched:
                 rows = prefix_matched
+            else:
+                detected_schemas = sorted(
+                    {d for r in rows for d in inferred_row_schema_domains(r)},
+                    key=str.lower,
+                )
+                rows = []
+                if total_before > 0 and not warning_text:
+                    schema_note = (
+                        f" (detected table schemas: {', '.join(detected_schemas)})"
+                        if detected_schemas else ""
+                    )
+                    warning_text = (
+                        f"Domain filter '{active_domain}' matched 0 of {total_before} candidate(s): "
+                        f"the sheet has no domain/tags column and no table matched '{active_domain}'"
+                        f"{schema_note}. Pass --spec SPEC_DIR or add a 'domain' column to review.csv."
+                    )
 
     previews = previews or {}
     cards_html = "\n".join(
@@ -1942,9 +3522,17 @@ def render_steward_review_html(
         for idx, row in enumerate(rows)
     )
     if not cards_html:
-        cards_html = "<div class=\"card\"><p>No candidate questions to review.</p></div>"
+        if active_domain:
+            cards_html = (
+                f"<div class=\"card\"><p>No candidate questions matched domain "
+                f"&quot;{_e(active_domain)}&quot;.</p></div>"
+            )
+        else:
+            cards_html = "<div class=\"card\"><p>No candidate questions to review.</p></div>"
 
-    # Build client-side domain filter options whenever candidate domain metadata exists.
+    # Build client-side domain filter options whenever explicit domain metadata
+    # exists OR multiple table-schema domains are detected across candidates.
+    has_explicit_domains = any(explicit_row_domains(row) for row in rows)
     domain_counts: Counter[str] = Counter()
     domain_display: dict[str, str] = {}
     for row in rows:
@@ -1953,7 +3541,7 @@ def render_steward_review_html(
             domain_counts[key] += 1
             domain_display.setdefault(key, d)
     domain_filter_html = ""
-    if domain_display:
+    if domain_display and (has_explicit_domains or len(domain_display) >= 2):
         opts = [f"<option value=\"\">All domains ({len(rows)})</option>"]
         for key in sorted(domain_display):
             label = domain_display[key]
@@ -1967,10 +3555,23 @@ def render_steward_review_html(
             "</label>"
         )
 
-    active_domain_badge = (
-        f"<span class=\"pill pill-domain-active\" data-active-domain=\"{_e(active_domain)}\">"
-        f"Domain: {_e(active_domain)}</span>"
-        if active_domain else ""
+    if active_domain and warning_text and not rows:
+        active_domain_badge = (
+            f"<span class=\"pill pill-domain-active\" data-active-domain=\"{_e(active_domain)}\">"
+            f"Domain filter: {_e(active_domain)} (0 matched)</span>"
+        )
+    elif active_domain:
+        active_domain_badge = (
+            f"<span class=\"pill pill-domain-active\" data-active-domain=\"{_e(active_domain)}\">"
+            f"Domain: {_e(active_domain)}</span>"
+        )
+    else:
+        active_domain_badge = ""
+
+    domain_warning_html = (
+        f"<div id=\"domain-filter-warning\" class=\"warning-banner\" role=\"alert\">"
+        f"{_e(warning_text)}</div>"
+        if warning_text else ""
     )
 
     pack_fingerprint = hashlib.sha256(
@@ -2005,6 +3606,7 @@ def render_steward_review_html(
       {active_domain_badge}
     </div>
     <p class="subtitle">Review each candidate's plain-English contract and sample output. AI pre-checks are advisory only and never replace human sign-off. Export decisions.json when finished.</p>
+    {domain_warning_html}
     <div class="toolbar">
       <label for="human-verified-by">
         <span>Reviewed by (human_verified_by)</span>

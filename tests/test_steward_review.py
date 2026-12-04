@@ -112,12 +112,13 @@ def test_mask_preview_rows_caps_at_five_and_masks_pii_without_hiding_metrics():
     assert len(masked) == 5
 
     row0 = masked[0]
-    # Business metrics, dates, and non-PII dimensions preserved
+    # Business metrics, dates, and non-PII dimensions preserved (numbers formatted cleanly)
     assert row0["region"] == "US"
     assert row0["order_date"] == "2025-01-15"
-    assert row0["revenue"] == "14250.5"
+    assert row0["revenue"] == "14,250.5"
     assert row0["order_count"] == "42"
     assert row0["product_name"] == "Widget Pro"
+    assert mask_preview_rows(raw_rows, format_numbers=False)[0]["revenue"] == "14250.5"
     # PII masked across column-name and value patterns
     assert row0["customer_email"] == "[REDACTED_EMAIL]"
     assert row0["account_id"] == "[REDACTED_ID]"
@@ -205,7 +206,8 @@ def test_render_steward_review_html_security_ux_and_human_style(tmp_path):
     # and its approve radio MUST NOT be pre-checked.
     assert "AI pre-check (gemini-2.5-pro): suggested keep [matches] (not human sign-off)" in html_text
     assert "Human sign-off: pending" in html_text
-    assert "Human sign-off: verified by Priya Patel" in html_text
+    assert "Human decision: Approved (by Priya Patel)" in html_text
+    assert "human-approved" in html_text
     # Exactly one radio pre-checked (only q2, which has source=reviewed)
     assert html_text.count(' checked>') == 1
 

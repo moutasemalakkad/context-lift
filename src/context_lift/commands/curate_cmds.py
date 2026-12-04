@@ -672,28 +672,53 @@ def _table_matches_domain_set(table: str, domain_tables: set[str]) -> bool:
 
 
 def _table_has_domain_prefix(table: str, wanted: str) -> bool:
-    parts = [p.strip("`\"'[]").lower() for p in (table or "").split(".") if p.strip()]
-    return wanted in parts[:-1] or (len(parts) == 1 and parts[0] == wanted)
+    parts = [p.strip("`\"'[]").lower() for p in (table or "").split(".") if p.strip("`\"'[]")]
+    if not parts:
+        return False
+    if wanted in parts[:-1]:
+        return True
+    tail = parts[-1]
+    return tail == wanted or tail.startswith(f"{wanted}_")
 
 
-def _filter_steward_rows_by_domain(
+def _filter_steward_rows_by_domain_detailed(
     rows: list[dict[str, str]],
     domain: str | None,
     spec: str | pathlib.Path | None = None,
-) -> list[dict[str, str]]:
-    """Filter candidate rows to a requested domain using metadata, spec tables,
-    or schema/dataset prefixes while never silently leaking another domain's
-    explicitly tagged rows."""
+) -> tuple[list[dict[str, str]], str | None]:
+    """Filter candidate rows to a requested domain using explicit metadata,
+    spec tables, or schema/table prefixes. Fails closed with an actionable
+    warning rather than silently dumping unrelated rows under the requested
+    domain header."""
     if not domain or not domain.strip():
-        return rows
-    from ..steward_review import row_domains, summarize_sql_contract
+        return rows, None
+    from ..steward_review import (
+        _row_matches_domain_prefix,
+        explicit_row_domains,
+        inferred_row_schema_domains,
+        summarize_sql_contract,
+    )
 
-    wanted = domain.strip().lower()
-    if any(row_domains(r) for r in rows):
-        return [r for r in rows if any(d.lower() == wanted for d in row_domains(r))]
+    active_domain = domain.strip()
+    wanted = active_domain.lower()
+    total = len(rows)
+
+    if any(explicit_row_domains(r) for r in rows):
+        matched = [
+            r for r in rows
+            if any(d.lower() == wanted for d in explicit_row_domains(r))
+        ]
+        if matched or total == 0:
+            return matched, None
+        avail = sorted({d for r in rows for d in explicit_row_domains(r)}, key=str.lower)
+        avail_note = f" Available domains in sheet: {', '.join(avail)}." if avail else ""
+        return [], (
+            f"Domain filter '{active_domain}' matched 0 of {total} candidate(s)."
+            f"{avail_note}"
+        )
 
     if spec:
-        domain_tables = _domain_tables_from_spec(spec, domain.strip())
+        domain_tables = _domain_tables_from_spec(spec, active_domain)
         if domain_tables:
             matched = []
             for row in rows:
@@ -704,12 +729,50 @@ def _filter_steward_rows_by_domain(
                 contract = summarize_sql_contract(row.get("gold_sql") or "")
                 if any(_table_matches_domain_set(src, domain_tables) for src in contract.sources):
                     matched.append(row)
-            return matched
+            if matched or total == 0:
+                return matched, None
+            return [], (
+                f"Domain filter '{active_domain}' matched 0 of {total} candidate(s) "
+                f"using spec '{spec}'."
+            )
 
-    prefix_matched = [r for r in rows if _table_has_domain_prefix(r.get("table") or "", wanted)]
+    prefix_matched = [r for r in rows if _row_matches_domain_prefix(r, wanted)]
     if prefix_matched:
-        return prefix_matched
-    return rows
+        return prefix_matched, None
+
+    if total == 0:
+        return [], None
+
+    detected_schemas = sorted(
+        {d for r in rows for d in inferred_row_schema_domains(r)},
+        key=str.lower,
+    )
+    schema_note = (
+        f" (detected table schemas: {', '.join(detected_schemas)})"
+        if detected_schemas else ""
+    )
+    spec_note = (
+        f" and spec '{spec}' defined no tables for '{active_domain}'"
+        if spec else ""
+    )
+    warning = (
+        f"Domain filter '{active_domain}' matched 0 of {total} candidate(s): "
+        f"the sheet has no domain/tags column{spec_note} and no table matched "
+        f"'{active_domain}'{schema_note}. Pass --spec SPEC_DIR or add a 'domain' "
+        f"column to review.csv."
+    )
+    return [], warning
+
+
+def _filter_steward_rows_by_domain(
+    rows: list[dict[str, str]],
+    domain: str | None,
+    spec: str | pathlib.Path | None = None,
+) -> list[dict[str, str]]:
+    """Filter candidate rows to a requested domain, failing closed when no
+    domain metadata, spec tables, or table prefixes match."""
+    filtered, _warning = _filter_steward_rows_by_domain_detailed(rows, domain, spec=spec)
+    return filtered
 
 
 def _steward_preview_rows(
@@ -772,7 +835,11 @@ def _steward_html_beside(
         rows = [strip_csv_guard_row(dict(r)) for r in csv.DictReader(handle)]
 
     active_domain = (domain or "").strip() or None
-    filtered_rows = _filter_steward_rows_by_domain(rows, active_domain, spec=spec)
+    filtered_rows, domain_warning = _filter_steward_rows_by_domain_detailed(
+        rows, active_domain, spec=spec,
+    )
+    if domain_warning:
+        print(f"warning: {domain_warning}", file=sys.stderr)
     previews: dict[str, list[dict]] | None = None
     if db:
         previews = _steward_preview_rows(filtered_rows, db, timeout=timeout)
@@ -781,6 +848,8 @@ def _steward_html_beside(
         sheet.with_name("steward_review.html"),
         previews=previews,
         domain=active_domain,
+        domain_warning=domain_warning,
+        pre_filtered=True,
     )
 
 

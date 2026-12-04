@@ -81,16 +81,23 @@ def test_mask_preview_rows_preserves_long_decimals_and_masks_long_id_strings():
     assert len(masked) == 1
     r0 = masked[0]
     assert "[REDACTED_ID]" not in r0["dollar_str"]
-    assert r0["dollar_str"] == "7712484.1234567890123"
+    assert r0["dollar_str"] == "7,712,484.12"
     assert "[REDACTED_ID]" not in r0["dollar_float"]
-    assert r0["dollar_float"].startswith("7712484.123456789")
+    assert r0["dollar_float"] == "7,712,484.12"
     assert "[REDACTED_ID]" not in r0["nps_float"]
-    assert r0["nps_decimal"] == "42.123456789012"
+    assert r0["nps_float"] == "42.12"
+    assert r0["nps_decimal"] == "42.12"
     assert "42.123456789012" in r0["narrative"]
     assert "987654321098" not in r0["narrative"]
     assert r0["narrative"].endswith("[REDACTED_ID]")
     assert r0["acct_text"] == "[REDACTED_ID]"
     assert r0["big_int_id"] == "[REDACTED_ID]"
+
+    # format_numbers=False keeps full exact digits while still preventing [REDACTED_ID] corruption
+    exact = mask_preview_rows(rows, format_numbers=False)[0]
+    assert exact["dollar_str"] == "7712484.1234567890123"
+    assert exact["dollar_float"].startswith("7712484.123456789")
+    assert exact["nps_decimal"] == "42.123456789012"
 
 
 def test_cmd_review_html_with_duckdb_and_sqlite_passes_masked_previews(tmp_path):
@@ -146,7 +153,7 @@ def test_cmd_review_html_with_duckdb_and_sqlite_passes_masked_previews(tmp_path)
     html_text = pack.read_text(encoding="utf-8")
     assert "Sample output (up to 5 rows, PII masked)" in html_text
     assert "West" in html_text
-    assert "7712484.123456789" in html_text
+    assert "7,712,484.12" in html_text
     assert "7712484.[REDACTED_ID]" not in html_text
     assert "alice@example.com" not in html_text
     assert "[REDACTED_EMAIL]" in html_text
@@ -193,7 +200,7 @@ def test_cmd_review_html_with_duckdb_and_sqlite_passes_masked_previews(tmp_path)
     assert _cmd_review(args_sheet) == 0
     sqlite_html = (sheet_path.parent / "steward_review.html").read_text(encoding="utf-8")
     assert "EMEA" in sqlite_html
-    assert "42.123456789012" in sqlite_html
+    assert "42.12" in sqlite_html
     assert "42.[REDACTED_ID]" not in sqlite_html
 
 
@@ -235,7 +242,8 @@ def test_summarize_sql_contract_extracts_cte_clauses_and_nps_ratio_formula():
 
     assert any("responded_at" in inc and "2026-01-01" in inc for inc in contract.inclusions)
     assert any("channel" in exc and "bot" in exc for exc in contract.exclusions)
-    assert any("score" in exc and "IS NOT NULL" in exc for exc in contract.exclusions)
+    assert any("score" in exc and "missing" in exc for exc in contract.exclusions)
+    assert all("IS NOT NULL" not in exc for exc in contract.exclusions)
 
     assert contract.grain == ("region",)
     assert contract.grain != ("row-level records",)
