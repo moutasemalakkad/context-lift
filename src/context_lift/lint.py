@@ -450,7 +450,7 @@ def _read_domain_dir(domain_dir: pathlib.Path, domain_name: str):
         _read_vocabulary(path, sub)
     tagged_terms = []
     for term in sub.terms:
-        tier = domain_name if (not term.tier or term.tier == "org") else term.tier
+        tier = domain_name if (not term.tier or term.tier in ("org", "domain")) else term.tier
         tagged_terms.append(Term(
             name=term.name,
             definition=term.definition,

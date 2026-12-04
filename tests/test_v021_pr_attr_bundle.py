@@ -717,3 +717,17 @@ def test_bundle_rules_table_shows_filename_line_and_overlap_note_when_one_rule_f
     verdict_ca["candidate"]["model"] = "LATEST_GA_MODEL"
     page_ca = render(verdict_ca)
     assert "model LATEST_GA_MODEL" in page_ca
+
+
+def test_lint_domain_vocab_tier_domain_uses_concrete_domain_name(tmp_path):
+    from context_lift.lint import load_domain_spec
+
+    spec_dir = tmp_path / "spec"
+    vocab_dir = spec_dir / "domains" / "finance" / "vocabulary"
+    vocab_dir.mkdir(parents=True)
+    (vocab_dir / "terms.json").write_text(
+        json.dumps([{"name": "Active ARR", "definition": "status = 'ACTIVE'", "tier": "domain"}]),
+        encoding="utf-8",
+    )
+    loaded = load_domain_spec(spec_dir, domain="finance")
+    assert loaded.terms and loaded.terms[0].tier == "finance"
