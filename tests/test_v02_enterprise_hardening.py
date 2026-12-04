@@ -651,7 +651,12 @@ def test_results_json_question_level_lift_consistency():
             c, b = int(data["question_fixed"]), int(data["question_broke"])
         else:
             txt = path.read_text(encoding="utf-8")
+            section = row["source"].split(":", 1)[1].strip() if ":" in row["source"] else ""
             m = re.search(r"(\d+) fixed, (\d+) broke, of (\d+) on the held-out questions", txt)
+            if not m and section and f"=== {section} ===" in txt:
+                block = txt.split(f"=== {section} ===", 1)[1].split("===================", 1)[0]
+                q_sec = block.split("each question counted once", 1)[1].split("each answer counted separately", 1)[0]
+                m = re.search(r"fixed (\d+) / broke (\d+) of (\d+) questions", q_sec)
             if not m:
                 block = txt.split("POOLED, 3 databases", 1)[1]
                 q_sec = block.split("each question counted once", 1)[1].split("each answer counted separately", 1)[0]

@@ -62,7 +62,14 @@ def _row(results: list[dict], needle: str) -> dict:
 
 def _extract_question_counts_from_source(row: dict) -> tuple[int, int, int]:
     """Read (fixed_c, broke_b, total_n) at the question level from row['source']."""
-    source = row["source"].split(":")[0].split(" ")[0]
+    raw_source = row["source"]
+    section = ""
+    if ":" in raw_source:
+        head, tail = raw_source.split(":", 1)
+        source = head.strip().split(" ")[0]
+        section = tail.strip()
+    else:
+        source = raw_source.split(" ")[0]
     path = ROOT / source
 
     if source == "examples/bird/run.py":
@@ -79,6 +86,14 @@ def _extract_question_counts_from_source(row: dict) -> tuple[int, int, int]:
 
     if path.suffix == ".txt":
         text = path.read_text(encoding="utf-8")
+        if section and f"=== {section} ===" in text:
+            block = text.split(f"=== {section} ===", 1)[1].split("===================", 1)[0]
+            q_section = block.split("each question counted once", 1)[1].split(
+                "each answer counted separately", 1)[0]
+            match = re.search(r"fixed (\d+) / broke (\d+) of (\d+) questions", q_section)
+            assert match, f"no question fixed/broke counts in section {section!r} of {path}"
+            return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
         if "POOLED, 3 databases" in text:
             block = text.split("POOLED, 3 databases", 1)[1]
             q_section = block.split("each question counted once", 1)[1].split(
@@ -227,11 +242,15 @@ def test_the_axis_covers_every_interval_it_draws(results):
     reads as if that interval stopped at the edge. This happened at
     AXIS_MAX=35 with an interval reaching +49.8."""
     chart = _chart()
-    widest = max((r["lift_ci_points"][1] for r in chart.shown(results)
-                  if r["lift_ci_points"]), default=0)
+    intervals = [r["lift_ci_points"] for r in chart.shown(results) if r["lift_ci_points"]]
+    widest = max((iv[1] for iv in intervals), default=0)
+    lowest = min((iv[0] for iv in intervals), default=0)
     assert widest <= chart.AXIS_MAX, (
         f"an interval reaches +{widest} but the axis stops at "
         f"+{chart.AXIS_MAX}, so it is drawn clipped")
+    assert lowest >= chart.AXIS_MIN, (
+        f"an interval reaches {lowest} but the axis starts at "
+        f"{chart.AXIS_MIN}, so it is drawn clipped")
 
 
 def test_rows_sourced_from_an_evidence_file_match_that_file(results):
@@ -368,10 +387,16 @@ def test_results_json_carries_the_cr1_retraction_note(payload):
 def test_the_social_card_is_the_size_github_accepts_and_draws_the_real_chart():
     """The link preview is the first thing anyone sees on X, LinkedIn or Slack,
     and it is the one artifact in this repository that no reader can check
-    against a source. So two things are pinned: it is 1280x640, the size
-    GitHub crops anything else to, and it draws the committed chart rather
-    than carrying numbers typed into the card by hand."""
+    against a source. Three things are pinned: it is 1280x640 (the size GitHub
+    crops anything else to), it draws the committed chart rather than typed-in
+    numbers, and its PNG tEXt metadata carries the live SHA-256 of
+    results-dark.svg and social-card.html so the PNG cannot drift silently."""
     import struct
+
+    spec = importlib.util.spec_from_file_location(
+        "make_social_card", ROOT / "scripts" / "make_social_card.py")
+    social = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(social)
 
     card = ROOT / "docs" / "assets" / "social-card.png"
     page = (ROOT / "docs" / "assets" / "social-card.html").read_text(encoding="utf-8")
@@ -383,10 +408,17 @@ def test_the_social_card_is_the_size_github_accepts_and_draws_the_real_chart():
         "a figure was typed into the card; it has to come from the chart, "
         "because no test reads a PNG and a stale number here is invisible")
 
-    header = card.read_bytes()[:24]
+    raw = card.read_bytes()
+    header = raw[:24]
     assert header[:8] == b"\x89PNG\r\n\x1a\n", "social-card.png is not a PNG"
     width, height = struct.unpack(">II", header[16:24])
     assert (width, height) == (1280, 640), (
         f"GitHub's social preview is 1280x640 and this is {width}x{height}; "
         f"re-run `make social-card`")
     assert card.stat().st_size < 1_000_000, "GitHub rejects a preview over 1 MB"
+
+    stamped = social.read_stamp(raw)
+    expected = social.source_digest()
+    assert stamped == expected, (
+        f"docs/assets/social-card.png is stale (stamped={stamped!r}, "
+        f"expected={expected!r}); re-run `make social-card`")

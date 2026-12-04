@@ -119,17 +119,20 @@
       "without_percent": null,
       "with_percent": null,
       "lift_points": 2.0,
-      "lift_ci_points": null,
+      "lift_ci_points": [
+        -4.8,
+        9.3
+      ],
       "mcnemar_p": 0.6875,
       "level": "question",
       "verdict": "NOT PROVEN",
       "caveat": "Looker's 2022-02-09 public LookML project also carries a legacy schema mismatch (orders.id in examples/thelook/lookml-arm/rules/00-from-lookml.md vs orders.order_id in BigQuery thelook_ecommerce).",
       "source": "examples/thelook/lookml-arm/round-2026-09-12.txt",
       "pinned_by": "tests/test_case_study_numbers.py",
-      "show_in_readme": false
+      "show_in_readme": true
     },
     {
-      "label": "oracle selection against sending every sentence",
+      "label": "oracle selection vs 22 KB blob (3 DBs)",
       "written_by": "people",
       "questions": 450,
       "without_percent": null,
@@ -145,7 +148,26 @@
       "direction_note": "without = every sentence (the blob), with = this question's own sentence. A negative lift means the blob won.",
       "source": "docs/evidence/blob-vs-selection.txt",
       "pinned_by": "tests/test_case_study_numbers.py",
-      "show_in_readme": false
+      "show_in_readme": true
+    },
+    {
+      "label": "oracle selection vs 22 KB blob (Toxicology)",
+      "written_by": "people",
+      "questions": 139,
+      "without_percent": null,
+      "with_percent": null,
+      "lift_points": -8.6,
+      "lift_ci_points": [
+        -17.0,
+        -0.8
+      ],
+      "mcnemar_p": 0.029,
+      "level": "question",
+      "verdict": "REAL LOSS",
+      "direction_note": "without = every sentence (the blob), with = this question's own sentence. A negative lift means the blob won.",
+      "source": "docs/evidence/blob-vs-selection.txt: toxicology",
+      "pinned_by": "tests/test_case_study_numbers.py",
+      "show_in_readme": true
     },
     {
       "label": "repairing quoted values against the real column values",

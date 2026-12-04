@@ -94,24 +94,25 @@ def test_the_group_titles_say_what_the_family_is_for():
 # the README's own count of them
 
 def test_the_readme_verb_count_is_recomputed_not_typed():
-    """The README said 47 while the parser built 48.
-
-    Nobody mistyped it: a verb was added and the prose was not. That is the
-    shipped-number rule -- a figure in a committed document has to be
-    computed by something that runs, or it drifts the first time the code
-    moves. This is the cheapest possible form of that check.
-    """
+    """The README frames the 8 core verbs (and points to `--help-all` for
+    stage commands). Verify the core-verb count matches CORE_VERBS and that
+    if a total command count is ever printed it matches the parser."""
     import pathlib
     import re
+    from context_lift.cli import CORE_VERBS
 
     readme = (pathlib.Path(__file__).resolve().parent.parent
               / "README.md").read_text()
-    found = re.search(r"the package: (\d+) commands", readme)
-    assert found, "the README no longer states a command count in that shape"
+    found_core = re.search(r"the package: (\d+) core verbs", readme)
+    assert found_core, "the README no longer states its core verb count in Repo layout"
+    assert int(found_core.group(1)) == len(CORE_VERBS), (
+        f"README.md says {found_core.group(1)} core verbs, CORE_VERBS has "
+        f"{len(CORE_VERBS)}")
 
-    parser = _build_parser()
+    parser = _build_parser(show_all=True)
     sub = next(a for a in parser._actions if hasattr(a, "choices") and a.choices)
-
-    assert int(found.group(1)) == len(sub.choices), (
-        f"README.md says {found.group(1)} commands, the parser builds "
-        f"{len(sub.choices)}")
+    found_total = re.search(r"the package: (\d+) commands", readme)
+    if found_total:
+        assert int(found_total.group(1)) == len(sub.choices), (
+            f"README.md says {found_total.group(1)} commands, the parser builds "
+            f"{len(sub.choices)}")

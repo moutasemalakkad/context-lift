@@ -683,6 +683,31 @@ the +0.2% on `unknown-column` would need **more than 5,000 questions**. A
 defect costing nothing on a clean schema may cost a great deal on a
 900-dataset estate where the wrong table is expensive.
 
+## Statistical notes: paired intervals and question-level denominators
+
+Every headline lift reported in [`README.md`](../README.md) and
+[`docs/assets/results.json`](assets/results.json) is computed **per question**
+(`100 * (fixed - broke) / n`), paired with a 95% score interval (Tango's paired
+difference interval with continuity correction), which `ablate` prints from
+v0.2.0 onward.
+
+Earlier v0.1.0 releases printed the unadjusted Wald interval, which covers well
+under 95% at these sample sizes. Every published interval in `results.json` and
+the README was recomputed from the exact same question-level fixed and broke
+counts; no count, p-value, or ruling changed. Archived run logs under
+`docs/evidence/` still preserve the verbatim Wald intervals printed at the time
+each experiment ran.
+
+Answering the same question three times (`K = 3`) produces three correlated
+answers, not three independent facts. A per-answer reading uses a `3n`
+denominator and produces a narrower interval than the data can defend: on
+BEAVER, for example, per-answer execution accuracy moved from 5.3% to 15.0%
+(+9.7 points over 207 answers), while the question-level lift is 8 fixed and 1
+broke of 69 questions (+10.1 points, 95% CI `[+0.2, +21.8]`, p = 0.0391). Because
+the two levels are not interchangeable, headline tables and charts report
+per-question figures throughout and `tests/test_results_chart.py` enforces
+`abs(lift_points - 100 * (c - b) / n) < 0.15` on every question-level row.
+
 ## The 22 worked examples were costing 27 points, 2026-09-14 (WITHDRAWN)
 
 **WITHDRAWN 2026-12-02 (v0.2.0).** The -27.0 points `[-37.8, -16.2]` worked-examples

@@ -139,12 +139,7 @@ results-chart:  ## redraw the README's results chart from docs/assets/results.js
 	@uv run python scripts/make_results_chart.py
 
 social-card:  ## re-render the 1280x640 link preview (needs Google Chrome)
-	@test -x "$(CHROME)" || { echo "Chrome not found at $(CHROME); set CHROME=/path/to/chrome"; exit 1; }
-	@"$(CHROME)" --headless --disable-gpu --hide-scrollbars \
-		--screenshot=docs/assets/social-card.png --window-size=1280,640 \
-		"file://$(CURDIR)/docs/assets/social-card.html" 2>/dev/null
-	@ls -lh docs/assets/social-card.png | awk '{print "wrote docs/assets/social-card.png ("$$5")"}'
-	@echo "upload it at https://github.com/moutasemalakkad/context-lift/settings -> Social preview"
+	@uv run --no-project python scripts/make_social_card.py --chrome "$(CHROME)"
 
 demo-gif:  ## re-record the README's terminal demo (needs: brew install vhs ttyd ffmpeg)
 	@command -v vhs >/dev/null || { echo "vhs not found: brew install vhs ttyd ffmpeg"; exit 1; }

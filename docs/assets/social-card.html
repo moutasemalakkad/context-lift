@@ -19,42 +19,63 @@
   body {
     width: 1280px; height: 640px;
     box-sizing: border-box;
-    padding: 56px 64px;
+    padding: 36px 56px 32px;
     display: flex; flex-direction: column;
+    justify-content: space-between;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
     color: #f0f6fc;
     overflow: hidden;
   }
-  .name { font-size: 34px; font-weight: 700; letter-spacing: -0.4px; }
-  .name span { color: #3fb950; }
-  h1 {
-    margin: 18px 0 0;
-    font-size: 52px; line-height: 1.12; font-weight: 700;
-    letter-spacing: -1.2px;
-    max-width: 20ch;
+  .header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 24px;
   }
-  .chart { margin-top: auto; }
-  .chart img { width: 1030px; display: block; }
+  .name { font-size: 28px; font-weight: 700; letter-spacing: -0.4px; }
+  .name span { color: #3fb950; }
+  .tag {
+    font-size: 16px;
+    color: #8b949e;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  h1 {
+    margin: 8px 0 0;
+    font-size: 38px; line-height: 1.12; font-weight: 700;
+    letter-spacing: -0.9px;
+  }
+  .chart {
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+  }
+  .chart img {
+    width: 1120px;
+    height: auto;
+    max-height: 438px;
+    display: block;
+  }
   footer {
-    margin-top: 22px;
-    font-size: 21px; color: #9198a1;
+    margin-top: 10px;
+    font-size: 18px; color: #9198a1;
   }
   footer b { color: #f0f6fc; font-weight: 600; }
 </style>
 
-<div class="name">context<span>lift</span></div>
-
-<h1>Does your written business context actually help?</h1>
+<div>
+  <div class="header">
+    <div class="name">context<span>lift</span></div>
+    <div class="tag">uvx contextlift demo</div>
+  </div>
+  <h1>Does your written business context actually help?</h1>
+</div>
 
 <div class="chart">
   <img src="results-dark.svg" alt="">
 </div>
 
-<!-- The chart draws only the rows results.json marks show_in_readme, which are
-     the three that cleared 0.05. So the footer must not promise a NOT PROVEN
-     bar the picture does not contain; it points at where those rows live. -->
 <footer>
-  Paired test, 95% intervals, questions held back from curation.
-  The runs that <b>did not</b> clear the bar are in the repo too.
+  Paired tests, 95% intervals, held-out questions.
+  Measures <b>proven gains</b>, <b>null BI exports</b>, and <b>retrieval regressions</b> alike.
 </footer>
 </html>

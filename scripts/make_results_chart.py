@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
-"""Draw the README's results chart from docs/assets/results.json.
+"""Draw the README's results forest plot from docs/assets/results.json.
 
     python scripts/make_results_chart.py        # or: make results-chart
 
@@ -12,8 +12,8 @@ produced by something a person can re-run and point at. A chart is figures.
 `tests/test_results_chart.py` regenerates both files and fails if the
 committed ones have gone stale, so the picture cannot drift from the data.
 
-Plain SVG by hand, no plotting library. Four horizontal bars do not justify a
-dependency, and hand-written SVG is diffable in review.
+Plain SVG by hand, no plotting library. A six-row diverging forest plot does
+not justify a dependency, and hand-written SVG is diffable in review.
 """
 from __future__ import annotations
 
@@ -23,132 +23,236 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA = ROOT / "docs" / "assets" / "results.json"
 
-# geometry, in SVG user units (they are CSS pixels at width=100%)
+# Geometry in SVG user units (CSS pixels at width=100%).
+WIDTH = 880
 PAD_L = 4          # keep glyphs off the left edge
-LABEL_W = 300      # the left column of text
-BAR_X = LABEL_W + 12
-BAR_W = 330        # the plot area
-ROW_H = 54
-TOP = 34           # room for the axis above the first bar
-BOT = 34           # room for the footnote under the last
-BAR_H = 15
-AXIS_MAX = 50.0    # points; must cover the widest INTERVAL, not the widest
-                   # bar -- at 35 the +49.8 whisker was clipped and the
-                   # chart read as if that interval stopped at 35
-TICKS = (0, 10, 20, 30, 40, 50)
+BAR_X = 312        # left edge of the diverging forest-plot area
+BAR_W = 366        # plot width (-20 to +50 points)
+NUM_X = 762        # right-aligned numeric lift + CI column (never collides with whiskers)
+VERDICT_X = 778    # left-aligned verdict + p-value column
+ROW_H = 46
+DIVIDER_GAP = 12   # subtle breathing room between proven gains and null/loss rows
+TOP = 30           # room for the axis labels above the first row
+BOT = 26           # room for the footnote under the last row
+BAR_H = 10         # translucent directional mass behind each point + whisker
+AXIS_MIN = -20.0   # must cover the widest negative interval (-17.0 on Toxicology)
+AXIS_MAX = 50.0    # must cover the widest positive interval (+43.6 on BIRD 3-db)
+TICKS = (-20, -10, 0, 10, 20, 30, 40, 50)
 
 THEMES = {
-    "light": dict(fg="#1f2328", dim="#59636e", grid="#d1d9e0", bg="none",
-                  good="#1a7f37", weak="#9a6700", rule="#d1d9e0"),
-    "dark": dict(fg="#f0f6fc", dim="#9198a1", grid="#3d444d", bg="none",
-                 good="#3fb950", weak="#d29922", rule="#3d444d"),
+    "light": dict(
+        fg="#1f2328",
+        dim="#59636e",
+        grid="#e1e6eb",
+        zero="#8c959f",
+        bg="none",
+        good="#1a7f37",
+        weak="#6e7781",
+        loss="#cf222e",
+        rule="#d1d9e0",
+    ),
+    "dark": dict(
+        fg="#f0f6fc",
+        dim="#9198a1",
+        grid="#2b313a",
+        zero="#6e7681",
+        bg="none",
+        good="#3fb950",
+        weak="#8b949e",
+        loss="#f85149",
+        rule="#3d444d",
+    ),
 }
 
 
 def _x(points: float) -> float:
-    """Points of accuracy lift to an x coordinate."""
-    return BAR_X + BAR_W * min(points, AXIS_MAX) / AXIS_MAX
+    """Points of accuracy lift to an x coordinate along [AXIS_MIN, AXIS_MAX]."""
+    clamped = min(max(points, AXIS_MIN), AXIS_MAX)
+    return BAR_X + BAR_W * (clamped - AXIS_MIN) / (AXIS_MAX - AXIS_MIN)
 
 
 def _p(value: float) -> str:
-    """A p-value a person reads, not a float repr. 0.004425 -> 0.0044."""
+    """A p-value a person reads, not a float repr. 0.004425 -> p=0.0044."""
     if value < 0.0001:
         return "p<0.0001"
-    return "p=" + f"{value:.4f}".rstrip("0")
+    return f"p={value:.4f}"
+
+
+def _signed(points: float) -> str:
+    if points > 0:
+        return f"+{points:.1f}"
+    if points < 0:
+        return f"{points:.1f}"
+    return "0.0"
+
+
+def _tick_label(tick: int) -> str:
+    if tick > 0:
+        return f"+{tick}"
+    return str(tick)
 
 
 def _esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _subtitle(row: dict) -> str:
+    note = (row.get("direction_note") or "").lower()
+    if "the blob" in note:
+        detail = "selection vs full blob"
+    elif row["written_by"] == "people":
+        detail = "written by a person"
+    else:
+        detail = "read by a machine"
+    return f'{row["questions"]} questions, {detail}'
+
+
+def _colour_for(verdict: str, palette: dict[str, str]) -> str:
+    if verdict == "REAL GAIN":
+        return palette["good"]
+    if verdict == "REAL LOSS":
+        return palette["loss"]
+    return palette["weak"]
+
+
 def draw(results: list[dict], theme: str) -> str:
-    """The whole chart as one SVG string."""
+    """The whole diverging forest plot as one SVG string."""
     c = THEMES[theme]
-    height = TOP + ROW_H * len(results) + BOT
-    width = BAR_X + BAR_W + 118       # room for the verdict word on the right
+    divider_idx: int | None = None
+    for idx in range(1, len(results)):
+        prev_gain = results[idx - 1]["verdict"] == "REAL GAIN"
+        curr_gain = results[idx]["verdict"] == "REAL GAIN"
+        if prev_gain and not curr_gain:
+            divider_idx = idx
+            break
+
+    extra = DIVIDER_GAP if divider_idx is not None else 0
+    plot_bottom = TOP + ROW_H * len(results) + extra - 10
+    height = TOP + ROW_H * len(results) + extra + BOT
     font = ("-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, "
             "Arial, sans-serif")
     out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" '
-        f'height="{height}" viewBox="0 0 {width} {height}" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" '
+        f'height="{height}" viewBox="0 0 {WIDTH} {height}" '
         f'font-family="{font}" role="img" '
-        f'aria-label="Accuracy gain from written business context, '
-        f'{len(results)} measured runs.">',
+        f'aria-label="Accuracy lift across {len(results)} measured runs, '
+        f'showing proven gains, null BI exports, and retrieval losses.">',
     ]
 
-    # the axis: faint gridlines behind everything, labelled in points
+    # Vertical gridlines and axis labels above the plot area.
     for tick in TICKS:
         x = _x(tick)
-        out.append(f'<line x1="{x:.1f}" y1="{TOP - 8}" x2="{x:.1f}" '
-                   f'y2="{TOP + ROW_H * len(results) - 18}" '
-                   f'stroke="{c["grid"]}" stroke-width="1"/>')
-        out.append(f'<text x="{x:.1f}" y="{TOP - 14}" fill="{c["dim"]}" '
-                   f'font-size="11" text-anchor="middle">+{tick}</text>')
+        is_zero = tick == 0
+        stroke = c["zero"] if is_zero else c["grid"]
+        sw = "1.5" if is_zero else "1"
+        out.append(
+            f'<line x1="{x:.1f}" y1="{TOP - 8}" x2="{x:.1f}" '
+            f'y2="{plot_bottom}" stroke="{stroke}" stroke-width="{sw}"/>'
+        )
+        weight = ' font-weight="600"' if is_zero else ""
+        label_fill = c["fg"] if is_zero else c["dim"]
+        out.append(
+            f'<text x="{x:.1f}" y="{TOP - 14}" fill="{label_fill}" '
+            f'font-size="11"{weight} text-anchor="middle">'
+            f'{_tick_label(tick)}</text>'
+        )
 
+    x_zero = _x(0.0)
     for i, row in enumerate(results):
-        y = TOP + i * ROW_H
-        mid = y + BAR_H / 2
-        proven = row["verdict"] == "REAL GAIN"
-        colour = c["good"] if proven else c["weak"]
+        offset = DIVIDER_GAP if (divider_idx is not None and i >= divider_idx) else 0
+        if divider_idx is not None and i == divider_idx:
+            div_y = TOP + i * ROW_H + DIVIDER_GAP / 2 - 4
+            out.append(
+                f'<line x1="{PAD_L}" y1="{div_y:.1f}" x2="{WIDTH - 4}" '
+                f'y2="{div_y:.1f}" stroke="{c["rule"]}" stroke-width="1" '
+                f'stroke-dasharray="3 3"/>'
+            )
 
-        # left column: what the context was, and how many questions
-        out.append(f'<text x="{PAD_L}" y="{mid + 1:.1f}" fill="{c["fg"]}" '
-                   f'font-size="13">{_esc(row["label"])}</text>')
-        by = "written by a person" if row["written_by"] == "people" \
-            else "read by a machine"
-        out.append(f'<text x="{PAD_L}" y="{mid + 17:.1f}" fill="{c["dim"]}" '
-                   f'font-size="11">{row["questions"]} questions, '
-                   f'{by}</text>')
+        y = TOP + i * ROW_H + offset
+        mid = y + 14.0
+        verdict = row["verdict"]
+        colour = _colour_for(verdict, c)
 
-        # the bar
-        w = max(_x(row["lift_points"]) - BAR_X, 2.0)
-        out.append(f'<rect x="{BAR_X}" y="{y:.1f}" width="{w:.1f}" '
-                   f'height="{BAR_H}" rx="2" fill="{colour}"'
-                   + ('' if proven else ' opacity="0.55"') + '/>')
+        # Column 1: label and question count / source type.
+        out.append(
+            f'<text x="{PAD_L}" y="{mid + 1:.1f}" fill="{c["fg"]}" '
+            f'font-size="12.5" font-weight="500">{_esc(row["label"])}</text>'
+        )
+        out.append(
+            f'<text x="{PAD_L}" y="{mid + 16:.1f}" fill="{c["dim"]}" '
+            f'font-size="10.5">{_esc(_subtitle(row))}</text>'
+        )
 
-        # the 95% interval, where the source recorded one
+        # Column 2: diverging bar from 0, 95% confidence whisker, and point dot.
+        xv = _x(row["lift_points"])
+        bar_left = min(x_zero, xv)
+        bar_w = max(abs(xv - x_zero), 2.0)
+        bar_opacity = "0.28" if verdict in ("REAL GAIN", "REAL LOSS") else "0.22"
+        out.append(
+            f'<rect x="{bar_left:.1f}" y="{mid - BAR_H / 2:.1f}" '
+            f'width="{bar_w:.1f}" height="{BAR_H}" rx="2" fill="{colour}" '
+            f'opacity="{bar_opacity}"/>'
+        )
+
         interval = row["lift_ci_points"]
         if interval:
             lo, hi = (_x(v) for v in interval)
-            out.append(f'<line x1="{lo:.1f}" y1="{mid:.1f}" x2="{hi:.1f}" '
-                       f'y2="{mid:.1f}" stroke="{c["fg"]}" stroke-width="1.5" '
-                       f'opacity="0.75"/>')
-            for x in (lo, hi):
-                out.append(f'<line x1="{x:.1f}" y1="{mid - 5:.1f}" '
-                           f'x2="{x:.1f}" y2="{mid + 5:.1f}" '
-                           f'stroke="{c["fg"]}" stroke-width="1.5" '
-                           f'opacity="0.75"/>')
+            out.append(
+                f'<line x1="{lo:.1f}" y1="{mid:.1f}" x2="{hi:.1f}" '
+                f'y2="{mid:.1f}" stroke="{colour}" stroke-width="2" '
+                f'stroke-linecap="round"/>'
+            )
+            for cap_x in (lo, hi):
+                out.append(
+                    f'<line x1="{cap_x:.1f}" y1="{mid - 4.5:.1f}" '
+                    f'x2="{cap_x:.1f}" y2="{mid + 4.5:.1f}" '
+                    f'stroke="{colour}" stroke-width="1.8" '
+                    f'stroke-linecap="round"/>'
+                )
 
-        # the number: inside the bar when the bar has room for it, and just
-        # past the bar when it does not. Placing it after the WHISKER instead
-        # ran it into the verdict column on the widest row.
-        value = f'+{row["lift_points"]:.1f}'
-        if w > 54:
-            out.append(f'<text x="{BAR_X + w - 7:.1f}" y="{mid + 4:.1f}" '
-                       f'fill="#ffffff" font-size="12" font-weight="700" '
-                       f'text-anchor="end">{value}</text>')
-        else:
-            out.append(f'<text x="{BAR_X + w + 7:.1f}" y="{mid + 4:.1f}" '
-                       f'fill="{c["fg"]}" font-size="12" font-weight="700">'
-                       f'{value}</text>')
-        out.append(f'<text x="{BAR_X + BAR_W + 8}" y="{mid + 4:.1f}" '
-                   f'fill="{colour}" font-size="11" font-weight="600">'
-                   f'{row["verdict"]}</text>')
-        out.append(f'<text x="{BAR_X + BAR_W + 8}" y="{mid + 18:.1f}" '
-                   f'fill="{c["dim"]}" font-size="10">'
-                   f'{_p(row["mcnemar_p"])}</text>')
+        out.append(
+            f'<circle cx="{xv:.1f}" cy="{mid:.1f}" r="4.2" fill="{colour}"/>'
+        )
 
-    foot = ("bars are the per-question accuracy gain in points; whiskers are "
-            "the 95% paired interval, drawn where the source recorded one")
-    out.append(f'<text x="{PAD_L}" y="{height - 10}" fill="{c["dim"]}" '
-               f'font-size="10">{foot}</text>')
-    out.append('</svg>')
+        # Column 3: right-aligned numeric lift and 95% CI outside the plot area.
+        value = _signed(row["lift_points"])
+        out.append(
+            f'<text x="{NUM_X}" y="{mid + 1:.1f}" fill="{colour}" '
+            f'font-size="13" font-weight="700" text-anchor="end">'
+            f'{value}</text>'
+        )
+        if interval:
+            ci_text = f"[{_signed(interval[0])}, {_signed(interval[1])}]"
+            out.append(
+                f'<text x="{NUM_X}" y="{mid + 15:.1f}" fill="{c["dim"]}" '
+                f'font-size="9.5" text-anchor="end">{ci_text}</text>'
+            )
+
+        # Column 4: verdict word and per-question McNemar p-value.
+        out.append(
+            f'<text x="{VERDICT_X}" y="{mid + 1:.1f}" fill="{colour}" '
+            f'font-size="11" font-weight="700">{verdict}</text>'
+        )
+        out.append(
+            f'<text x="{VERDICT_X}" y="{mid + 15:.1f}" fill="{c["dim"]}" '
+            f'font-size="10">{_p(row["mcnemar_p"])}</text>'
+        )
+
+    foot = (
+        "Per-question lift in points with 95% paired score intervals (Tango). "
+        "Negative arm-vs-arm rows show the full blob outperforming selection."
+    )
+    out.append(
+        f'<text x="{PAD_L}" y="{height - 9}" fill="{c["dim"]}" '
+        f'font-size="10">{foot}</text>'
+    )
+    out.append("</svg>")
     return "\n".join(out) + "\n"
 
 
 def shown(results: list[dict]) -> list[dict]:
     """The rows the README draws. A row set `show_in_readme: false` stays in
-    results.json and stays verified by the tests -- the finding is kept and
+    results.json and stays verified by the tests: the finding is kept and
     checked, it is just argued in docs/CASE_STUDY.md instead of on the front
     page."""
     return [r for r in results if r.get("show_in_readme", True)]

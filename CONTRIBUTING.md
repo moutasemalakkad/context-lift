@@ -8,17 +8,33 @@ somebody can recompute.**
 
 Everything runs offline. No cloud account, no credentials, no API key.
 
+```bash
+make install                  # creates .venv with uv, installs package and dev deps
+source .venv/bin/activate     # puts the bare `contextlift` command on PATH
+make test                     # the full fast suite
 ```
-make install    # creates .venv with uv, installs the package and dev deps
-make test       # the full suite
-```
+
+Every `make` target runs through `uv run` and works without activating `.venv`.
+Running the bare `contextlift` command from a clone requires activating `.venv`
+first (or prefixing `.venv/bin/contextlift`), otherwise the shell exits with
+*command not found*.
 
 That is the whole setup. If `make test` needs a network connection on your
 machine, that is a bug and a good first issue.
 
-The cloud pieces are optional extras (`[catalog]`, `[bigquery]`) and their
-tests skip loudly when the extra is absent — a skip that does not say what is
-missing is itself a defect here.
+The core package uses only the Python standard library over SQLite. Optional
+extras install database and cloud integrations into the repo venv:
+
+```bash
+uv pip install --python .venv/bin/python -e ".[duckdb,yaml]"  # DuckDB + YAML specs
+uv pip install --python .venv/bin/python -e ".[bigquery]"     # --db bq://PROJECT/DATASET
+uv pip install --python .venv/bin/python -e ".[gemini]"       # Gemini runner and judge
+uv pip install --python .venv/bin/python -e ".[catalog]"      # Google Knowledge Catalog
+```
+
+Pass `--python .venv/bin/python` so a `VIRTUAL_ENV` left over from another
+checkout does not hijack where the extra lands. Tests for absent cloud extras
+skip loudly; a skip that does not name what is missing is itself a defect here.
 
 ## What a good change looks like
 

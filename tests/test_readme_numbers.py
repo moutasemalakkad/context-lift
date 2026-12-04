@@ -242,9 +242,9 @@ def test_every_command_the_quickstart_tells_you_to_run_exists():
 
 
 def test_the_readme_verb_counts_match_the_cli():
-    """README states the verb count in two places (under the core table and in
-    the repo layout). When one said 47 and the other said 48, a reader had to
-    guess which half of the page was stale."""
+    """README frames the 8 core verbs listed by `contextlift --help` and points
+    to `contextlift --help-all` for specialized stage commands, rather than
+    advertising a flat total count that can drift."""
     from context_lift.cli import CORE_VERBS, _build_parser
 
     total = len(_build_parser(show_all=True)._subparsers._group_actions[0].choices)
@@ -252,8 +252,13 @@ def test_the_readme_verb_counts_match_the_cli():
 
     assert len(CORE_VERBS) == 8
     assert "lists those eight." in text
-    assert f"lists all {total}." in text
-    assert f"{total} commands" in text
+    assert "contextlift --help-all" in text
+    for verb in CORE_VERBS:
+        assert f"`{verb}`" in text, f"README dropped core verb {verb!r}"
+    # If the README ever prints a total command count again, it must match the CLI.
+    found = re.search(r"(\d+) commands", text)
+    if found:
+        assert int(found.group(1)) == total
 
 
 def test_formats_doc_is_linked_and_matches_schema_constants():
@@ -276,17 +281,12 @@ def test_formats_doc_is_linked_and_matches_schema_constants():
     assert f"schema_version: {workspace.SCHEMA_VERSION}" in formats
 
 
-# Each row of the README's "Four results that changed what we build" table, as
-# the figures the README prints and the strings that must still be in the run
-# output it links to. These four are the rows a reader is most likely to quote
-# somewhere this project cannot correct, so a reflow or a re-run that moves a
-# number has to break a test here rather than ship.
+# Each live row of the README's "Three results that changed what we build"
+# section, as the figures the README prints and the strings that must still be
+# in the run output it links to. These three are the rows a reader is most
+# likely to quote somewhere this project cannot correct, so a reflow or a
+# re-run that moves a number has to break a test here rather than ship.
 SURPRISE_ROWS = (
-    ("docs/evidence/classes-thelook-cost.txt",
-     ["WITHDRAWN", "_cmd_classes", "_lookups()", "matchedQuery", "PRED_ERROR",
-      "-27.0 points [-37.8, -16.2]"],
-     ["WITHDRAWN", "-27.0 points", "[-37.8, -16.2]", "_cmd_classes",
-      "_lookups()", "matchedQuery", "PRED_ERROR", "$0.0004", "$0.0002", "-24.3"]),
     ("docs/evidence/blob-vs-selection.txt",
      ["-7.7%", "[-15.7%, -1.6%]", "0.0290", "REAL LOSS",
       "fixed 7 / broke 19 of 139 questions",
@@ -302,11 +302,11 @@ SURPRISE_ROWS = (
 
 
 def test_the_readme_surprises_still_match_the_runs_they_link_to():
-    """The four counter-intuitive rows are the ones worth quoting, so they are
-    the ones worth pinning. Each row names a run output; this asserts the
-    figure (or retraction/caveat) is in the README AND still in that file."""
+    """The three live counter-intuitive rows are the ones worth quoting, so
+    they are the ones worth pinning. Each row names a run output; this asserts
+    the figure (or caveat) is in the README AND still in that file."""
     readme = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
-    assert "Four results that changed what we build" in readme
+    assert "Three results that changed what we build" in readme
 
     for path, in_evidence, in_readme in SURPRISE_ROWS:
         evidence = (REPO / path).read_text(encoding="utf-8")
@@ -320,16 +320,22 @@ def test_the_readme_surprises_still_match_the_runs_they_link_to():
 def test_the_readme_retracts_the_corrupted_examples_result():
     """The -27.0% / -24.3% worked-examples penalty came from _cmd_classes
     missing _lookups() and grading 22 CA API matchedQuery hits as 0/22
-    PRED_ERROR. The README must carry an explicit retraction until re-run."""
+    PRED_ERROR. The README must carry a transparent retraction pointer to
+    docs/CASE_STUDY.md (never resurrecting the withdrawn figures as live),
+    while docs/CASE_STUDY.md holds the complete postmortem."""
     readme = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
+    case_study = " ".join((REPO / "docs" / "CASE_STUDY.md").read_text(encoding="utf-8").split())
 
     assert "WITHDRAWN" in readme
-    assert "-27.0 points" in readme
     assert "_cmd_classes" in readme
-    assert "_lookups()" in readme
-    assert "0/22" in readme
-    assert "PRED_ERROR" in readme
+    assert "docs/evidence/classes-thelook-cost.txt" in readme
+    assert "docs/CASE_STUDY.md" in readme
     assert "one schema, one model, one run" in readme
+    # The full postmortem details remain pinned in docs/CASE_STUDY.md.
+    for token in ("WITHDRAWN", "-27.0 points", "[-37.8, -16.2]", "_cmd_classes",
+                  "_lookups()", "matchedQuery", "0/22", "PRED_ERROR",
+                  "$0.0004", "$0.0002", "-24.3"):
+        assert token in case_study, f"CASE_STUDY.md lost retraction detail {token!r}"
 
 
 def test_the_readme_table_notes_boundary_conditions_and_correct_beaver_label():
