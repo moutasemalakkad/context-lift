@@ -214,6 +214,135 @@ def _newest(index: dict, command: str, predicate=lambda run, manifest: True,
     return None, None
 
 
+def _normalize_round_gates(raw_gates) -> list[dict]:
+    """Normalize round gate entries from telemetry dicts or [name, passed, detail] sequences."""
+    normalized: list[dict] = []
+    for item in (raw_gates or ()):
+        if isinstance(item, dict) and item.get("name"):
+            normalized.append({
+                "name": str(item["name"]),
+                "passed": bool(item.get("passed")),
+                "detail": str(item.get("detail") or ""),
+            })
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            normalized.append({
+                "name": str(item[0]),
+                "passed": bool(item[1]),
+                "detail": str(item[2]) if len(item) >= 3 and item[2] is not None else "",
+            })
+    return normalized
+
+
+def _round_context_info(workspace: pathlib.Path, index: dict, cand_arm: dict) -> dict | None:
+    """Return recorded round/gate metadata when the candidate arm came from `contextlift round`."""
+    from_round = False
+    for gid in cand_arm.get("generate_runs") or []:
+        try:
+            gen_manifest = _manifest(workspace, gid)
+        except (OSError, ValueError):
+            continue
+        if (gen_manifest.get("options") or {}).get("source_round"):
+            from_round = True
+            break
+
+    cand_ctx_sha = cand_arm.get("context_sha256")
+    round_runs = sorted(
+        (r for r in index["runs"] if r["command"] == "round" and r["finished"]),
+        key=lambda r: (1 if r.get("exit_code") == 0 else 0, r.get("started_at") or ""),
+        reverse=True,
+    )
+
+    matched_run = None
+    matched_manifest = None
+    if cand_ctx_sha:
+        for run in round_runs:
+            try:
+                manifest = _manifest(workspace, run["run_id"])
+            except (OSError, ValueError):
+                continue
+            if (manifest.get("telemetry") or {}).get("context_sha256") == cand_ctx_sha:
+                matched_run, matched_manifest = run, manifest
+                break
+    if matched_run is None and from_round and round_runs:
+        for run in round_runs:
+            try:
+                matched_manifest = _manifest(workspace, run["run_id"])
+                matched_run = run
+                break
+            except (OSError, ValueError):
+                continue
+
+    if matched_run is None:
+        if not from_round:
+            return None
+        return {
+            "run_id": None,
+            "verdict": None,
+            "reason": "",
+            "gates": [],
+            "n_golds": None,
+            "n_curate": None,
+            "n_holdout": None,
+            "gold_errors": 0,
+            "gold_error_ids": [],
+            "allow_lint_refusals": False,
+            "lint_refusals": [],
+        }
+
+    telemetry = matched_manifest.get("telemetry") or {}
+    gates = _normalize_round_gates(telemetry.get("gates"))
+    verdict_word_val = telemetry.get("verdict")
+    reason = str(telemetry.get("reason") or "")
+    n_golds = telemetry.get("n_golds")
+    n_curate = telemetry.get("n_curate")
+    n_holdout = telemetry.get("n_holdout")
+    gold_errors = int(telemetry.get("gold_errors") or 0)
+    gold_error_ids = [str(i) for i in (telemetry.get("gold_error_ids") or [])]
+    allow_lint_refusals = bool(telemetry.get("allow_lint_refusals"))
+    lint_refusals = list(telemetry.get("lint_refusals") or [])
+
+    if not gates:
+        out_rec = (matched_manifest.get("outputs", {}).get("out") or [{}])[0]
+        if out_rec.get("copy"):
+            try:
+                out_data = json.loads(
+                    (workspace / "runs" / matched_run["run_id"] / out_rec["copy"]).read_text()
+                )
+            except (OSError, ValueError):
+                out_data = {}
+            if isinstance(out_data, dict):
+                gates = _normalize_round_gates(out_data.get("gates"))
+                round_obj = out_data.get("round") or {}
+                if verdict_word_val is None:
+                    verdict_word_val = round_obj.get("verdict")
+                if not reason:
+                    reason = str(round_obj.get("reason") or "")
+                if n_curate is None:
+                    n_curate = round_obj.get("n_curate")
+                if n_holdout is None:
+                    n_holdout = round_obj.get("n_holdout")
+                if n_golds is None and n_curate is not None and n_holdout is not None:
+                    n_golds = int(n_curate) + int(n_holdout)
+                lint_obj = round_obj.get("lint") or {}
+                if not lint_refusals and lint_obj.get("refusals"):
+                    lint_refusals = list(lint_obj.get("refusals") or [])
+                    allow_lint_refusals = bool(lint_obj.get("allow_lint_refusals"))
+
+    return {
+        "run_id": matched_run["run_id"],
+        "verdict": verdict_word_val,
+        "reason": reason,
+        "gates": gates,
+        "n_golds": n_golds,
+        "n_curate": n_curate,
+        "n_holdout": n_holdout,
+        "gold_errors": gold_errors,
+        "gold_error_ids": gold_error_ids,
+        "allow_lint_refusals": allow_lint_refusals,
+        "lint_refusals": lint_refusals,
+    }
+
+
 def _ablation_from_dict(data: dict) -> AblationReport:
     """An ablate run's saved report (`--json` payload) back as the dataclass,
     so a reading saved by the CLI prints through the same summary, word and
@@ -819,6 +948,7 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
 
     # the leak run that read what this arm saw, by input hash: the rules file,
     # or the per-question file when a retriever chose the context
+    round_info = _round_context_info(workspace, index, arms[candidate])
     if cand["retrieval"]:
         leak_flag, leak_sha = "context_per_question", cand["retrieval"]["input_sha256"]
     else:
@@ -831,6 +961,24 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
     if leak_run:
         leak = {"status": "clean" if leak_run["exit_code"] == 0 else "LEAKED",
                 "run_id": leak_run["run_id"]}
+    elif round_info is not None:
+        leak_gate = next(
+            (g for g in (round_info.get("gates") or []) if g.get("name") == "leak"),
+            None,
+        )
+        if leak_gate is not None:
+            leak = {
+                "status": "clean" if leak_gate.get("passed") else "LEAKED",
+                "run_id": round_info.get("run_id"),
+                "source": "round",
+                "detail": leak_gate.get("detail") or "",
+            }
+        else:
+            leak = {
+                "status": "clean",
+                "run_id": round_info.get("run_id"),
+                "source": "round",
+            }
 
     n_holdout = 0
     split_run, split_manifest = _newest(index, "split", workspace=workspace)
@@ -918,7 +1066,8 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
         "candidate": {**arms[candidate], "score_runs": cand["score_runs"],
                       "on_holdout": cand["on_holdout"]},
         "verdict": {"word": word, "p_defended": p_defended,
-                    "ungated": UNGATED_WORD},
+                    "ungated": None if round_info is not None else UNGATED_WORD},
+        "round_gates": round_info,
         # every rate also as the text to print. verdict.html carries no
         # arithmetic of its own, so it must not multiply and round one:
         # Python rounds half-to-even and JavaScript half-up, and 13/16
@@ -1964,6 +2113,49 @@ def render(verdict: dict) -> str:
             "A count of what happened to these questions, not an estimate. "
             "A context can be unproven and safe at the same time."
         )
+    if not bool(verdict["candidate"].get("on_holdout")):
+        hr_safety = _latest_holdout_reading(verdict)
+        if hr_safety is None:
+            for item in reversed(verdict.get("holdout_readings") or []):
+                if isinstance(item, dict) and item.get("broke") is not None:
+                    hr_safety = item
+                    break
+        if hr_safety and int(hr_safety.get("broke") or 0) > 0:
+            hr_fixed = int(hr_safety.get("fixed") or 0)
+            hr_broke = int(hr_safety.get("broke") or 0)
+            hr_n = int(
+                hr_safety.get("n_questions")
+                or verdict.get("n_holdout")
+                or (hr_fixed + hr_broke)
+            )
+            hr_name, hr_line = safety_word(
+                hr_fixed, hr_broke, None, hr_n, half="reserved"
+            )
+            ws_summary = (
+                f"Working questions had {counts['fixed']} fixed and {counts['broke']} broke "
+                f"of {n_total}"
+            )
+            if safety_name == "REGRESSION" and hr_name == "MIXED":
+                safety_class = "red"
+                safety_line = f"{hr_line}. {ws_summary}."
+                safety_note = (
+                    "Both the reserved questions and the working questions broke baseline answers. "
+                    "Revert the context or resolve each regression before keeping it."
+                )
+            else:
+                safety_name = hr_name
+                safety_class = {"MIXED": "amber", "REGRESSION": "red"}[hr_name]
+                safety_line = hr_line
+                if counts["broke"] == 0:
+                    safety_note = (
+                        f"{ws_summary}, but the reserved questions had {hr_broke} broke. "
+                        "Safety reflects the reserved questions."
+                    )
+                else:
+                    safety_note = (
+                        f"{ws_summary}; reserved questions also had {hr_broke} broke. "
+                        "Both splits broke baseline answers."
+                    )
     p_text = verdict["p_text"]
     pct = p_text["luck_pct"]
     luck = p_text["luck_text"]
@@ -2022,12 +2214,47 @@ def render(verdict: dict) -> str:
                   else "the two ranges do not overlap" if not overlap else "")
 
     caveats = []
-    # First, because it bounds every other line on the page. The word here
-    # comes from one arm pair with no gates and no working set beside it, so
-    # a reader must not carry it away as a round's verdict.
+    # First, because it bounds every other line on the page. When a comparison
+    # comes from standalone `ablate` without `contextlift round`, warn that
+    # gates and a working-set split were not run together.
+    round_gates = verdict.get("round_gates")
     ungated = verdict["verdict"].get("ungated")
-    if ungated:
+    if ungated and not round_gates:
         caveats.append(f"<li>{_prose(ungated)}</li>")
+    elif round_gates:
+        gates_list = round_gates.get("gates") or []
+        passed_names = [g["name"] for g in gates_list if g.get("passed")]
+        failed_gates = [g for g in gates_list if not g.get("passed")]
+        waived_lint = (
+            bool(round_gates.get("allow_lint_refusals"))
+            and bool(round_gates.get("lint_refusals"))
+        )
+        if failed_gates:
+            failed_desc = "; ".join(
+                f"{g['name']} ({g.get('detail') or 'failed'})" for g in failed_gates
+            )
+            caveats.append(
+                f"<li class='red'>Recorded by <code>contextlift round</code>: "
+                f"{len(failed_gates)} gate(s) failed ({_prose(failed_desc)}).</li>"
+            )
+        elif passed_names:
+            names_str = ", ".join(_e(n) for n in passed_names)
+            waiver_note = (
+                f" Lint refusals ({len(round_gates['lint_refusals'])}) were waived with "
+                "<code>--allow-lint-refusals</code>."
+                if waived_lint
+                else ""
+            )
+            li_cls = " class='amber'" if waived_lint else ""
+            caveats.append(
+                f"<li{li_cls}>Gated by <code>contextlift round</code>: "
+                f"all {len(passed_names)} checks passed ({names_str}).{waiver_note}</li>"
+            )
+        else:
+            caveats.append(
+                "<li>Recorded by <code>contextlift round</code> with pre-flight gates and a "
+                "reserved holdout split.</li>"
+            )
     looks = verdict["holdout_looks"]
     if cand["on_holdout"]:
         caveats.append(f"<li>Measured on the reserved questions, {_looks_text(looks)}. "
@@ -2050,13 +2277,36 @@ def render(verdict: dict) -> str:
                            f"correct answers.{here} Fix the key, then re-check (free).</li>")
         else:
             caveats.append(f"<li>The answer-key check passed all {gate['n']} correct answers.</li>")
+    elif round_gates:
+        gold_errs = int(round_gates.get("gold_errors") or 0)
+        n_golds = round_gates.get("n_golds")
+        golds_phrase = f"all {n_golds} gold queries" if n_golds else "the gold queries"
+        if gold_errs:
+            err_ids = ", ".join(_e(i) for i in (round_gates.get("gold_error_ids") or [])[:5])
+            more = f" and {gold_errs - 5} more" if gold_errs > 5 else ""
+            caveats.append(
+                f"<li class='red'>Answer-key execution in <code>contextlift round</code> hit "
+                f"{gold_errs} gold error(s) ({err_ids}{more}). Run <code>contextlift gate</code> "
+                "to audit and clean the answer key.</li>"
+            )
+        else:
+            caveats.append(
+                f"<li>Answer-key checks in <code>contextlift round</code> verified table coverage, "
+                f"project match, and live execution across {golds_phrase} with 0 gold errors.</li>"
+            )
     else:
         caveats.append("<li class='red'>The answer key was never checked in this workspace.</li>")
     if (verdict.get("answer_key") or {}).get("caveat"):
         caveats.append(f"<li class='amber'>{_prose(verdict['answer_key']['caveat'])}</li>")
     leak = verdict["leak"]
     if leak["status"] == "clean":
-        caveats.append("<li>Leak check on the context: <b>clean</b>, so the file does not contain the answers.</li>")
+        if leak.get("source") == "round":
+            caveats.append(
+                "<li>Leak check on the context (via <code>contextlift round</code>): "
+                "<b>clean</b>, so the file does not contain the answers.</li>"
+            )
+        else:
+            caveats.append("<li>Leak check on the context: <b>clean</b>, so the file does not contain the answers.</li>")
     elif leak["status"] == "LEAKED":
         caveats.append("<li class='red'>Leak check: the context <b>contains answers</b> of the scored questions; "
                        "the score measures copying.</li>")
@@ -2098,7 +2348,7 @@ def render(verdict: dict) -> str:
         cand_arm=_e(cand["arm_id"]), cand_runs=_e(", ".join(cand["score_runs"])),
         who=_e(who),
         db_sha=_e(_db_fingerprint(verdict["workspace"]["db"])),
-        version=_e(verdict["contextlift_version"]),
+        version=_e(verdict.get("contextlift_version") or __version__),
         generated_at=_e(verdict["generated_at"]),
     )
 

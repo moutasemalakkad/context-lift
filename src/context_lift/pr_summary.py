@@ -63,17 +63,50 @@ def _signed_usd(value: float | None) -> str:
 
 _HTML_TAG_OR_COMMENT_RE = re.compile(r"<!--|-->|<[A-Za-z/!?]")
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+_SQL_NUM_PATTERN = r"-?\$?\d+(?:,\d{3})*(?:\.\d+)?%?"
+_SQL_RHS_PATTERN = (
+    r"(?:'(?:''|[^'])*'|\\'(?:[^'\\]|\\\\.)*\\'|"
+    + _SQL_NUM_PATTERN
+    + r"|"
+    r"[A-Za-z_][A-Za-z0-9_.]*(?:\([^()<>]*\))?)"
+    r"(?:\s*[+-]\s*\d+(?:\.\d+)?)?"
+)
 _SQL_COMPARISON_SNIPPET_RE = re.compile(
     r"(?:"
-    r"(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}(?:\([^()<>]*\))?)"
-    r"\s*(?:>=|<=|<>|!=|(?<=\s)[<>](?=\s+(?:-?\d|'[^']*'|[A-Za-z_])))"
-    r"\s*(?:'(?:''|[^'])*'|\\'(?:[^'\\]|\\\\.)*\\'|-?\d+(?:\.\d+)?|"
-    r"[A-Za-z_][A-Za-z0-9_.]*(?:\([^()<>]*\))?)"
+    r"(?P<lhs>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}(?:\([^()<>]*\))?)"
+    r"(?P<sep>\s*)(?P<op>>=|<=|<>|!=|(?<=\s)[<>](?=\s+(?:-?\d|'[^']*'|[A-Za-z_])))"
+    r"(?P<rhs_sep>\s*)(?P<rhs>" + _SQL_RHS_PATTERN + r")"
     r"|"
-    r"(?:>=|<=|<>|!=)"
+    r"(?P<bare_op>>=|<=|<>|!=)(?:(?P<bare_rhs_sep>\s*)(?P<bare_rhs>" + _SQL_RHS_PATTERN + r"))?"
     r")"
 )
-_BARE_LINE_REF_RE = re.compile(r"^line\s+\d+$", re.IGNORECASE)
+_SQL_PROSE_WORDS = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "it", "its",
+    "is", "are", "was", "were", "be", "been", "being", "am",
+    "do", "does", "did", "done", "have", "has", "had", "having",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "and", "or", "nor", "but", "not", "no", "yes", "if", "then", "else",
+    "when", "where", "while", "whereas", "although", "though", "because",
+    "since", "unless", "until", "before", "after", "during", "for", "of",
+    "in", "on", "at", "to", "from", "by", "with", "without", "into", "onto",
+    "over", "under", "between", "among", "through", "across", "about", "around",
+    "above", "below", "up", "down", "out", "off", "per", "via", "vs", "versus",
+    "all", "any", "each", "every", "both", "either", "neither", "some",
+    "many", "most", "more", "less", "few", "fewer", "least", "other", "another",
+    "same", "such", "only", "just", "also", "always", "never", "often",
+    "usually", "sometimes", "still", "already", "yet", "ever", "even",
+    "what", "which", "who", "whom", "whose", "how", "why", "than",
+    "instead", "rather", "however", "therefore", "within", "upon",
+    "use", "uses", "using", "used", "require", "requires", "requiring", "required",
+    "need", "needs", "needing", "needed", "filter", "filters", "filtering",
+    "exclude", "excludes", "excluding", "include", "includes", "including",
+    "define", "defines", "defined", "means", "mean", "meaning",
+    "approx", "approximately", "greater", "exceeding", "equals", "equal",
+})
+_SQL_SCALAR_RHS_RE = re.compile(
+    r"^(?:'(?:''|[^'])*'|\\'(?:[^'\\]|\\\\.)*\\'|" + _SQL_NUM_PATTERN + r")$"
+)
+_BARE_LINE_REF_RE = re.compile(r"^line\s+(\d+)$", re.IGNORECASE)
 _VALID_IDENT_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _GENERIC_VOCAB_NAMES = frozenset({
     "terms", "glossary", "vocabulary", "domain", "org", "common", "shared",
@@ -156,19 +189,56 @@ def _escape_sql_cell(text: Any) -> str:
     if not raw:
         return ""
 
+    def _is_prose_token(token: str) -> bool:
+        if not token:
+            return True
+        if any(ch in token for ch in (".", "(", "_", "'", "\\")):
+            return False
+        if token[0].isdigit() or token[0] == "-":
+            return False
+        if token.isupper():
+            return False
+        return token.lower() in _SQL_PROSE_WORDS
+
     def _format_plain_segment(segment: str) -> str:
         out: list[str] = []
         last = 0
         for match in _SQL_COMPARISON_SNIPPET_RE.finditer(segment):
             start, end = match.span()
-            snippet = match.group(0)
-            if _HTML_TAG_OR_COMMENT_RE.search(snippet):
+            lhs = match.group("lhs")
+            if lhs is not None:
+                op = match.group("op")
+                rhs = match.group("rhs") or ""
+                op_start = match.start("op")
+                rhs_end = match.end("rhs")
+                drop_lhs = _is_prose_token(lhs)
+                drop_rhs = _is_prose_token(rhs)
+                if drop_lhs:
+                    if op in ("<", ">") and (drop_rhs or not _SQL_SCALAR_RHS_RE.match(rhs)):
+                        continue
+                    code_start = op_start
+                    code_end = match.end("op") if drop_rhs else rhs_end
+                else:
+                    if op in ("<", ">") and drop_rhs:
+                        continue
+                    code_start = start
+                    code_end = match.end("op") if drop_rhs else rhs_end
+            else:
+                bare_rhs = match.group("bare_rhs") or ""
+                code_start = match.start("bare_op")
+                if bare_rhs and not _is_prose_token(bare_rhs):
+                    code_end = match.end("bare_rhs")
+                else:
+                    code_end = match.end("bare_op")
+
+            snippet = segment[code_start:code_end]
+            if not snippet or _HTML_TAG_OR_COMMENT_RE.search(snippet):
                 continue
-            if start > last:
-                out.append(_escape_cell_fragment(segment[last:start]))
+            if code_start > last:
+                out.append(_escape_cell_fragment(segment[last:code_start]))
             safe_code = _AT_MENTION_RE.sub("@\u200b", snippet).replace("|", "\\|")
             out.append(f"`{safe_code}`")
-            last = end
+            last = code_end
         if last < len(segment):
             out.append(_escape_cell_fragment(segment[last:]))
         return "".join(out)
@@ -507,9 +577,17 @@ def _resolve_rule_file(
         candidates.append(default_file)
 
     src = ""
+    bare_line_fallback: int | None = None
     for cand in candidates:
         cleaned = _clean_rule_source_path(cand)
-        if not cleaned or _BARE_LINE_REF_RE.match(cleaned):
+        if not cleaned:
+            continue
+        bare_match = _BARE_LINE_REF_RE.match(cleaned)
+        if bare_match:
+            if bare_line_fallback is None:
+                parsed_bare = int(bare_match.group(1))
+                if parsed_bare > 0:
+                    bare_line_fallback = parsed_bare
             continue
         src = cleaned
         break
@@ -542,6 +620,8 @@ def _resolve_rule_file(
                 break
         except (TypeError, ValueError):
             continue
+    if line_no is None and bare_line_fallback is not None:
+        line_no = bare_line_fallback
 
     if src:
         if line_no is not None and not re.search(r":\d+$", src):

@@ -731,3 +731,388 @@ def test_lint_domain_vocab_tier_domain_uses_concrete_domain_name(tmp_path):
     )
     loaded = load_domain_spec(spec_dir, domain="finance")
     assert loaded.terms and loaded.terms[0].tier == "finance"
+
+
+# ---------------------------------------------------------------------------
+# 5. v0.2.1 polish regressions (Bugs 2 & 4)
+# ---------------------------------------------------------------------------
+
+
+def test_attribute_cli_context_filename_flows_to_pr_summary_and_bare_line_is_idempotent(
+    tmp_path, capsys
+):
+    db_path = tmp_path / "crm.db"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE crm_opp_hist (opp_id INT, stage_cd TEXT, amount REAL)")
+    con.executemany(
+        "INSERT INTO crm_opp_hist VALUES (?, ?, ?)",
+        [(1, "CW", 100.0), (2, "OPEN", 50.0), (3, "CL", 25.0)],
+    )
+    con.commit()
+    con.close()
+
+    ctx_path = tmp_path / "context_r2.md"
+    ctx_path.write_text(
+        "# CRM Rules\n"
+        "\n"
+        "Line 3\n"
+        "Line 4\n"
+        "Line 5\n"
+        "Line 6\n"
+        "Line 7\n"
+        "- Pipeline stages on crm_opp_hist: Open pipeline = stage_cd NOT IN ('CW', 'CL'); "
+        "Closed-Won = stage_cd = 'CW'; Closed-Lost = stage_cd = 'CL'.\n",
+        encoding="utf-8",
+    )
+    base_csv = _write_csv(
+        tmp_path / "base.csv",
+        ["id", "question", "gold_sql", "pred_sql"],
+        [
+            (
+                "q1",
+                "Total Closed-Won amount",
+                "SELECT SUM(amount) FROM crm_opp_hist WHERE stage_cd = 'CW'",
+                "SELECT SUM(amount) FROM crm_opp_hist",
+            )
+        ],
+    )
+    with_csv = _write_csv(
+        tmp_path / "with.csv",
+        ["id", "question", "gold_sql", "pred_sql"],
+        [
+            (
+                "q1",
+                "Total Closed-Won amount",
+                "SELECT SUM(amount) FROM crm_opp_hist WHERE stage_cd = 'CW'",
+                "SELECT SUM(amount) FROM crm_opp_hist WHERE stage_cd = 'CW'",
+            )
+        ],
+    )
+
+    rc_attr = main([
+        "attribute",
+        "--db", str(db_path),
+        "--timeout", "60",
+        "--without-context", base_csv,
+        "--with-context", with_csv,
+        "--context", str(ctx_path),
+        "--json",
+    ])
+    assert rc_attr == 0
+    attr_payload = json.loads(capsys.readouterr().out)
+    assert attr_payload["impacts"]
+    impact = attr_payload["impacts"][0]
+    assert impact["file"] == "context_r2.md:8"
+    assert impact["source_file"] == "context_r2.md"
+    assert impact["rule"]["source_file"] == "context_r2.md"
+    assert impact["rule"]["line_no"] == 8
+
+    attr_json_path = tmp_path / "attr.json"
+    attr_json_path.write_text(json.dumps(attr_payload), encoding="utf-8")
+
+    rc_pr = main([
+        "pr-summary",
+        "--attribution", str(attr_json_path),
+        "--format", "markdown",
+    ])
+    assert rc_pr == 0
+    md = capsys.readouterr().out
+    assert "| context_r2.md:8 |" in md
+    assert "|  |" not in md
+    _assert_human_writing_style(md)
+
+    # Without any filename (only line_no=8), double-passing through
+    # load_pr_summary_inputs() -> format_pr_summary() must keep "line 8" and never wipe to "".
+    bare_payload = json.loads(json.dumps(attr_payload))
+    for imp in bare_payload["impacts"]:
+        imp.pop("file", None)
+        imp.pop("source_file", None)
+        imp["rule"].pop("source_file", None)
+        imp["rule"].pop("source_line", None)
+    bare_path = tmp_path / "bare_attr.json"
+    bare_path.write_text(json.dumps(bare_payload), encoding="utf-8")
+
+    summary = load_pr_summary_inputs(attribution_path=bare_path)
+    assert summary["rule_diffs"][0]["file"] == "line 8"
+    md_bare = format_pr_summary(summary, fmt="markdown")
+    assert "| line 8 |" in md_bare
+    assert "|  |" not in md_bare
+
+
+def test_attribute_does_not_leak_prose_dotted_tokens_from_stage_rules():
+    from context_lift.attribute import parse_rules
+
+    text = (
+        "- Pipeline stages on crm_opp_hist: Open pipeline = stage_cd NOT IN ('CW', 'CL'); "
+        "Closed-Won = stage_cd = 'CW'; Closed-Lost = stage_cd = 'CL'.\n"
+        "- Open pipeline = 'OPEN'; Closed-Won = 'WON'; Closed-Lost = 'LOST' on crm_opp_hist.\n"
+        "- On crm_opp_hist, Closed-Won means stage_cd = 'CW' and Closed-Lost means stage_cd = 'CL'.\n"
+    )
+    rules = parse_rules(text, source_file="context_r2.md")
+    assert len(rules) == 3
+    all_ids = {ident for rule in rules for ident in rule.identifiers}
+    assert "crm_opp_hist.stage_cd" in all_ids
+    for bogus in (
+        "crm_opp_hist.pipeline",
+        ".Won",
+        ".Lost",
+        "crm_opp_hist.Won",
+        "crm_opp_hist.Lost",
+        "crm_opp_hist.is",
+        "crm_opp_hist.in",
+        "Closed-Won",
+        "Closed-Lost",
+    ):
+        assert bogus not in all_ids, f"bogus prose token leaked into identifiers: {bogus}"
+        assert all(not ident.startswith(".") for ident in all_ids)
+
+
+def test_pr_summary_escape_sql_cell_clean_markdown_spans_and_security():
+    from context_lift.pr_summary import _escape_sql_cell
+
+    bold_cmp = _escape_sql_cell("accounts with **>= 3** orders")
+    assert "**`>=` 3**" not in bold_cmp
+    assert "**`>= 3`**" in bold_cmp
+
+    prose_prep = _escape_sql_cell("accounts with >= 3 active seats")
+    assert "`with >= 3`" not in prose_prep
+    assert "accounts with `>= 3` active seats" == prose_prep
+
+    sql_fn = _escape_sql_cell("defined as COUNT(*) >= 3 orders")
+    assert "defined as `COUNT(*) >= 3` orders" == sql_fn
+
+    bold_fn = _escape_sql_cell("has **COUNT(*) >= 3** orders")
+    assert "has **`COUNT(*) >= 3`** orders" == bold_fn
+
+    # Conflict Radar table rendering preserves clean spans while blocking XSS/comments/@mentions/pipes
+    summary = build_pr_summary(
+        conflicts=[
+            {
+                "severity": "REFUSE",
+                "check": "conflicting rule",
+                "where": "sales vs finance",
+                "detail": (
+                    "term 'loyal' conflicts: 'accounts with **>= 3** orders' vs "
+                    "'accounts with >= 5 orders' or COUNT(*) >= 4 "
+                    "<script>alert(1)</script> <!-- hide --> @alice | extra"
+                ),
+            }
+        ]
+    )
+    md = format_pr_summary(summary, fmt="markdown")
+    assert "**`>=` 3**" not in md
+    assert "`with >= 5`" not in md
+    assert "**`>= 3`**" in md
+    assert "with `>= 5`" in md
+    assert "`COUNT(*) >= 4`" in md
+    assert "<script>" not in md
+    assert "&lt;script&gt;" in md
+    assert "<!-- hide -->" not in md
+    assert "&lt;!-- hide --&gt;" in md
+    assert "@alice" not in md
+    assert "@\u200balice" in md
+    assert "\\| extra" in md
+
+
+def test_bundle_round_workspace_omits_false_standalone_warnings_and_uses_dynamic_version(
+    tmp_path, capsys
+):
+    from context_lift import __version__
+
+    db_path = tmp_path / "shop.db"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE orders (id INT, status TEXT, amount REAL)")
+    con.executemany(
+        "INSERT INTO orders VALUES (?, ?, ?)",
+        [(1, "Complete", 100.0), (2, "Void", 50.0)],
+    )
+    con.commit()
+    con.close()
+
+    spec_dir = tmp_path / "spec"
+    (spec_dir / "rules").mkdir(parents=True)
+    (spec_dir / "schema").mkdir(parents=True)
+    (spec_dir / "rules" / "00-finance.md").write_text(
+        '# Finance rules\n- "Completed Revenue" -> orders.status\n',
+        encoding="utf-8",
+    )
+    (spec_dir / "schema" / "orders.json").write_text(
+        json.dumps({"columns": {"id": "", "status": "", "amount": ""}}),
+        encoding="utf-8",
+    )
+
+    rows = [
+        (f"q{i:02d}", f"completed revenue plus {i}", f"SELECT SUM(amount) + {i} FROM orders WHERE status = 'Complete'")
+        for i in range(20)
+    ]
+    golds_csv = _write_csv(tmp_path / "golds.csv", ["id", "question", "gold_sql"], rows)
+    ctrl_csv = _write_csv(
+        tmp_path / "ctrl.csv",
+        ["id", "pred_sql"],
+        [(qid, "SELECT SUM(amount) FROM orders") for qid, _, _ in rows],
+    )
+    treat_csv = _write_csv(
+        tmp_path / "treat.csv",
+        ["id", "pred_sql"],
+        [(qid, f"SELECT SUM(amount) + {i} FROM orders WHERE orders.status = 'Complete'")
+         for i, (qid, _, _) in enumerate(rows)],
+    )
+
+    ws = tmp_path / "round_ws"
+    assert main([
+        "--workspace", str(ws),
+        "round",
+        "--db", str(db_path),
+        "--spec", str(spec_dir),
+        "--golds", golds_csv,
+        "--predictions-control", ctrl_csv,
+        "--predictions-treatment", treat_csv,
+        "--target-lift", "100",
+        "--yes",
+        "--budget", "1",
+    ]) == 0
+    assert main(["--workspace", str(ws), "bundle"]) == 0
+    capsys.readouterr()
+
+    page = (ws / "verdict.html").read_text(encoding="utf-8")
+    verdict = json.loads((ws / "verdict.json").read_text(encoding="utf-8"))
+
+    # Strict zero-JS CSP and dynamic footer version
+    assert STRICT_CSP in page
+    assert "<script" not in page.lower()
+    assert f"contextlift {__version__}" in page
+    assert verdict["contextlift_version"] == __version__
+
+    # No false standalone-ablate warnings when populated by `contextlift round`
+    assert verdict["verdict"]["ungated"] is None
+    assert verdict["leak"]["status"] == "clean"
+    assert verdict["round_gates"] is not None
+    assert len(verdict["round_gates"]["gates"]) >= 5
+
+    band2 = _band(page, 2)
+    assert "This word comes from one pair of arms" not in band2
+    assert "Run <code>contextlift round</code>" not in band2
+    assert "The answer key was never checked" not in band2
+    assert "Leak check: <b>not run</b>" not in band2
+    assert "Gated by <code>contextlift round</code>" in band2
+    assert "Answer-key checks in <code>contextlift round</code>" in band2
+    assert "Leak check on the context (via <code>contextlift round</code>): <b>clean</b>" in band2
+
+    prose = re.sub(r"<style>.*?</style>|<pre[^>]*>.*?</pre>|<code>.*?</code>", "", page, flags=re.S)
+    _assert_human_writing_style(prose)
+
+
+def test_bundle_band1_safety_never_green_safe_when_holdout_has_regressions(tmp_path, capsys):
+    from context_lift.leakage import split_golds
+
+    db_path = tmp_path / "shop.db"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE orders (id INT, status TEXT, amount REAL)")
+    con.executemany(
+        "INSERT INTO orders VALUES (?, ?, ?)",
+        [(1, "Complete", 100.0), (2, "Void", 50.0)],
+    )
+    con.commit()
+    con.close()
+
+    spec_dir = tmp_path / "spec"
+    (spec_dir / "rules").mkdir(parents=True)
+    (spec_dir / "schema").mkdir(parents=True)
+    (spec_dir / "rules" / "00-finance.md").write_text(
+        '# Finance rules\n- "Completed Revenue" -> orders.status\n',
+        encoding="utf-8",
+    )
+    (spec_dir / "schema" / "orders.json").write_text(
+        json.dumps({"columns": {"id": "", "status": "", "amount": ""}}),
+        encoding="utf-8",
+    )
+
+    rows = [
+        (f"q{i:02d}", f"completed revenue plus {i}", f"SELECT SUM(amount) + {i} FROM orders WHERE status = 'Complete'")
+        for i in range(20)
+    ]
+    curate_ids, holdout_ids = split_golds([r[0] for r in rows], 0.30, 0)
+    assert len(holdout_ids) >= 6
+    broke_holdout = set(holdout_ids[:3])
+    fixed_holdout = set(holdout_ids[3:])
+    base_right_curate = set(curate_ids[:4])
+
+    ctrl_rows = []
+    treat_rows = []
+    for i, (qid, _q, _gold_sql) in enumerate(rows):
+        wrong_sql = "SELECT SUM(amount) FROM orders"
+        right_ctrl_sql = f"SELECT SUM(amount) + {i} + 0 FROM orders WHERE status = 'Complete'"
+        right_treat_sql = f"SELECT SUM(amount) + {i} FROM orders WHERE orders.status = 'Complete'"
+        if qid in broke_holdout:
+            # Control right, treatment breaks 3 holdout questions
+            ctrl_rows.append((qid, right_ctrl_sql))
+            treat_rows.append((qid, wrong_sql))
+        elif qid in fixed_holdout:
+            # Control wrong, treatment fixes remaining holdout questions
+            ctrl_rows.append((qid, wrong_sql))
+            treat_rows.append((qid, right_treat_sql))
+        elif qid in base_right_curate:
+            # Working set has working baseline answers (base_k > 0) and 0 broke
+            ctrl_rows.append((qid, right_ctrl_sql))
+            treat_rows.append((qid, right_treat_sql))
+        else:
+            # Working set fixed with 0 broke
+            ctrl_rows.append((qid, wrong_sql))
+            treat_rows.append((qid, right_treat_sql))
+
+    golds_csv = _write_csv(tmp_path / "golds.csv", ["id", "question", "gold_sql"], rows)
+    ctrl_csv = _write_csv(tmp_path / "ctrl.csv", ["id", "pred_sql"], ctrl_rows)
+    treat_csv = _write_csv(tmp_path / "treat.csv", ["id", "pred_sql"], treat_rows)
+
+    ws = tmp_path / "ws_reg"
+    assert main([
+        "--workspace", str(ws),
+        "round",
+        "--db", str(db_path),
+        "--spec", str(spec_dir),
+        "--golds", golds_csv,
+        "--predictions-control", ctrl_csv,
+        "--predictions-treatment", treat_csv,
+        "--holdout-share", "0.30",
+        "--seed", "0",
+        "--target-lift", "100",
+        "--yes",
+        "--budget", "1",
+    ]) == 0
+    assert main(["--workspace", str(ws), "bundle"]) == 0
+    capsys.readouterr()
+
+    page = (ws / "verdict.html").read_text(encoding="utf-8")
+    verdict = json.loads((ws / "verdict.json").read_text(encoding="utf-8"))
+
+    # Working set broke 0, holdout broke 3
+    assert sum(1 for q in verdict["questions"] if q["status"] == "broke") == 0
+    hr = verdict["holdout_readings"][-1]
+    assert hr["broke"] == 3
+
+    band1 = _band(page, 1)
+    safety_card = band1.split("<div class='k'>Safety</div>", 1)[1].split("</div><div class='card", 1)[0]
+    assert ">SAFE<" not in safety_card
+    assert "<div class='card v-green'><div class='k'>Safety</div>" not in band1
+    assert "REGRESSION" in safety_card
+    assert "3 broke" in safety_card
+    assert "reserved questions" in safety_card
+    assert "McNemar" not in band1
+    assert not re.search(r"\barms?\b", re.sub(r"<[^>]+>", " ", band1), re.I)
+    assert STRICT_CSP in page
+    assert "<script" not in page.lower()
+
+    # When holdout has fixed > broke (e.g., 5 fixed, 3 broke), Band 1 Safety card renders amber MIXED (never green SAFE)
+    verdict_mixed = json.loads(json.dumps(verdict))
+    verdict_mixed["holdout_readings"][-1]["fixed"] = 5
+    verdict_mixed["holdout_readings"][-1]["broke"] = 3
+    verdict_mixed["holdout_readings"][-1]["n_questions"] = 10
+    page_mixed = render(verdict_mixed)
+    b1_mixed = _band(page_mixed, 1)
+    safety_mixed = b1_mixed.split("<div class='k'>Safety</div>", 1)[1].split("</div><div class='card", 1)[0]
+    assert ">SAFE<" not in safety_mixed
+    assert "<div class='card v-green'><div class='k'>Safety</div>" not in b1_mixed
+    assert "<div class='v amber'>MIXED</div>" in safety_mixed
+    assert "3 broke" in safety_mixed
+    assert "McNemar" not in b1_mixed
+    assert not re.search(r"\barms?\b", re.sub(r"<[^>]+>", " ", b1_mixed), re.I)

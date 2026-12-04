@@ -193,6 +193,147 @@ def test_duckdb_400_query_benchmark_fast_at_w1_and_w4(tmp_path):
     assert timings[4] < 2.0, f"DuckDB workers=4 too slow: {timings[4]:.3f}s"
 
 
+def test_duckdb_concurrent_multi_executor_same_file_and_timeout_stress(tmp_path):
+    """8 threads concurrently open fresh DuckDBExecutor instances on the same
+    file behind a barrier, run queries, trigger timeout eviction, verify
+    engine-level lockdown, and close/reopen without PermissionException,
+    InvalidInputException, or RuntimeError."""
+    pytest.importorskip("duckdb")
+    from context_lift.executor import _DUCKDB_PATH_LOCKS, _DUCKDB_SANDBOXED_FILES
+
+    db_path = _seed_duckdb(tmp_path, name="concurrent_race.duckdb")
+    secret = tmp_path / "race_secret.csv"
+    secret.write_text("k,v\n1,RACE_SECRET_999\n", encoding="utf-8")
+    resolved = str(db_path.resolve())
+
+    errors: list[str] = []
+    err_lock = threading.Lock()
+    n_threads = 8
+
+    for trial in range(5):
+        barrier = threading.Barrier(n_threads)
+        executors: list[DuckDBExecutor | None] = [None] * n_threads
+
+        def worker(idx: int) -> None:
+            try:
+                barrier.wait()
+                ex = DuckDBExecutor(str(db_path), timeout_seconds=0.12)
+                executors[idx] = ex
+
+                res = ex.execute("SELECT COUNT(*) AS n FROM items")
+                if not res.ok or res.rows != [{"n": 1000}]:
+                    with err_lock:
+                        errors.append(
+                            f"trial={trial} t={idx} count failed: {res.error!r} {res.rows!r}"
+                        )
+                    return
+
+                # Verify sandbox stays locked down on every thread's live cursor.
+                live_cur = ex._local.con
+                assert live_cur is not None
+                for blocked in (
+                    "SET threads = 1",
+                    "SET lock_configuration = false",
+                    f"SELECT * FROM read_csv('{secret}')",
+                ):
+                    try:
+                        live_cur.execute(blocked)
+                    except Exception as blocked_exc:
+                        if "RACE_SECRET_999" in str(blocked_exc):
+                            with err_lock:
+                                errors.append(f"trial={trial} t={idx} secret leaked: {blocked_exc}")
+                    else:
+                        with err_lock:
+                            errors.append(f"trial={trial} t={idx} raw cursor allowed: {blocked}")
+
+                for exec_blocked in (
+                    "SET threads = 1",
+                    "SELECT * FROM duckdb_secrets()",
+                    f"SELECT * FROM read_csv('{secret}')",
+                ):
+                    bres = ex.execute(exec_blocked)
+                    if bres.ok or "RACE_SECRET_999" in (bres.error or ""):
+                        with err_lock:
+                            errors.append(
+                                f"trial={trial} t={idx} execute allowed {exec_blocked}: {bres}"
+                            )
+
+                # Trigger concurrent timeout eviction and recovery on half the threads.
+                if (trial + idx) % 2 == 0:
+                    slow = ex.execute(
+                        "SELECT COUNT(*) FROM range(50000000) a CROSS JOIN range(200) b"
+                    )
+                    if slow.ok or not (slow.error or "").startswith("timeout:"):
+                        with err_lock:
+                            errors.append(
+                                f"trial={trial} t={idx} expected timeout, got: {slow.error!r}"
+                            )
+                    recovered = ex.execute("SELECT SUM(grp) AS s FROM items")
+                    if not recovered.ok or recovered.rows != [{"s": 4500}]:
+                        with err_lock:
+                            errors.append(
+                                f"trial={trial} t={idx} recovery failed: "
+                                f"{recovered.error!r} {recovered.rows!r}"
+                            )
+
+                # Close half the executors concurrently while peers are still active.
+                if idx % 2 == 1:
+                    ex.close()
+                    executors[idx] = None
+            except Exception as exc:
+                with err_lock:
+                    errors.append(f"trial={trial} t={idx} exception {type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for ex in executors:
+            if ex is not None:
+                ex.close()
+
+    assert errors == [], "\n".join(errors[:10])
+    assert all(k[0] != resolved for k in _DUCKDB_SANDBOXED_FILES)
+    assert resolved not in _DUCKDB_PATH_LOCKS
+
+    # Re-opening fresh after full teardown works and keeps the sandbox active.
+    with DuckDBExecutor(str(db_path)) as reopened:
+        ok = reopened.execute("SELECT MAX(id) AS hi FROM items")
+        assert ok.ok and ok.rows == [{"hi": 999}]
+        assert not reopened.execute(f"SELECT * FROM read_csv('{secret}')").ok
+    assert all(k[0] != resolved for k in _DUCKDB_SANDBOXED_FILES)
+    assert resolved not in _DUCKDB_PATH_LOCKS
+
+
+def test_duckdb_concurrent_sandbox_fails_closed_for_unregistered_key(tmp_path):
+    """A brand-new key not registered in _DUCKDB_SANDBOXED_FILES must fail closed
+    when DuckDB's shared DatabaseInstance is already locked."""
+    duckdb = pytest.importorskip("duckdb")
+    db_path = _seed_duckdb(tmp_path, name="unregistered_failclosed.duckdb")
+
+    # Case 1: different memory_limit on same file is a distinct unregistered key.
+    with DuckDBExecutor(str(db_path), memory_limit="2GB") as ex1:
+        assert ex1.execute("SELECT COUNT(*) AS n FROM items").ok
+        with DuckDBExecutor(str(db_path), memory_limit="1GB") as ex2:
+            with pytest.raises(RuntimeError, match="fail-closed"):
+                ex2._connect()
+            res = ex2.execute("SELECT COUNT(*) AS n FROM items")
+            assert not res.ok and "fail-closed" in (res.error or "").lower()
+
+    # Case 2: external caller locked configuration without registering via DuckDBExecutor.
+    ext = duckdb.connect(str(db_path), read_only=True)
+    try:
+        ext.execute("SET lock_configuration = true")
+        with DuckDBExecutor(str(db_path)) as ex3:
+            with pytest.raises(RuntimeError, match="fail-closed"):
+                ex3._connect()
+            res = ex3.execute("SELECT COUNT(*) AS n FROM items")
+            assert not res.ok and "fail-closed" in (res.error or "").lower()
+    finally:
+        ext.close()
+
+
 # ---------------------------------------------------------------------------
 # 2. CLI ergonomics: --version/-V, generate --checkpoint, attribute --without,
 #    round non-ca-api model label, and interactive PTY confirm_paid budget=None
@@ -658,6 +799,93 @@ def test_leakage_preserves_zero_prefix_false_positives():
         if not rep_fenced.clean or not rep_inline.clean:
             fps += 1
     assert fps == 0
+
+
+def test_leakage_flattens_single_use_cte_joins_and_preserves_thelook_shapes():
+    join_pairs = [
+        (
+            "cte_inner_join",
+            "SELECT o.id, u.name, o.amount FROM orders o JOIN users u ON o.user_id = u.id "
+            "WHERE o.status = 'Complete' AND u.country = 'US'",
+            "WITH cte AS (SELECT id, user_id, amount FROM orders WHERE status = 'Shipped') "
+            "SELECT cte.id, u.name, cte.amount FROM cte INNER JOIN users u ON cte.user_id = u.id "
+            "WHERE u.country = 'CA'",
+        ),
+        (
+            "cte_right_side_join",
+            "SELECT u.name, SUM(o.amount) FROM users u JOIN orders o ON u.id = o.user_id "
+            "WHERE o.status = 'Complete' GROUP BY u.name",
+            "WITH cte AS (SELECT user_id, amount FROM orders WHERE status = 'Pending') "
+            "SELECT u.name, SUM(cte.amount) FROM users u JOIN cte ON u.id = cte.user_id "
+            "GROUP BY u.name",
+        ),
+        (
+            "cte_left_join_preserved",
+            "SELECT o.id, u.name FROM orders o LEFT JOIN users u ON o.user_id = u.id "
+            "WHERE o.status = 'Complete'",
+            "WITH cte AS (SELECT id, user_id FROM orders WHERE status = 'Shipped') "
+            "SELECT cte.id, u.name FROM cte LEFT JOIN users u ON cte.user_id = u.id",
+        ),
+        (
+            "cte_left_join_nullable_on_merge",
+            "SELECT u.id, COUNT(o.id) FROM users u "
+            "LEFT JOIN orders o ON u.id = o.user_id AND o.status = 'Complete' GROUP BY u.id",
+            "WITH cte AS (SELECT id, user_id FROM orders WHERE status = 'Shipped') "
+            "SELECT u.id, COUNT(cte.id) FROM users u LEFT JOIN cte ON u.id = cte.user_id "
+            "GROUP BY u.id",
+        ),
+        (
+            "cte_comma_join",
+            "SELECT o.id, u.name FROM orders o, users u "
+            "WHERE o.user_id = u.id AND o.status = 'Complete'",
+            "WITH cte AS (SELECT id, user_id FROM orders WHERE status = 'Shipped') "
+            "SELECT cte.id, u.name FROM cte, users u WHERE cte.user_id = u.id",
+        ),
+        (
+            "two_ctes_joined",
+            "SELECT o.id, u.name FROM orders o JOIN users u ON o.user_id = u.id "
+            "WHERE o.status = 'Complete' AND u.active = 1",
+            "WITH c1 AS (SELECT id, user_id FROM orders WHERE status = 'Shipped'), "
+            "c2 AS (SELECT id, name FROM users WHERE active = 0) "
+            "SELECT c1.id, c2.name FROM c1 JOIN c2 ON c1.user_id = c2.id",
+        ),
+        (
+            "aggregated_cte_join_vs_derived_subquery",
+            "SELECT u.name, sub.total FROM users u "
+            "JOIN (SELECT user_id, SUM(amount) AS total FROM orders GROUP BY user_id) sub "
+            "ON u.id = sub.user_id",
+            "WITH agg AS (SELECT user_id, SUM(amount) AS rev FROM orders GROUP BY user_id) "
+            "SELECT u.name, a.rev FROM users u JOIN agg a ON u.id = a.user_id",
+        ),
+    ]
+    for name, gold_sql, cte_sql in join_pairs:
+        assert normalize_sql(gold_sql) == normalize_sql(cte_sql), (
+            f"{name}: {normalize_sql(gold_sql)!r} != {normalize_sql(cte_sql)!r}"
+        )
+        rep = check_leakage([(name, "short", gold_sql)], f"```sql\n{cte_sql}\n```")
+        assert not rep.clean and rep.leaked_ids == {name}, f"missed {name}"
+
+    # Semantics-altering variants must NOT falsely collapse into matches.
+    assert normalize_sql(
+        "SELECT u.id, COUNT(o.id) FROM users u LEFT JOIN orders o ON u.id = o.user_id "
+        "WHERE o.status = 'Complete' GROUP BY u.id"
+    ) != normalize_sql(
+        "WITH cte AS (SELECT id, user_id FROM orders WHERE status = 'Complete') "
+        "SELECT u.id, COUNT(cte.id) FROM users u LEFT JOIN cte ON u.id = cte.user_id GROUP BY u.id"
+    )
+    assert normalize_sql(
+        "SELECT o.id, u.name FROM orders o JOIN users u ON o.user_id = u.id"
+    ) != normalize_sql(
+        "WITH cte AS (SELECT id, user_id FROM orders) "
+        "SELECT cte.id, u.name FROM cte LEFT JOIN users u ON cte.user_id = u.id"
+    )
+
+    # All 104 thelook golds must preserve 104/104 unique normalized shapes.
+    thelook_csv = REPO_ROOT / "examples" / "thelook" / "golds.csv"
+    rows = list(csv.DictReader(thelook_csv.open(encoding="utf-8")))
+    shapes = {normalize_sql(r["gold_sql"]) for r in rows}
+    assert len(rows) == 104
+    assert len(shapes) == 104
 
 
 # ---------------------------------------------------------------------------

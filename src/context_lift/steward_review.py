@@ -1604,6 +1604,7 @@ class _CteProfile:
     col_raw_exprs: dict[str, str]
     metric_descs: tuple[str, ...]
     has_agg: bool
+    upstream_ctes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1616,6 +1617,7 @@ class _ExprContext:
     inline_exclusions: list[str] = None  # type: ignore[assignment]
     referenced_ctes: list[str] = None  # type: ignore[assignment]
     expand_cte_inline: bool = False
+    group_cols: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.inline_exclusions is None:
@@ -1644,10 +1646,61 @@ def _resolve_cte_col_ref(
     m_bare = re.fullmatch(r"([A-Za-z_]\w*)", cleaned)
     if m_bare:
         col = m_bare.group(1)
+        scoped_names = {v.split(".")[-1].lower() for v in ctx.alias_map.values() if v}
+        scoped_matches = [
+            p for name, p in ctx.cte_profiles.items()
+            if name in scoped_names and col.lower() in p.col_descs
+        ]
+        if len(scoped_matches) == 1:
+            return scoped_matches[0], col
         matches = [p for p in ctx.cte_profiles.values() if col.lower() in p.col_descs]
         if len(matches) == 1:
             return matches[0], col
     return None
+
+
+def _sole_grouped_cte(ctx: _ExprContext) -> _CteProfile | None:
+    """Return the sole FROM-target CTE when it carries an explicit GROUP BY grain."""
+    if not ctx.cte_profiles or not ctx.alias_map:
+        return None
+    targets = list(dict.fromkeys(v.split(".")[-1].lower() for v in ctx.alias_map.values() if v))
+    if len(targets) != 1:
+        return None
+    profile = ctx.cte_profiles.get(targets[0])
+    if profile is not None and profile.grain:
+        return profile
+    return None
+
+
+def _has_top_level_add_sub_words(text: str) -> bool:
+    """True when `text` contains binary `plus` or `minus` at parenthesis depth 0."""
+    depth = 0
+    in_single = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if text[i : i + 6] == " plus " or text[i : i + 7] == " minus ":
+                return True
+        i += 1
+    return False
 
 
 def _split_top_level_mul(expr: str) -> list[str]:
@@ -1794,7 +1847,17 @@ def _humanize_agg_call(core: str, ctx: _ExprContext, *, in_ratio_den: bool = Fal
         is_distinct = True
         inner_raw = re.sub(r"^DISTINCT\s+", "", inner_raw, count=1, flags=re.I).strip()
 
-    if inner_raw == "*":
+    sole_cte = _sole_grouped_cte(ctx)
+    if inner_raw == "*" or (fn == "COUNT" and not is_distinct and inner_raw == "1"):
+        if sole_cte is not None:
+            if sole_cte.name not in ctx.referenced_ctes:
+                ctx.referenced_ctes.append(sole_cte.name)
+            outer_g = {g.lower() for g in ctx.group_cols}
+            entity_cols = [g for g in sole_cte.grain if g.lower() not in outer_g] or list(sole_cte.grain)
+            entity_label = ", ".join(entity_cols)
+            if in_ratio_den:
+                return f"total unique {entity_label}"
+            return f"Count of unique {entity_label}" if fn == "COUNT" else f"{_AGG_LABELS[fn]} of unique {entity_label}"
         if in_ratio_den:
             return "total records"
         return "Count of rows" if fn == "COUNT" else f"{_AGG_LABELS[fn]} of rows"
@@ -1817,16 +1880,24 @@ def _humanize_agg_call(core: str, ctx: _ExprContext, *, in_ratio_den: bool = Fal
             if cond_kind == "exclusion" and cond_desc and cond_desc not in ctx.inline_exclusions:
                 ctx.inline_exclusions.append(cond_desc)
             if fn == "SUM" and val_clean in ("1", "1.0"):
+                if sole_cte is not None:
+                    if sole_cte.name not in ctx.referenced_ctes:
+                        ctx.referenced_ctes.append(sole_cte.name)
+                    outer_g = {g.lower() for g in ctx.group_cols}
+                    entity_cols = [g for g in sole_cte.grain if g.lower() not in outer_g] or list(sole_cte.grain)
+                    entity_noun = f"unique {', '.join(entity_cols)}"
+                else:
+                    entity_noun = "records"
                 if cond_kind == "exclusion":
-                    return f"number of records, {cond_desc}"
-                return f"number of records where {cond_desc}"
+                    return f"number of {entity_noun}, {cond_desc}"
+                return f"number of {entity_noun} where {cond_desc}"
             val_desc = _humanize_sql_expr(val_raw, ctx)
             if cond_kind == "exclusion":
                 return f"{label} of {val_desc}, {cond_desc}"
             return f"{label} of {val_desc} where {cond_desc}"
 
     inner_desc = _humanize_sql_expr(inner_raw, ctx)
-    if " minus " in inner_desc or " plus " in inner_desc:
+    if _has_top_level_add_sub_words(inner_desc) or (" minus " in inner_desc or " plus " in inner_desc):
         return f"{label} of ({inner_desc})"
     return f"{label} of {inner_desc}"
 
@@ -1844,18 +1915,7 @@ def _humanize_sql_expr(
     # Strip Postgres `::type` casts cleanly when trailing
     core = re.sub(r"::[A-Za-z_]\w*(?:\s*\([^()]*\))?\s*$", "", core).strip()
 
-    # 1. Ratio expression (SAFE_DIVIDE or top-level `/`)
-    ratio = _extract_ratio_parts(core)
-    if ratio is not None:
-        raw_num, raw_den, is_pct = ratio
-        num_desc = _humanize_sql_expr(raw_num, ctx)
-        den_desc = _humanize_sql_expr(raw_den, ctx, in_ratio_den=True)
-        if " minus " in num_desc or " plus " in num_desc:
-            num_desc = f"({num_desc})"
-        desc = f"Ratio of {num_desc} to {den_desc}"
-        return f"{desc} (percentage)" if is_pct else desc
-
-    # 2. Compound top-level addition / subtraction (e.g. inv - crm + adj, or SUM(a) - SUM(b))
+    # 1. Compound top-level addition / subtraction (lower precedence than `*` and `/`)
     terms = _split_top_level_add_sub(core)
     if len(terms) >= 2:
         prev_expand = ctx.expand_cte_inline
@@ -1873,13 +1933,31 @@ def _humanize_sql_expr(
         finally:
             ctx.expand_cte_inline = prev_expand
 
-    # 2b. Compound top-level multiplication (e.g. COALESCE(l.amt, 0) * fx.rate)
+    # 2. Ratio expression (SAFE_DIVIDE or top-level `/`)
+    ratio = _extract_ratio_parts(core)
+    if ratio is not None:
+        raw_num, raw_den, is_pct = ratio
+        num_desc = _humanize_sql_expr(raw_num, ctx)
+        den_desc = _humanize_sql_expr(raw_den, ctx, in_ratio_den=True)
+        if _has_top_level_add_sub_words(num_desc):
+            num_desc = f"({num_desc})"
+        if _has_top_level_add_sub_words(den_desc):
+            den_desc = f"({den_desc})"
+        desc = f"Ratio of {num_desc} to {den_desc}"
+        return f"{desc} (percentage)" if is_pct else desc
+
+    # 2b. Compound top-level multiplication (e.g. (gross_amt_lcl - tax_amt_lcl) * fx_mult)
     factors = _split_top_level_mul(core)
     if len(factors) >= 2:
         prev_expand = ctx.expand_cte_inline
         ctx.expand_cte_inline = True
         try:
-            rendered_factors = [_humanize_sql_expr(f, ctx) for f in factors]
+            rendered_factors: list[str] = []
+            for factor in factors:
+                f_desc = _humanize_sql_expr(factor, ctx)
+                if _has_top_level_add_sub_words(f_desc):
+                    f_desc = f"({f_desc})"
+                rendered_factors.append(f_desc)
             return " * ".join(rendered_factors)
         finally:
             ctx.expand_cte_inline = prev_expand
@@ -1949,6 +2027,7 @@ def _describe_metric_expr(
     *,
     cte_profiles: dict[str, _CteProfile] | None = None,
     alias_map: dict[str, str] | None = None,
+    group_cols: Sequence[str] = (),
 ) -> tuple[str, _ExprContext]:
     alias = ""
     m_alias = _ALIAS_TAIL.search(expr)
@@ -1960,6 +2039,7 @@ def _describe_metric_expr(
     ctx = _ExprContext(
         cte_profiles=cte_profiles or {},
         alias_map=alias_map or {},
+        group_cols=tuple(group_cols),
     )
     if not alias:
         direct_cte = _resolve_cte_col_ref(core, ctx)
@@ -1985,9 +2065,85 @@ def _describe_metric_expr(
     return desc, ctx
 
 
+def _expr_has_agg(item: str) -> bool:
+    core = _ALIAS_TAIL.sub("", item).strip()
+    return bool(_find_first_agg(core))
+
+
 def _expr_is_agg_or_ratio(item: str) -> bool:
     core = _ALIAS_TAIL.sub("", item).strip()
     return bool(_extract_ratio_parts(core) or _find_first_agg(core))
+
+
+def _format_exclusion_item_for_summary(exc: str) -> str:
+    """Turn an exclusion item like `excludes status = 'VOID'` into clean text
+    suitable after `excluding ...` without awkward `with excludes ...` grammar."""
+    text = exc.strip()
+    if re.match(r"^excludes\s+", text, re.I):
+        text = re.sub(r"^excludes\s+", "", text, count=1, flags=re.I)
+    else:
+        text = re.sub(r"^([^:]+:\s*)excludes\s+", r"\1", text, count=1, flags=re.I)
+    text = re.sub(r"\band\s+excludes\s+", "and ", text, flags=re.I)
+    return text
+
+
+def _select_item_grain_label(
+    item: str,
+    cte_profiles: dict[str, _CteProfile],
+    alias_map: dict[str, str],
+) -> str:
+    """Resolve a SELECT expression to its clean column/grain name (for GROUP BY 1 / ALL / DISTINCT)."""
+    m_al = _ALIAS_TAIL.search(item)
+    if m_al:
+        return m_al.group(1)
+    core = item.strip()
+    return _humanize_sql_expr(core, _ExprContext(cte_profiles, alias_map))
+
+
+def _resolve_group_items(
+    group_clause: str,
+    select_items: Sequence[str],
+    cte_profiles: dict[str, _CteProfile],
+    alias_map: dict[str, str],
+    *,
+    distinct_select: bool = False,
+) -> list[str]:
+    """Resolve GROUP BY expressions (including positional `GROUP BY 1` and `GROUP BY ALL`)
+    or CTE `SELECT DISTINCT` column grain."""
+    if group_clause:
+        cleaned = group_clause.strip()
+        if cleaned.upper() == "ALL":
+            out: list[str] = []
+            for item in select_items:
+                if not _expr_is_agg_or_ratio(item):
+                    lbl = _select_item_grain_label(item, cte_profiles, alias_map)
+                    if lbl and lbl != "*" and lbl not in out:
+                        out.append(lbl)
+            return out
+        resolved: list[str] = []
+        for g in _split_top_level(cleaned, ","):
+            g_str = g.strip()
+            if not g_str:
+                continue
+            if g_str.isdigit():
+                pos = int(g_str)
+                if 1 <= pos <= len(select_items):
+                    lbl = _select_item_grain_label(select_items[pos - 1], cte_profiles, alias_map)
+                    if lbl:
+                        resolved.append(lbl)
+                        continue
+            resolved.append(_humanize_sql_expr(g_str, _ExprContext(cte_profiles, alias_map)))
+        return resolved
+    if distinct_select and select_items:
+        distinct_cols: list[str] = []
+        for item in select_items:
+            if item.strip() == "*" or _expr_is_agg_or_ratio(item):
+                return []
+            lbl = _select_item_grain_label(item, cte_profiles, alias_map)
+            if lbl and lbl not in distinct_cols:
+                distinct_cols.append(lbl)
+        return distinct_cols
+    return []
 
 
 def _collect_clause_filters(
@@ -2124,9 +2280,13 @@ def summarize_sql_contract(
 
         # Resolve this CTE's real warehouse sources (following upstream CTEs)
         c_real_sources: list[str] = []
+        c_upstream_ctes: list[str] = []
         for tbl in _extract_tables_from_sql(cte_body):
             tl = tbl.lower()
             if tl in cte_profiles:
+                up_name = cte_profiles[tl].name
+                if up_name not in c_upstream_ctes:
+                    c_upstream_ctes.append(up_name)
                 for upstream_src in cte_profiles[tl].real_sources:
                     if upstream_src not in c_real_sources:
                         c_real_sources.append(upstream_src)
@@ -2134,28 +2294,35 @@ def summarize_sql_contract(
                 if tbl not in c_real_sources:
                     c_real_sources.append(tbl)
 
+        cte_select_raw = cte_clauses.get("SELECT", "")
+        cte_distinct = bool(re.match(r"^DISTINCT\b", cte_select_raw, re.I))
+        cte_select = re.sub(r"^DISTINCT\s+", "", cte_select_raw, count=1, flags=re.I)
+        cte_select_items = _split_top_level(cte_select, ",") if cte_select else []
         c_grain = tuple(
-            _humanize_sql_expr(g, _ExprContext(cte_profiles, c_alias_map))
-            for g in (_split_top_level(cte_clauses["GROUP BY"], ",") if cte_clauses.get("GROUP BY") else [])
+            _resolve_group_items(
+                cte_clauses.get("GROUP BY", ""),
+                cte_select_items,
+                cte_profiles,
+                c_alias_map,
+                distinct_select=cte_distinct,
+            )
         )
         c_grain_lower = {g.lower() for g in c_grain}
 
-        cte_select = cte_clauses.get("SELECT", "")
-        cte_select = re.sub(r"^DISTINCT\s+", "", cte_select, count=1, flags=re.I)
         col_descs: dict[str, str] = {}
         col_raw_exprs: dict[str, str] = {}
         c_metric_descs: list[str] = []
         c_has_agg = False
 
-        for c_item in (_split_top_level(cte_select, ",") if cte_select else []):
+        for c_item in cte_select_items:
             m_al = _ALIAS_TAIL.search(c_item)
             core_item = c_item[: m_al.start()].strip() if m_al else c_item.strip()
             out_col = m_al.group(1) if m_al else _strip_table_alias(core_item)
             desc_no_alias, expr_ctx = _describe_metric_expr(
-                core_item, cte_profiles=cte_profiles, alias_map=c_alias_map
+                core_item, cte_profiles=cte_profiles, alias_map=c_alias_map, group_cols=c_grain
             )
             desc_full, _ = _describe_metric_expr(
-                c_item, cte_profiles=cte_profiles, alias_map=c_alias_map
+                c_item, cte_profiles=cte_profiles, alias_map=c_alias_map, group_cols=c_grain
             )
             for inl_exc in expr_ctx.inline_exclusions:
                 tag = f"{inl_exc} (in {out_col} metric)" if out_col else inl_exc
@@ -2166,7 +2333,14 @@ def summarize_sql_contract(
                 c_has_agg = True
                 cte_has_agg = True
                 c_metric_descs.append(desc_full)
-            elif out_col and out_col.lower() not in c_grain_lower and expr_ctx.referenced_ctes:
+            elif out_col and out_col.lower() not in c_grain_lower and (
+                expr_ctx.referenced_ctes
+                or (
+                    m_al is not None
+                    and desc_no_alias.lower() != out_col.lower()
+                    and desc_no_alias.lower() != _strip_table_alias(core_item).lower()
+                )
+            ):
                 c_metric_descs.append(desc_full)
             if out_col:
                 col_descs[out_col.lower()] = desc_no_alias
@@ -2183,6 +2357,7 @@ def summarize_sql_contract(
             col_raw_exprs=col_raw_exprs,
             metric_descs=tuple(c_metric_descs),
             has_agg=c_has_agg,
+            upstream_ctes=tuple(c_upstream_ctes),
         )
         cte_profiles[cte_name.lower()] = profile
         cte_profiles_ordered.append(profile)
@@ -2225,14 +2400,13 @@ def summarize_sql_contract(
         if last_cte_sel:
             select_items = _split_top_level(last_cte_sel, ",")
 
-    group_items = (
-        [
-            _humanize_sql_expr(g, _ExprContext(cte_profiles, outer_alias_map))
-            for g in _split_top_level(clauses["GROUP BY"], ",")
-        ]
-        if clauses.get("GROUP BY") else []
+    group_items = _resolve_group_items(
+        clauses.get("GROUP BY", ""),
+        select_items,
+        cte_profiles,
+        outer_alias_map,
     )
-    outer_has_direct_agg = any(_expr_is_agg_or_ratio(item) for item in select_items)
+    outer_has_direct_agg = any(_expr_has_agg(item) for item in select_items)
     # Inherit GROUP BY grain from the last aggregating CTE when outer SELECT
     # projects/combines CTE output without its own GROUP BY or new aggregation.
     if not group_items and not outer_has_direct_agg:
@@ -2252,8 +2426,10 @@ def summarize_sql_contract(
         if is_agg:
             has_agg = True
             desc, expr_ctx = _describe_metric_expr(
-                item, cte_profiles=cte_profiles, alias_map=outer_alias_map
+                item, cte_profiles=cte_profiles, alias_map=outer_alias_map, group_cols=group_items
             )
+            if len(expr_ctx.referenced_ctes) >= 2:
+                outer_combines_multiple_ctes = True
             metrics.append(desc)
             for inl_exc in expr_ctx.inline_exclusions:
                 if inl_exc not in exclusions:
@@ -2269,12 +2445,12 @@ def summarize_sql_contract(
             if bare.lower() in group_lower or (item_alias and item_alias.lower() in group_lower):
                 continue
             human_core = _humanize_sql_expr(
-                core_no_alias, _ExprContext(cte_profiles, outer_alias_map)
+                core_no_alias, _ExprContext(cte_profiles, outer_alias_map, group_cols=tuple(group_items))
             )
             if human_core.lower() in group_lower:
                 continue
             desc, expr_ctx = _describe_metric_expr(
-                item, cte_profiles=cte_profiles, alias_map=outer_alias_map
+                item, cte_profiles=cte_profiles, alias_map=outer_alias_map, group_cols=group_items
             )
             if len(expr_ctx.referenced_ctes) >= 2:
                 outer_combines_multiple_ctes = True
@@ -2290,22 +2466,43 @@ def summarize_sql_contract(
 
     if not metrics and select_items:
         metrics = [
-            _describe_metric_expr(item, cte_profiles=cte_profiles, alias_map=outer_alias_map)[0]
+            _describe_metric_expr(
+                item, cte_profiles=cte_profiles, alias_map=outer_alias_map, group_cols=group_items
+            )[0]
             for item in select_items
         ]
     if distinct_prefix and metrics:
         metrics[0] = f"Distinct {metrics[0]}"
 
-    # Build multi-CTE calculation steps when multiple CTEs aggregate independently
-    # or the outer query combines columns from multiple CTEs.
+    # Build multi-CTE calculation steps when multiple CTEs aggregate independently,
+    # chain into downstream CTEs, or are combined by the outer query.
     cte_steps: list[str] = []
     agg_cte_profiles = [p for p in cte_profiles_ordered if p.has_agg]
-    show_cte_steps = outer_combines_multiple_ctes or len(agg_cte_profiles) >= 2
+    show_cte_steps = (
+        outer_combines_multiple_ctes
+        or len(agg_cte_profiles) >= 2
+        or (len(cte_profiles_ordered) >= 2 and any(p.upstream_ctes for p in cte_profiles_ordered))
+    )
     if show_cte_steps:
-        step_profiles = [
-            p for p in cte_profiles_ordered
-            if p.has_agg or p.name in referenced_ctes_all
-        ]
+        outer_from_ctes = {
+            cte_profiles[t].name
+            for t in outer_alias_map.values()
+            if t in cte_profiles
+        }
+        needed_cte_names = {
+            p.name for p in cte_profiles_ordered if p.has_agg or p.name in referenced_ctes_all
+        } | outer_from_ctes
+        # Include transitively referenced upstream CTEs in declaration order
+        changed = True
+        while changed:
+            changed = False
+            for p in cte_profiles_ordered:
+                if p.name in needed_cte_names:
+                    for up in p.upstream_ctes:
+                        if up not in needed_cte_names:
+                            needed_cte_names.add(up)
+                            changed = True
+        step_profiles = [p for p in cte_profiles_ordered if p.name in needed_cte_names]
         for p in step_profiles:
             src_label = f" (from {', '.join(p.real_sources)})" if p.real_sources else ""
             step_parts = []
@@ -2321,12 +2518,13 @@ def summarize_sql_contract(
             if p.inclusions:
                 detail += f"; filtered to {'; '.join(p.inclusions)}"
             if p.exclusions:
-                detail += f"; {'; '.join(p.exclusions)}"
+                excl_step = [_format_exclusion_item_for_summary(e) for e in p.exclusions]
+                detail += f"; excluding {'; '.join(excl_step)}"
             if p.join_rules:
                 detail += f"; join rules: {'; '.join(p.join_rules)}"
             cte_steps.append(detail)
         if len(agg_cte_profiles) >= 2:
-            src_note = f" across {', '.join(sources[:5])}" if sources else ""
+            src_note = f" across {', '.join(sources)}" if sources else ""
             cte_steps.append(
                 f"Each CTE aggregates independently at its own grain before combining "
                 f"in the outer query, avoiding row fan-out{src_note}."
@@ -2358,21 +2556,20 @@ def summarize_sql_contract(
         if m_lim:
             limit = int(m_lim.group(1))
 
-    # Build a single plain-English summary sentence
-    metric_phrase = ", ".join(metrics[:3]) if metrics else "selected columns"
-    if len(metrics) > 3:
-        metric_phrase += f" (+{len(metrics) - 3} more)"
+    # Build a complete plain-English summary sentence without truncating multi-CTE formulas
+    metric_phrase = ", ".join(metrics) if metrics else "selected columns"
     parts = [f"Computes {metric_phrase}"]
     if sources:
-        parts.append(f"from {', '.join(sources[:4])}")
+        parts.append(f"from {', '.join(sources)}")
     if group_items:
-        parts.append(f"grouped by {', '.join(group_items[:4])}")
+        parts.append(f"grouped by {', '.join(group_items)}")
     if inclusions:
-        parts.append(f"filtered to {'; '.join(inclusions[:3])}")
+        parts.append(f"filtered to {'; '.join(inclusions)}")
     if exclusions:
-        parts.append(f"with {'; '.join(exclusions[:3])}")
+        excl_summary = [_format_exclusion_item_for_summary(e) for e in exclusions]
+        parts.append(f"excluding {'; '.join(excl_summary)}")
     if join_rules:
-        parts.append(f"using join rules: {'; '.join(join_rules[:2])}")
+        parts.append(f"using join rules: {'; '.join(join_rules)}")
     if limit is not None:
         parts.append(f"limited to top {limit} row(s)")
     summary = ", ".join(parts) + "."

@@ -954,6 +954,7 @@ def _record_round_workspace_artifacts(
                 "save_report": [_record_file(ab_path, ab_out)],
             },
         })
+    return ctx_sha
 
 
 def _cmd_round(args: argparse.Namespace) -> int:
@@ -1333,12 +1334,40 @@ def _cmd_round(args: argparse.Namespace) -> int:
         # run by `_open_gold_cache`'s own measurement, so losing it to an
         # exception costs more than the model spend it exists to protect.
         save_gold_cache()
+    gold_error_ids = sorted({
+        str(r.id).split("#")[0]
+        for rep in (
+            result.curate_control_report,
+            result.treatment_report,
+            result.holdout_control_report,
+            result.holdout_treatment_report,
+        )
+        if rep is not None
+        for r in rep.results
+        if r.verdict in ("GOLD_ERROR", "ROW_CAP_HIT")
+    })
+    round_telemetry = {
+        **(getattr(args, "telemetry", None) or {}),
+        "verdict": result.verdict.word,
+        "reason": result.verdict.reason,
+        "gates": [
+            {"name": g.name, "passed": bool(g.passed), "detail": g.detail}
+            for g in (result.gates or [])
+        ],
+        "n_golds": len(golds),
+        "n_curate": len(result.curate_ids),
+        "n_holdout": len(result.holdout_ids),
+        "gold_errors": len(gold_error_ids),
+        "gold_error_ids": gold_error_ids,
+        "control_arm_id": result.control_arm_id,
+        "treatment_arm_id": result.treatment_arm_id,
+    }
     if result.lint_refusals:
         # Into the run manifest, merged with whatever else the run recorded:
         # the waiver is part of what this run was.
-        args.telemetry = {**(getattr(args, "telemetry", None) or {}),
-                          "allow_lint_refusals": result.allow_lint_refusals,
-                          "lint_refusals": result.lint_refusals}
+        round_telemetry["allow_lint_refusals"] = result.allow_lint_refusals
+        round_telemetry["lint_refusals"] = result.lint_refusals
+    args.telemetry = round_telemetry
     if args.save_report and result.treatment_report is not None:
         save_report(result.treatment_report, args.save_report)
         print(f"report -> {args.save_report}")
@@ -1514,7 +1543,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
         }, indent=1))
         print(f"\n  wrote {args.out}")
     if getattr(args, "workspace", None) and result.curate is not None:
-        _record_round_workspace_artifacts(
+        recorded_ctx_sha = _record_round_workspace_artifacts(
             pathlib.Path(args.workspace),
             args,
             control,
@@ -1523,6 +1552,11 @@ def _cmd_round(args: argparse.Namespace) -> int:
             runner,
             golds,
         )
+        if recorded_ctx_sha:
+            args.telemetry = {
+                **(getattr(args, "telemetry", None) or {}),
+                "context_sha256": recorded_ctx_sha,
+            }
     if result.verdict.word == "INVALID" and (
         result.calls == 0
         or any(g.name == "resolvable lift" and not g.passed for g in result.gates)
@@ -2158,11 +2192,13 @@ def _cmd_attribute(args: argparse.Namespace) -> int:
                 table[f"{qid}#rep{rep_index}"] = pred
         return table
 
+    ctx_path = pathlib.Path(args.context)
+    source_file = ctx_path.name if ctx_path.is_file() else ""
     report = attribute(
         ablation,
         _sql_by_observation(args.without_context),
         _sql_by_observation(args.with_context),
-        parse_rules(context_text),
+        parse_rules(context_text, source_file=source_file),
         n_rule_lines_without_identifier=count_rule_lines_without_identifier(context_text),
     )
     if _emit_json(args, report):

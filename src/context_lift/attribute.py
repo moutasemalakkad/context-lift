@@ -65,6 +65,8 @@ class RuleImpact:
     # Which cheap signal tied the rule to a flip: introduced_identifier,
     # phrase_in_literal, literal_changed_on_rule_column, rule_literal_introduced.
     signals: tuple[str, ...] = ()
+    file: str = ""
+    source_file: str = ""
 
     @property
     def net_broke(self) -> int:
@@ -173,19 +175,39 @@ _PROFILE_RULE = re.compile(
 _BULLET_LINE = re.compile(r"^\s*[-*]\s+(?P<body>.+)$")
 
 # A dotted identifier (`table.col`, `ds.table.col`, `proj-id.ds.table.col`).
+# Hyphens are permitted only on the project segment of a 3- or 4-part BigQuery
+# identifier, never on a 2-part `table.col` (blocks prose like `Closed-Won.x`).
 _IDENTIFIER = re.compile(
-    r"(?<![\w.-])`?([A-Za-z_][\w-]*(?:\.[A-Za-z_]\w*){1,3})`?(?![\w-])"
+    r"(?<![\w.-])`?("
+    r"[A-Za-z_][\w-]*(?:\.[A-Za-z_]\w*){2,3}"
+    r"|[A-Za-z_]\w*\.[A-Za-z_]\w*"
+    r")`?(?![\w-]|\.[A-Za-z_0-9])"
 )
+_STRICT_IDENT_PART = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # Scoped table reference inside prose rules: `on `proj.ds.table`` / `in table` / `from table`
 _ON_TABLE = re.compile(
-    r"\b(?:on|in|from)\s+`?([A-Za-z_][\w-]*(?:\.[A-Za-z_]\w*){0,2})`?(?![\w-])",
+    r"\b(?:on|in|from)\s+`?("
+    r"[A-Za-z_][\w-]*(?:\.[A-Za-z_]\w*){2}"
+    r"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?"
+    r")`?(?![\w-]|\.[A-Za-z_0-9])",
     re.IGNORECASE,
 )
 
-# Bare column referenced in a predicate or aggregate inside an ONBOARDING/bullet rule.
+# Bare column referenced in a SQL predicate or aggregate inside an ONBOARDING/bullet rule.
+# Enforces real identifier boundaries (no leading dot or hyphen like `.Won` or `Closed-Won`)
+# and requires a SQL predicate RHS (literal, number, bool/null, IN (...), LIKE 'LIT',
+# IS [NOT] NULL/TRUE/FALSE, or BETWEEN) so prose like `Open pipeline = stage_cd NOT IN ...`
+# or `Revenue is calculated` never leaks bogus column names.
 _PREDICATE_COL = re.compile(
-    r"(?<![\w.])`?([A-Za-z_][A-Za-z0-9_]*)`?\s*(?:=|<>|!=|<=|>=|<|>|\bIN\b|\bNOT\s+IN\b|\bLIKE\b|\bIS\b)",
+    r"(?<![\w.-])`?([A-Za-z_][A-Za-z0-9_]*)`?\s*(?:"
+    r"(?:=|<>|!=|<=|>=|<|>)\s*(?:'LIT'|-?\d+(?:\.\d+)?\b|"
+    r"\b(?:TRUE|FALSE|NULL|CURRENT_DATE|CURRENT_TIMESTAMP)\b|(?:DATE|TIMESTAMP)\s+'LIT')"
+    r"|\b(?:NOT\s+)?IN\s*\("
+    r"|\b(?:NOT\s+)?I?LIKE\s+'LIT'"
+    r"|\bIS\s+(?:NOT\s+)?(?:NULL|TRUE|FALSE)\b"
+    r"|\b(?:NOT\s+)?BETWEEN\s+(?:'LIT'|-?\d+(?:\.\d+)?\b)"
+    r")",
     re.IGNORECASE,
 )
 _AGG_COL = re.compile(
@@ -193,6 +215,17 @@ _AGG_COL = re.compile(
     re.IGNORECASE,
 )
 _QUOTED_LIT = re.compile(r"'((?:[^']|'')*)'|\"([^\"]+)\"")
+
+_PRED_INTRODUCERS = frozenset({
+    "where", "and", "or", "not", "when", "if", "then", "else", "on", "in",
+    "from", "means", "with", "without", "having", "has", "have", "uses",
+    "use", "using", "require", "requires", "requiring", "filter", "filters",
+    "filtering", "exclude", "excludes", "excluding", "include", "includes",
+    "including", "keep", "keeps", "only", "for", "of", "by", "to", "that",
+    "which", "set", "check", "checks", "ensure", "ensures", "assert",
+    "match", "matches", "is", "are", "be", "the", "a", "an", "all", "any",
+    "every", "rows", "records", "entries", "items",
+})
 
 _PROSE_NOT_TABLES = frozenset({
     "the", "a", "an", "this", "that", "these", "those", "every", "all",
@@ -240,6 +273,9 @@ def _extract_dotted_identifiers(text: str) -> list[str]:
         if parts[-1].lower() in ("md", "csv", "json", "yaml", "yml", "sql", "txt", "py"):
             continue
         ident = _last_two_segments(raw)
+        ident_parts = ident.split(".")
+        if len(ident_parts) != 2 or not all(_STRICT_IDENT_PART.match(p) for p in ident_parts):
+            continue
         if ident not in out:
             out.append(ident)
     return out
@@ -265,7 +301,7 @@ def _extract_scoped_table_columns(text: str) -> list[str]:
     for m in _ON_TABLE.finditer(masked_lits):
         cand = m.group(1)
         leaf = _leaf_segment(cand)
-        if leaf.lower() in _PROSE_NOT_TABLES:
+        if not _STRICT_IDENT_PART.match(leaf) or leaf.lower() in _PROSE_NOT_TABLES:
             continue
         # Prefer explicit dotted names (`proj.ds.dim_location`) or backticked names.
         table_match = leaf
@@ -275,12 +311,31 @@ def _extract_scoped_table_columns(text: str) -> list[str]:
         return []
 
     cols: list[str] = []
-    for pattern in (_PREDICATE_COL, _AGG_COL):
-        for col in pattern.findall(masked_lits):
-            if col.lower() in _PROSE_NOT_COLUMNS or col.lower() == table_match.lower():
-                continue
-            if col not in cols:
-                cols.append(col)
+    for m in _PREDICATE_COL.finditer(masked_lits):
+        col = m.group(1)
+        if not _STRICT_IDENT_PART.match(col):
+            continue
+        if col.lower() in _PROSE_NOT_COLUMNS or col.lower() == table_match.lower():
+            continue
+        is_backticked = masked_lits[m.start()] == "`"
+        before = masked_lits[: m.start()]
+        prev_word = re.search(r"([A-Za-z_][A-Za-z0-9_-]*)[ \t]+$", before)
+        if (
+            prev_word
+            and not is_backticked
+            and "_" not in col
+            and prev_word.group(1).lower() not in _PRED_INTRODUCERS
+        ):
+            continue
+        if col not in cols:
+            cols.append(col)
+    for col in _AGG_COL.findall(masked_lits):
+        if not _STRICT_IDENT_PART.match(col):
+            continue
+        if col.lower() in _PROSE_NOT_COLUMNS or col.lower() == table_match.lower():
+            continue
+        if col not in cols:
+            cols.append(col)
     return [f"{table_match}.{col}" for col in cols]
 
 
@@ -1286,6 +1341,12 @@ def attribute(
             if not matched:
                 unattributed.append(observation_id)
 
+    def _impact_file(rule: Rule) -> str:
+        line = rule.source_line if rule.source_line is not None else rule.line_no
+        if rule.source_file:
+            return f"{rule.source_file}:{line}" if line else rule.source_file
+        return f"line {line}" if line else ""
+
     impacts = [
         RuleImpact(
             rule=rule_by_id[rule_id],
@@ -1293,6 +1354,8 @@ def attribute(
             fixed=tuple(_collapse_reps(tuple(per_rule_fixed[rule_id]))),
             introduced=tuple(sorted(per_rule_introduced[rule_id])),
             signals=tuple(sorted(per_rule_signals[rule_id])),
+            file=_impact_file(rule_by_id[rule_id]),
+            source_file=rule_by_id[rule_id].source_file,
         )
         for rule_id in per_rule_broke
         if per_rule_broke[rule_id] or per_rule_fixed[rule_id]

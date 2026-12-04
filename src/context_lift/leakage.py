@@ -611,6 +611,46 @@ _AGGREGATE_OR_WINDOW_FUNCS = frozenset({
 
 _BINARY_PRECEDENCE_OPS = frozenset({"+", "-", "*", "/", "||"})
 
+_NON_COLUMN_WORDS = _SQL_CLAUSE_KEYWORDS | frozenset({
+    "current_date", "current_time", "current_timestamp", "localtime",
+    "localtimestamp", "current_user", "session_user", "interval",
+    "safe_cast", "try_cast",
+})
+
+_DATE_PART_FUNCS = frozenset({
+    "date_diff", "date_trunc", "date_add", "date_sub", "date_part",
+    "datediff", "dateadd", "timestamp_diff", "timestamp_trunc",
+    "timestamp_add", "timestamp_sub", "datetime_diff", "datetime_trunc",
+    "datetime_add", "datetime_sub", "time_diff", "time_trunc",
+    "time_add", "time_sub",
+})
+
+_DATE_PART_UNITS = frozenset({
+    "year", "years", "quarter", "quarters", "month", "months", "week",
+    "weeks", "day", "days", "hour", "hours", "minute", "minutes",
+    "second", "seconds", "millisecond", "milliseconds", "microsecond",
+    "microseconds", "nanosecond", "nanoseconds", "dayofweek", "dayofyear",
+    "isoweek", "isoyear", "date", "time", "epoch",
+})
+
+_JOIN_STARTER_WORDS = frozenset({
+    "join", "inner", "left", "right", "full", "cross", "natural",
+})
+
+
+@dataclass
+class _FromJoinItem:
+    join_tokens: list[_Tok]
+    join_kind: str
+    target_tokens: list[_Tok]
+    target_kind: str  # "table" or "subquery"
+    target_name: str | None
+    is_dotted: bool
+    alias_tokens: list[_Tok]
+    alias: str | None
+    cond_kind: str | None  # "on", "using", or None
+    cond_tokens: list[_Tok]
+
 
 def _has_agg_or_window(tokens: list[_Tok]) -> bool:
     """True when `tokens` invokes an aggregate/window function or `OVER`."""
@@ -864,6 +904,7 @@ def _substitute_source_refs(
     is_star: bool,
     *,
     outer_aliases: set[str] | None = None,
+    qualify_star_table: str | None = None,
 ) -> list[_Tok] | None:
     """Substitute CTE/subquery column references in a clause token slice."""
     skip_aliases = outer_aliases or set()
@@ -893,6 +934,10 @@ def _substitute_source_refs(
         ):
             col_tok = tokens[i + 2]
             if col_tok == _Tok("OP", "*"):
+                if is_star and qualify_star_table:
+                    out.extend([_Tok("WORD", qualify_star_table), _Tok("OP", "."), col_tok])
+                    i += 3
+                    continue
                 return None
             if col_tok.val in col_map:
                 rep = col_map[col_tok.val]
@@ -906,7 +951,10 @@ def _substitute_source_refs(
                 i += 3
                 continue
             if is_star:
-                out.append(col_tok)
+                if qualify_star_table:
+                    out.extend([_Tok("WORD", qualify_star_table), _Tok("OP", "."), col_tok])
+                else:
+                    out.append(col_tok)
                 i += 3
                 continue
             return None
@@ -936,6 +984,627 @@ def _substitute_source_refs(
         out.append(tok)
         i += 1
     return out
+
+
+def _qualify_single_table_expr(
+    tokens: list[_Tok],
+    table_leaf: str,
+    alias: str | None,
+) -> list[_Tok]:
+    """Qualify column references in a single-table SELECT expression or WHERE clause.
+
+    Rewrites `<alias>.<col>`, `<schema>.<table>.<col>`, and bare `<col>` to
+    `<table_leaf>.<col>`, while keeping nested subqueries, CAST type names,
+    EXTRACT/DATE_* datetime parts, INTERVAL units, function names, and SQL
+    keywords untouched.
+    """
+    src_names = {table_leaf}
+    if alias:
+        src_names.add(alias)
+    out: list[_Tok] = []
+    # Stack entries: (func_name_or_empty, in_cast_type)
+    paren_stack: list[tuple[str, bool]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        # Skip independent nested subqueries verbatim.
+        if (
+            tok == _Tok("OP", "(")
+            and i + 1 < n
+            and tokens[i + 1] in (_Tok("WORD", "select"), _Tok("WORD", "with"))
+        ):
+            close = _find_matching_paren(tokens, i)
+            out.extend(tokens[i:close + 1])
+            i = close + 1
+            continue
+        if tok == _Tok("OP", "("):
+            func_name = ""
+            if i > 0 and tokens[i - 1].kind == "WORD" and tokens[i - 1].val not in _SQL_CLAUSE_KEYWORDS:
+                func_name = tokens[i - 1].val
+            elif i > 0 and tokens[i - 1] == _Tok("WORD", "cast"):
+                func_name = "cast"
+            paren_stack.append((func_name, False))
+            out.append(tok)
+            i += 1
+            continue
+        if tok == _Tok("OP", ")"):
+            if paren_stack:
+                paren_stack.pop()
+            out.append(tok)
+            i += 1
+            continue
+
+        # Inside CAST(expr AS <type ...>), leave the entire type spec untouched.
+        if paren_stack and paren_stack[-1][1]:
+            out.append(tok)
+            i += 1
+            continue
+        if (
+            tok == _Tok("WORD", "as")
+            and paren_stack
+            and paren_stack[-1][0] in ("cast", "safe_cast", "try_cast")
+        ):
+            paren_stack[-1] = (paren_stack[-1][0], True)
+            out.append(tok)
+            i += 1
+            continue
+
+        # Dotted reference: e.g. `o.col` or `proj.ds.orders.col`
+        if (
+            i + 2 < n
+            and tok.kind == "WORD"
+            and tokens[i + 1] == _Tok("OP", ".")
+            and (tokens[i + 2].kind == "WORD" or tokens[i + 2] == _Tok("OP", "*"))
+            and not (out and out[-1] == _Tok("OP", "."))
+        ):
+            chain = [tok]
+            end_idx = i + 1
+            while (
+                end_idx + 1 < n
+                and tokens[end_idx] == _Tok("OP", ".")
+                and (tokens[end_idx + 1].kind == "WORD" or tokens[end_idx + 1] == _Tok("OP", "*"))
+            ):
+                chain.append(tokens[end_idx + 1])
+                end_idx += 2
+            col_tok = chain[-1]
+            tbl_tok = chain[-2]
+            if tbl_tok.val in src_names:
+                out.extend([_Tok("WORD", table_leaf), _Tok("OP", "."), col_tok])
+            else:
+                for c_idx, c_tok in enumerate(chain):
+                    if c_idx > 0:
+                        out.append(_Tok("OP", "."))
+                    out.append(c_tok)
+            i = end_idx
+            continue
+
+        # Bare column candidate
+        prev_tok = tokens[i - 1] if i > 0 else None
+        prev2_tok = tokens[i - 2] if i > 1 else None
+        next_tok = tokens[i + 1] if i + 1 < n else None
+        enclosing_func = paren_stack[-1][0] if paren_stack else ""
+        is_extract_part = next_tok == _Tok("WORD", "from") and tok.val in _DATE_PART_UNITS
+        is_date_func_part = enclosing_func in _DATE_PART_FUNCS and tok.val in _DATE_PART_UNITS
+        is_interval_unit = (
+            tok.val in _DATE_PART_UNITS
+            and (
+                prev_tok == _Tok("WORD", "interval")
+                or (
+                    prev_tok is not None
+                    and prev_tok.kind in ("NUM", "STR")
+                    and prev2_tok == _Tok("WORD", "interval")
+                )
+            )
+        )
+        if (
+            tok.kind == "WORD"
+            and tok.val not in _NON_COLUMN_WORDS
+            and prev_tok not in (_Tok("OP", "."), _Tok("WORD", "as"))
+            and next_tok != _Tok("OP", "(")
+            and not is_extract_part
+            and not is_date_func_part
+            and not is_interval_unit
+        ):
+            out.extend([_Tok("WORD", table_leaf), _Tok("OP", "."), tok])
+            i += 1
+            continue
+
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _parse_from_joins(from_tokens: list[_Tok]) -> list[_FromJoinItem] | None:
+    """Parse a FROM clause with optional JOIN / comma-join items losslessly."""
+    if not from_tokens:
+        return None
+    items: list[_FromJoinItem] = []
+    i = 0
+    n = len(from_tokens)
+
+    while i < n:
+        join_tokens: list[_Tok] = []
+        if not items:
+            join_kind = "base"
+        else:
+            if from_tokens[i] == _Tok("OP", ","):
+                join_tokens = [from_tokens[i]]
+                join_kind = ","
+                i += 1
+            else:
+                j_words: list[str] = []
+                while (
+                    i < n
+                    and from_tokens[i].kind == "WORD"
+                    and from_tokens[i].val in ("natural", "left", "right", "full", "outer", "inner", "cross")
+                ):
+                    join_tokens.append(from_tokens[i])
+                    j_words.append(from_tokens[i].val)
+                    i += 1
+                if i >= n or from_tokens[i] != _Tok("WORD", "join"):
+                    return None
+                join_tokens.append(from_tokens[i])
+                j_words.append("join")
+                i += 1
+                join_kind = " ".join(j_words)
+
+        if i >= n:
+            return None
+
+        # Target: either parenthesized subquery `(SELECT/WITH ...)` or `[schema.]table`
+        if from_tokens[i] == _Tok("OP", "("):
+            close = _find_matching_paren(from_tokens, i)
+            inner = from_tokens[i + 1:close]
+            if not inner or inner[0] not in (_Tok("WORD", "select"), _Tok("WORD", "with")):
+                return None
+            target_tokens = from_tokens[i:close + 1]
+            target_kind = "subquery"
+            target_name = None
+            is_dotted = False
+            i = close + 1
+        elif from_tokens[i].kind == "WORD" and from_tokens[i].val not in _SQL_CLAUSE_KEYWORDS:
+            start = i
+            leaf = from_tokens[i].val
+            i += 1
+            is_dotted = False
+            while i + 1 < n and from_tokens[i] == _Tok("OP", ".") and from_tokens[i + 1].kind == "WORD":
+                leaf = from_tokens[i + 1].val
+                is_dotted = True
+                i += 2
+            # Table-valued functions like UNNEST(...) or f(...) are not plain tables.
+            if i < n and from_tokens[i] == _Tok("OP", "("):
+                return None
+            target_tokens = from_tokens[start:i]
+            target_kind = "table"
+            target_name = leaf
+        else:
+            return None
+
+        # Optional [AS] alias
+        alias_tokens: list[_Tok] = []
+        alias: str | None = None
+        if (
+            i + 1 < n
+            and from_tokens[i] == _Tok("WORD", "as")
+            and from_tokens[i + 1].kind == "WORD"
+            and from_tokens[i + 1].val not in _SQL_CLAUSE_KEYWORDS
+        ):
+            alias_tokens = from_tokens[i:i + 2]
+            alias = from_tokens[i + 1].val
+            i += 2
+        elif (
+            i < n
+            and from_tokens[i].kind == "WORD"
+            and from_tokens[i].val not in _SQL_CLAUSE_KEYWORDS
+        ):
+            alias_tokens = [from_tokens[i]]
+            alias = from_tokens[i].val
+            i += 1
+
+        # Optional ON / USING condition (only valid on explicit JOIN items)
+        cond_kind: str | None = None
+        cond_tokens: list[_Tok] = []
+        if i < n and from_tokens[i] == _Tok("WORD", "on"):
+            cond_kind = "on"
+            i += 1
+            cond_start = i
+            depth = 0
+            while i < n:
+                t = from_tokens[i]
+                if t == _Tok("OP", "("):
+                    depth += 1
+                elif t == _Tok("OP", ")"):
+                    depth = max(0, depth - 1)
+                elif depth == 0 and (
+                    t == _Tok("OP", ",")
+                    or (t.kind == "WORD" and t.val in _JOIN_STARTER_WORDS)
+                ):
+                    break
+                i += 1
+            cond_tokens = from_tokens[cond_start:i]
+            if not cond_tokens:
+                return None
+        elif i < n and from_tokens[i] == _Tok("WORD", "using"):
+            cond_kind = "using"
+            i += 1
+            if i >= n or from_tokens[i] != _Tok("OP", "("):
+                return None
+            close = _find_matching_paren(from_tokens, i)
+            cond_tokens = from_tokens[i:close + 1]
+            i = close + 1
+
+        items.append(_FromJoinItem(
+            join_tokens=join_tokens,
+            join_kind=join_kind,
+            target_tokens=target_tokens,
+            target_kind=target_kind,
+            target_name=target_name,
+            is_dotted=is_dotted,
+            alias_tokens=alias_tokens,
+            alias=alias,
+            cond_kind=cond_kind,
+            cond_tokens=cond_tokens,
+        ))
+
+    return items if items else None
+
+
+def _rebuild_from_joins(items: list[_FromJoinItem]) -> list[_Tok]:
+    out: list[_Tok] = []
+    for item in items:
+        out.extend(item.join_tokens)
+        out.extend(item.target_tokens)
+        out.extend(item.alias_tokens)
+        if item.cond_kind == "on":
+            out.append(_Tok("WORD", "on"))
+            out.extend(item.cond_tokens)
+        elif item.cond_kind == "using":
+            out.append(_Tok("WORD", "using"))
+            out.extend(item.cond_tokens)
+    return out
+
+
+def _cte_name_used_in_tokens(tokens: list[_Tok], cte_name: str) -> bool:
+    """True when `cte_name` appears as an identifier anywhere in `tokens`."""
+    for idx, tok in enumerate(tokens):
+        if tok != _Tok("WORD", cte_name):
+            continue
+        if idx > 0 and tokens[idx - 1] in (_Tok("OP", "."), _Tok("WORD", "as")):
+            continue
+        if idx + 1 < len(tokens) and tokens[idx + 1] == _Tok("OP", "("):
+            continue
+        return True
+    return False
+
+
+def _flatten_joined_source_select(
+    inner_tokens: list[_Tok],
+    outer_tokens: list[_Tok],
+    *,
+    source_name: str | None = None,
+    subquery_item_index: int | None = None,
+    explicit_col_names: list[str] | None = None,
+    allow_derived_inline: bool = False,
+) -> list[_Tok] | None:
+    """Flatten or inline a single-use CTE or derived subquery inside a FROM/JOIN.
+
+    Handles:
+    - Simple non-aggregated single-table CTE/subquery joined with other tables
+      (`FROM cte JOIN other`, `LEFT JOIN`, `INNER JOIN`, `RIGHT JOIN`,
+      `CROSS JOIN`, comma joins `FROM cte, other`): substitutes the underlying
+      table into the join position, qualifies column references cleanly, and
+      merges any inner WHERE predicate into outer WHERE (or into the JOIN's ON
+      clause when the CTE is on the right side of a LEFT JOIN).
+    - Non-flattenable single-use CTEs (e.g. with GROUP BY, DISTINCT, LIMIT, or
+      window functions) when `allow_derived_inline=True`: inlines the CTE body
+      as a parenthesized derived subquery at its single FROM/JOIN site so
+      `WITH cte AS (...) SELECT ... FROM other JOIN cte` matches
+      `SELECT ... FROM other JOIN (SELECT ...) cte`.
+    """
+    outer = _parse_simple_select(outer_tokens)
+    if outer is None:
+        return None
+    items = _parse_from_joins(outer["from"])
+    if items is None:
+        return None
+
+    target_idx: int | None = None
+    if source_name is not None:
+        if _table_referenced_elsewhere(outer_tokens, source_name):
+            return None
+        matches = [
+            idx
+            for idx, it in enumerate(items)
+            if it.target_kind == "table" and not it.is_dotted and it.target_name == source_name
+        ]
+        if len(matches) != 1:
+            return None
+        target_idx = matches[0]
+    elif subquery_item_index is not None:
+        if not (0 <= subquery_item_index < len(items)):
+            return None
+        if items[subquery_item_index].target_kind != "subquery":
+            return None
+        target_idx = subquery_item_index
+    else:
+        return None
+
+    target_item = items[target_idx]
+
+    # Try Subcase 1: clause-merge a simple non-aggregated single-table CTE/subquery.
+    inner = _parse_simple_select(inner_tokens)
+    if inner is not None:
+        inner_is_simple = (
+            not inner["distinct"]
+            and not inner["group"]
+            and not inner["having"]
+            and not inner["order"]
+            and not inner["limit"]
+            and not inner["offset"]
+            and not _has_agg_or_window(inner["select"])
+        )
+        inner_from = _parse_single_from_source(inner["from"]) if inner_is_simple else None
+        if inner_is_simple and inner_from is not None and inner_from[0] == "table":
+            inner_leaf = inner_from[1]
+            inner_alias = inner_from[2]
+
+            # Build qualified inner projection map and qualified inner WHERE.
+            raw_inner_is_star, _, _ = _extract_projection_map(
+                inner["select"], explicit_col_names
+            )
+            inner_sel_items = _split_top_level(inner["select"], _Tok("OP", ","))
+            qualified_inner_sel: list[_Tok] = []
+            for p_idx, p_item in enumerate(inner_sel_items):
+                if p_idx > 0:
+                    qualified_inner_sel.append(_Tok("OP", ","))
+                p_expr, p_al = _split_projection_alias(p_item)
+                q_expr = _qualify_single_table_expr(p_expr, inner_leaf, inner_alias)
+                qualified_inner_sel.extend(q_expr)
+                if p_al:
+                    qualified_inner_sel.extend([_Tok("WORD", "as"), _Tok("WORD", p_al)])
+            inner_is_star, inner_col_map, _ = _extract_projection_map(
+                qualified_inner_sel, explicit_col_names
+            )
+            if raw_inner_is_star:
+                inner_is_star = True
+            qualified_inner_where = (
+                _qualify_single_table_expr(inner["where"], inner_leaf, inner_alias)
+                if inner["where"]
+                else []
+            )
+
+            outer_is_star, _, _ = _extract_projection_map(outer["select"])
+            natural_unsafe = target_item.join_kind.startswith("natural") and not inner_is_star
+            star_unsafe = outer_is_star and len(items) > 1 and not inner_is_star
+            using_unsafe = False
+            for it in items:
+                if it.cond_kind == "using":
+                    for utok in it.cond_tokens:
+                        if utok.kind == "WORD" and utok.val in inner_col_map:
+                            expected_ref = [_Tok("WORD", inner_leaf), _Tok("OP", "."), utok]
+                            if inner_col_map[utok.val] != expected_ref:
+                                using_unsafe = True
+                                break
+                if using_unsafe:
+                    break
+
+            has_later_right_or_full = any(
+                it.join_kind in ("right join", "full join")
+                for it in items[target_idx + 1:]
+            )
+            where_dest: str | None = "none"
+            if qualified_inner_where:
+                if target_item.join_kind == "left join":
+                    if target_item.cond_kind == "on" and not has_later_right_or_full:
+                        where_dest = "on"
+                    else:
+                        where_dest = None
+                elif target_item.join_kind == "full join" or has_later_right_or_full:
+                    where_dest = None
+                else:
+                    where_dest = "where"
+
+            if not natural_unsafe and not star_unsafe and not using_unsafe and where_dest is not None:
+                source_names: set[str] = set()
+                if source_name is not None:
+                    source_names.add(source_name)
+                if target_item.alias:
+                    source_names.add(target_item.alias)
+
+                outer_select_items = _split_top_level(outer["select"], _Tok("OP", ","))
+                outer_aliases: set[str] = set()
+                for item in outer_select_items:
+                    _, al = _split_projection_alias(item)
+                    if al:
+                        outer_aliases.add(al)
+
+                sub_ok = True
+                if outer_is_star:
+                    new_sel = list(outer["select"])
+                else:
+                    new_sel = []
+                    for s_idx, s_item in enumerate(outer_select_items):
+                        if s_idx > 0:
+                            new_sel.append(_Tok("OP", ","))
+                        s_expr, s_al = _split_projection_alias(s_item)
+                        sub_expr = _substitute_source_refs(
+                            s_expr,
+                            source_names,
+                            inner_col_map,
+                            inner_is_star,
+                            qualify_star_table=inner_leaf,
+                        )
+                        if sub_expr is None:
+                            sub_ok = False
+                            break
+                        new_sel.extend(sub_expr)
+                        if s_al:
+                            new_sel.extend([_Tok("WORD", "as"), _Tok("WORD", s_al)])
+
+                new_items: list[_FromJoinItem] = []
+                if sub_ok:
+                    for idx, it in enumerate(items):
+                        new_cond = list(it.cond_tokens)
+                        if it.cond_kind == "on":
+                            sub_cond = _substitute_source_refs(
+                                it.cond_tokens,
+                                source_names,
+                                inner_col_map,
+                                inner_is_star,
+                                qualify_star_table=inner_leaf,
+                            )
+                            if sub_cond is None:
+                                sub_ok = False
+                                break
+                            new_cond = sub_cond
+                        if idx == target_idx:
+                            if where_dest == "on":
+                                new_cond = [
+                                    _Tok("OP", "("), *new_cond, _Tok("OP", ")"),
+                                    _Tok("WORD", "and"),
+                                    _Tok("OP", "("), *qualified_inner_where, _Tok("OP", ")"),
+                                ]
+                            new_items.append(_FromJoinItem(
+                                join_tokens=list(it.join_tokens),
+                                join_kind=it.join_kind,
+                                target_tokens=[_Tok("WORD", inner_leaf)],
+                                target_kind="table",
+                                target_name=inner_leaf,
+                                is_dotted=False,
+                                alias_tokens=[],
+                                alias=None,
+                                cond_kind=it.cond_kind,
+                                cond_tokens=new_cond,
+                            ))
+                        else:
+                            new_items.append(_FromJoinItem(
+                                join_tokens=list(it.join_tokens),
+                                join_kind=it.join_kind,
+                                target_tokens=list(it.target_tokens),
+                                target_kind=it.target_kind,
+                                target_name=it.target_name,
+                                is_dotted=it.is_dotted,
+                                alias_tokens=list(it.alias_tokens),
+                                alias=it.alias,
+                                cond_kind=it.cond_kind,
+                                cond_tokens=new_cond,
+                            ))
+
+                new_where: list[_Tok] = []
+                if sub_ok:
+                    if outer["where"]:
+                        sub_where = _substitute_source_refs(
+                            outer["where"],
+                            source_names,
+                            inner_col_map,
+                            inner_is_star,
+                            qualify_star_table=inner_leaf,
+                        )
+                        if sub_where is None:
+                            sub_ok = False
+                        elif where_dest == "where":
+                            new_where = [
+                                _Tok("OP", "("), *qualified_inner_where, _Tok("OP", ")"),
+                                _Tok("WORD", "and"),
+                                _Tok("OP", "("), *sub_where, _Tok("OP", ")"),
+                            ]
+                        else:
+                            new_where = sub_where
+                    elif where_dest == "where":
+                        new_where = qualified_inner_where
+
+                new_group: list[_Tok] = []
+                if sub_ok and outer["group"]:
+                    sub_group = _substitute_source_refs(
+                        outer["group"],
+                        source_names,
+                        inner_col_map,
+                        inner_is_star,
+                        outer_aliases=outer_aliases,
+                        qualify_star_table=inner_leaf,
+                    )
+                    if sub_group is None:
+                        sub_ok = False
+                    else:
+                        new_group = sub_group
+
+                new_having: list[_Tok] = []
+                if sub_ok and outer["having"]:
+                    sub_having = _substitute_source_refs(
+                        outer["having"],
+                        source_names,
+                        inner_col_map,
+                        inner_is_star,
+                        outer_aliases=outer_aliases,
+                        qualify_star_table=inner_leaf,
+                    )
+                    if sub_having is None:
+                        sub_ok = False
+                    else:
+                        new_having = sub_having
+
+                new_order: list[_Tok] = []
+                if sub_ok and outer["order"]:
+                    sub_order = _substitute_source_refs(
+                        outer["order"],
+                        source_names,
+                        inner_col_map,
+                        inner_is_star,
+                        outer_aliases=outer_aliases,
+                        qualify_star_table=inner_leaf,
+                    )
+                    if sub_order is None:
+                        sub_ok = False
+                    else:
+                        new_order = sub_order
+
+                if sub_ok:
+                    merged = {
+                        "distinct": list(outer["distinct"]),
+                        "select": new_sel,
+                        "from": _rebuild_from_joins(new_items),
+                        "where": new_where,
+                        "group": new_group,
+                        "having": new_having,
+                        "order": new_order,
+                        "limit": list(outer["limit"]),
+                        "offset": list(outer["offset"]),
+                    }
+                    return _rebuild_select_clauses(merged)
+
+    # Subcase 2: inline non-flattenable single-use CTE as a parenthesized derived
+    # subquery at its single FROM/JOIN site.
+    if (
+        allow_derived_inline
+        and source_name is not None
+        and explicit_col_names is None
+        and inner_tokens
+        and inner_tokens[0] in (_Tok("WORD", "select"), _Tok("WORD", "with"))
+    ):
+        inlined_items = list(items)
+        alias_toks = (
+            list(target_item.alias_tokens)
+            if target_item.alias
+            else [_Tok("WORD", "as"), _Tok("WORD", source_name)]
+        )
+        inlined_items[target_idx] = _FromJoinItem(
+            join_tokens=list(target_item.join_tokens),
+            join_kind=target_item.join_kind,
+            target_tokens=[_Tok("OP", "("), *inner_tokens, _Tok("OP", ")")],
+            target_kind="subquery",
+            target_name=None,
+            is_dotted=False,
+            alias_tokens=alias_toks,
+            alias=target_item.alias or source_name,
+            cond_kind=target_item.cond_kind,
+            cond_tokens=list(target_item.cond_tokens),
+        )
+        merged = dict(outer)
+        merged["from"] = _rebuild_from_joins(inlined_items)
+        return _rebuild_select_clauses(merged)
+
+    return None
 
 
 def _rebuild_select_clauses(clauses: dict[str, list[_Tok]]) -> list[_Tok]:
@@ -1304,18 +1973,36 @@ def _normalize_select_tokens(
 
         main_toks = toks[i:]
         if not is_recursive and parsed_ctes and main_toks and main_toks[0] == _Tok("WORD", "select"):
-            while parsed_ctes:
-                last_name, last_cols, _last_col_list, last_body = parsed_ctes[-1]
-                flattened = _flatten_single_source_select(
-                    last_body,
-                    main_toks,
-                    source_name=last_name,
-                    explicit_col_names=last_cols,
-                )
-                if flattened is None:
-                    break
-                parsed_ctes.pop()
-                main_toks = flattened
+            changed = True
+            while changed and parsed_ctes:
+                changed = False
+                for cte_idx in range(len(parsed_ctes) - 1, -1, -1):
+                    cte_name, cte_cols, _cte_col_list, cte_body = parsed_ctes[cte_idx]
+                    # Do not inline a CTE still referenced by a subsequent CTE.
+                    if any(
+                        _cte_name_used_in_tokens(later_body, cte_name)
+                        for _, _, _, later_body in parsed_ctes[cte_idx + 1:]
+                    ):
+                        continue
+                    flattened = _flatten_single_source_select(
+                        cte_body,
+                        main_toks,
+                        source_name=cte_name,
+                        explicit_col_names=cte_cols,
+                    )
+                    if flattened is None:
+                        flattened = _flatten_joined_source_select(
+                            cte_body,
+                            main_toks,
+                            source_name=cte_name,
+                            explicit_col_names=cte_cols,
+                            allow_derived_inline=True,
+                        )
+                    if flattened is not None:
+                        parsed_ctes.pop(cte_idx)
+                        main_toks = flattened
+                        changed = True
+                        break
 
         if parsed_ctes:
             cte_prefix.append(_Tok("WORD", "with"))
@@ -1340,21 +2027,40 @@ def _normalize_select_tokens(
     if not toks or toks[0] != _Tok("WORD", "select"):
         return _finish(cte_prefix + toks)
 
-    # 1b. Flatten simple single-table derived-table wrappers `SELECT ... FROM (SELECT ...) sub`.
+    # 1b. Flatten simple derived-table wrappers in single-source or joined FROM clauses.
     for _ in range(8):
         parsed_outer = _parse_simple_select(toks)
         if parsed_outer is None:
             break
         src = _parse_single_from_source(parsed_outer["from"])
-        if src is None or src[0] != "subquery":
-            break
-        inner_sub = src[1]
-        if not inner_sub or inner_sub[0] != _Tok("WORD", "select"):
-            break
-        flattened = _flatten_single_source_select(inner_sub, toks)
-        if flattened is None:
-            break
-        toks = flattened
+        if src is not None and src[0] == "subquery":
+            inner_sub = src[1]
+            if inner_sub and inner_sub[0] == _Tok("WORD", "select"):
+                flattened = _flatten_single_source_select(inner_sub, toks)
+                if flattened is not None:
+                    toks = flattened
+                    continue
+        join_items = _parse_from_joins(parsed_outer["from"])
+        if join_items and len(join_items) >= 2:
+            flattened = None
+            for sub_idx, j_item in enumerate(join_items):
+                if j_item.target_kind != "subquery":
+                    continue
+                inner_sub = j_item.target_tokens[1:-1]
+                if not inner_sub or inner_sub[0] != _Tok("WORD", "select"):
+                    continue
+                flattened = _flatten_joined_source_select(
+                    inner_sub,
+                    toks,
+                    subquery_item_index=sub_idx,
+                    allow_derived_inline=False,
+                )
+                if flattened is not None:
+                    break
+            if flattened is not None:
+                toks = flattened
+                continue
+        break
 
     # 2. Recursively normalize parenthesized subqueries `(SELECT ...)` or `(WITH ...)`,
     # recording each derived subquery's output column alias slots by start token index.
@@ -1536,7 +2242,10 @@ def _normalize_select_tokens(
             and (toks[idx + 2].kind == "WORD" or toks[idx + 2] == _Tok("OP", "*"))
         ):
             prev_tok = rewritten[-1] if rewritten else None
-            is_table_ref = prev_tok in (_Tok("WORD", "from"), _Tok("WORD", "join"), _Tok("OP", "."))
+            is_table_ref = (
+                prev_tok == _Tok("OP", ".")
+                or (depth == 0 and prev_tok in (_Tok("WORD", "from"), _Tok("WORD", "join")))
+            )
             if not is_table_ref:
                 # Consume full dotted reference (e.g. proj.ds.orders.col) so
                 # schema qualifiers on column references are stripped cleanly.

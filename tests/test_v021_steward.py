@@ -600,3 +600,180 @@ def test_multi_domain_toolbar_and_card_data_domains_from_tags_and_schema_inferen
         assert "\u2014" not in text
         assert "\u2013" not in text
         assert not re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", text)
+
+
+# ---------------------------------------------------------------------------
+# 6. v0.2.1 polish regressions (Bug 3: precedence, single-CTE entity,
+#    untruncated multi-CTE summaries, clean exclusion grammar)
+# ---------------------------------------------------------------------------
+
+
+def test_steward_expr_preserves_add_sub_precedence_inside_mul_and_div():
+    sql_sum = (
+        "SELECT SUM((gross_amt_lcl - tax_amt_lcl) * fx_mult) AS net_rev_usd "
+        "FROM fin_ord_ln WHERE ord_stat_cd != 'VOID' AND is_test = 0"
+    )
+    c_sum = summarize_sql_contract(sql_sum)
+    assert "(gross_amt_lcl minus tax_amt_lcl) * fx_mult" in c_sum.metrics[0]
+    assert "gross_amt_lcl minus tax_amt_lcl * fx_mult" not in c_sum.metrics[0]
+    assert "(gross_amt_lcl minus tax_amt_lcl) * fx_mult" in c_sum.summary
+    assert "gross_amt_lcl minus tax_amt_lcl * fx_mult" not in c_sum.summary
+
+    sql_bare = "SELECT (gross_amt_lcl - tax_amt_lcl) * fx_mult AS net_line_usd FROM fin_ord_ln"
+    c_bare = summarize_sql_contract(sql_bare)
+    assert "(gross_amt_lcl minus tax_amt_lcl) * fx_mult" in c_bare.metrics[0]
+    assert "gross_amt_lcl minus tax_amt_lcl * fx_mult" not in c_bare.metrics[0]
+
+    sql_div = "SELECT (gross_amt_lcl - tax_amt_lcl) / (list_amt_lcl + fee_amt_lcl) AS net_ratio FROM fin_ord_ln"
+    c_div = summarize_sql_contract(sql_div)
+    assert "(gross_amt_lcl minus tax_amt_lcl)" in c_div.metrics[0]
+    assert "(list_amt_lcl plus fee_amt_lcl)" in c_div.metrics[0]
+
+
+def test_steward_single_cte_surfaces_inner_grouping_entity_instead_of_rows():
+    sql_q32 = """
+    WITH per_cust AS (
+      SELECT cust_acct_id, COUNT(*) AS order_cnt
+      FROM fin_ord_hdr
+      WHERE ord_stat_cd != 'VOID'
+      GROUP BY cust_acct_id
+      HAVING COUNT(*) >= 3
+    )
+    SELECT COUNT(*) AS loyal_customers FROM per_cust
+    """
+    c = summarize_sql_contract(sql_q32)
+    assert "cust_acct_id" in c.metrics[0]
+    assert "Count of unique cust_acct_id" in c.metrics[0]
+    assert "Count of rows" not in c.metrics[0]
+    assert "Count of rows" not in c.summary
+    assert "cust_acct_id" in c.summary
+
+    # Positional GROUP BY 1 resolves to the 1st SELECT column instead of literal "1"
+    sql_pos = """
+    WITH per_cust AS (
+      SELECT cust_acct_id, COUNT(*) AS order_cnt
+      FROM fin_ord_hdr
+      GROUP BY 1
+      HAVING COUNT(*) >= 3
+    )
+    SELECT COUNT(*) AS loyal_customers FROM per_cust
+    """
+    c_pos = summarize_sql_contract(sql_pos)
+    assert "Count of unique cust_acct_id" in c_pos.metrics[0]
+    assert "unique 1" not in c_pos.metrics[0]
+
+    # SELECT DISTINCT CTE also surfaces the distinct entity column
+    sql_distinct = """
+    WITH active_cust AS (
+      SELECT DISTINCT cust_acct_id
+      FROM fin_ord_hdr
+      WHERE ord_stat_cd = 'COMPLETE'
+    )
+    SELECT COUNT(*) AS active_customers FROM active_cust
+    """
+    c_dist = summarize_sql_contract(sql_distinct)
+    assert "Count of unique cust_acct_id" in c_dist.metrics[0]
+
+
+def test_steward_multi_cte_summary_and_steps_are_not_truncated(tmp_path: pathlib.Path):
+    sql_q18 = """
+    WITH line_net AS (
+      SELECT l.ord_id, l.cust_acct_id, l.prod_id,
+             SUM((l.gross_amt_lcl - l.tax_amt_lcl) * fx.fx_mult) AS net_sales_usd
+      FROM fin_ord_ln l
+      JOIN fin_fx_rt fx ON l.ccy_cd = fx.ccy_cd
+      JOIN dim_prod p ON l.prod_id = p.prod_id
+      WHERE l.ord_stat_cd != 'VOID' AND l.is_test = 0
+      GROUP BY l.ord_id, l.cust_acct_id, l.prod_id
+    ),
+    refund_agg AS (
+      SELECT r.ord_id, SUM(r.refund_amt_usd) AS refund_usd
+      FROM fin_refunds r
+      WHERE r.refund_stat_cd = 'POSTED'
+      GROUP BY r.ord_id
+    )
+    SELECT c.region_cd, c.tier_cd,
+           SUM(n.net_sales_usd) AS gross_net_usd,
+           SUM(COALESCE(rf.refund_usd, 0)) AS total_refund_usd,
+           SUM(n.net_sales_usd - COALESCE(rf.refund_usd, 0)) AS final_net_usd,
+           COUNT(DISTINCT n.ord_id) AS order_cnt
+    FROM line_net n
+    LEFT JOIN refund_agg rf ON n.ord_id = rf.ord_id
+    JOIN dim_cust c ON n.cust_acct_id = c.cust_acct_id
+    JOIN dim_geo g ON c.geo_id = g.geo_id
+    WHERE c.is_internal = 0 AND g.country_cd != 'XX'
+    GROUP BY c.region_cd, c.tier_cd
+    """
+    c = summarize_sql_contract(sql_q18)
+
+    # All 4 metrics, all 6 real source tables, and complete multi-CTE formula preserved (zero truncation)
+    assert len(c.metrics) == 4
+    assert len(c.sources) == 6
+    assert "(+" not in c.summary
+    for expected in (
+        "gross_net_usd",
+        "total_refund_usd",
+        "final_net_usd",
+        "order_cnt",
+        "(gross_amt_lcl minus tax_amt_lcl) * fx_mult",
+        "fin_ord_ln",
+        "fin_fx_rt",
+        "dim_prod",
+        "fin_refunds",
+        "dim_cust",
+        "dim_geo",
+        "region_cd",
+        "tier_cd",
+    ):
+        assert expected in c.summary, f"missing {expected!r} in multi-CTE summary"
+
+    steps_blob = " ".join(c.cte_steps)
+    assert "line_net" in steps_blob
+    assert "refund_agg" in steps_blob
+    assert "(gross_amt_lcl minus tax_amt_lcl) * fx_mult" in steps_blob
+    assert "(+" not in steps_blob
+
+    out = render_steward_review_html(
+        [{"id": "q18", "question": "Regional net sales after refunds?", "gold_sql": sql_q18}],
+        tmp_path / "q18.html",
+    )
+    contract_html = _contract_section_html(out.read_text(encoding="utf-8"))
+    assert "final_net_usd" in contract_html
+    assert "order_cnt" in contract_html
+    assert "(gross_amt_lcl minus tax_amt_lcl) * fx_mult" in contract_html
+    assert "(+" not in contract_html
+
+
+def test_steward_summary_and_html_never_use_with_excludes_grammar(tmp_path: pathlib.Path):
+    queries = [
+        (
+            "e1",
+            "Net revenue?",
+            "SELECT SUM((gross_amt_lcl - tax_amt_lcl) * fx_mult) AS net_rev "
+            "FROM fin_ord_ln WHERE ord_stat_cd != 'VOID' AND is_test = 0 AND deleted_at IS NULL",
+        ),
+        (
+            "e2",
+            "Loyal customers?",
+            "WITH per_cust AS ("
+            "  SELECT cust_acct_id, COUNT(*) AS n FROM fin_ord_hdr "
+            "  WHERE ord_stat_cd != 'VOID' AND is_internal = 0 GROUP BY cust_acct_id"
+            ") SELECT COUNT(*) AS cnt FROM per_cust",
+        ),
+    ]
+    for qid, qtext, sql in queries:
+        c = summarize_sql_contract(sql, question=qtext)
+        assert "with excludes" not in c.summary.lower(), c.summary
+        assert "excluding " in c.summary.lower(), c.summary
+        for step in c.cte_steps:
+            assert "with excludes" not in step.lower(), step
+        # Backward compatibility: contract.exclusions retains "excludes ..." items
+        assert any(e.lower().startswith("excludes ") for e in c.exclusions)
+
+    out = render_steward_review_html(
+        [{"id": qid, "question": qtext, "gold_sql": sql} for qid, qtext, sql in queries],
+        tmp_path / "grammar.html",
+    )
+    html_text = out.read_text(encoding="utf-8")
+    assert "with excludes" not in html_text.lower()
+    assert "excluding " in html_text.lower()

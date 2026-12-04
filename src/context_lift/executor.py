@@ -17,6 +17,7 @@ row, timeout, and result-byte ceilings.
 """
 from __future__ import annotations
 
+import contextlib
 import pathlib
 import re
 import sqlite3
@@ -1393,14 +1394,46 @@ class SQLiteExecutor:
             con.close()
 
 
-# Process-wide refcount of file-backed DuckDB databases whose shared
-# DatabaseInstance was already locked down by DuckDBExecutor:
-# (resolved_path, memory_limit) -> active base connection count.
-# DuckDB >= 2.0 shares one DatabaseInstance per file path in-process, so a
-# second concurrent connection to the same file sees lock_configuration=true
-# already active.
-_DUCKDB_SANDBOXED_LOCK = threading.Lock()
+# Process-wide refcount and per-file serialization for file-backed DuckDB
+# databases whose shared DatabaseInstance was already locked down by
+# DuckDBExecutor: (resolved_path, memory_limit) -> active base connection count.
+# DuckDB >= 2.0 shares one DatabaseInstance per file path in-process, so
+# concurrent opens/closes on the same file must serialize around sandbox setup,
+# verification, and refcount updates to avoid racing on disabled_filesystems
+# and lock_configuration.
+_DUCKDB_SANDBOXED_LOCK = threading.RLock()
 _DUCKDB_SANDBOXED_FILES: dict[tuple[str, str], int] = {}
+
+
+class _DuckDBPathLockEntry:
+    __slots__ = ("lock", "users")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.users = 0
+
+
+_DUCKDB_PATH_LOCKS: dict[str, _DuckDBPathLockEntry] = {}
+
+
+@contextlib.contextmanager
+def _duckdb_path_guard(resolved_path: str) -> Iterator[None]:
+    """Serialize open/sandbox-init/close for a single resolved DuckDB file."""
+    with _DUCKDB_SANDBOXED_LOCK:
+        entry = _DUCKDB_PATH_LOCKS.get(resolved_path)
+        if entry is None:
+            entry = _DuckDBPathLockEntry()
+            _DUCKDB_PATH_LOCKS[resolved_path] = entry
+        entry.users += 1
+    entry.lock.acquire()
+    try:
+        yield
+    finally:
+        entry.lock.release()
+        with _DUCKDB_SANDBOXED_LOCK:
+            entry.users -= 1
+            if entry.users <= 0 and _DUCKDB_PATH_LOCKS.get(resolved_path) is entry:
+                _DUCKDB_PATH_LOCKS.pop(resolved_path, None)
 
 _DUCKDB_EVICT_ERROR_TYPES = frozenset({
     "ConnectionException",
@@ -1478,28 +1511,91 @@ class DuckDBExecutor:
             self._local.base = None
         except Exception:  # noqa: BLE001
             pass
-        for con in conns:
-            try:
-                con.close()
-            except Exception:  # noqa: BLE001
-                pass
-        if base is not None:
-            try:
-                base.close()
-            except Exception:  # noqa: BLE001
-                pass
+
+        def _close_handles() -> None:
+            for con in conns:
+                try:
+                    con.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if base is not None:
+                try:
+                    base.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
         if sandbox_key is not None:
-            with _DUCKDB_SANDBOXED_LOCK:
-                remaining = _DUCKDB_SANDBOXED_FILES.get(sandbox_key, 0) - 1
-                if remaining <= 0:
-                    _DUCKDB_SANDBOXED_FILES.pop(sandbox_key, None)
-                else:
-                    _DUCKDB_SANDBOXED_FILES[sandbox_key] = remaining
+            with _duckdb_path_guard(sandbox_key[0]):
+                _close_handles()
+                with _DUCKDB_SANDBOXED_LOCK:
+                    remaining = _DUCKDB_SANDBOXED_FILES.get(sandbox_key, 0) - 1
+                    if remaining <= 0:
+                        _DUCKDB_SANDBOXED_FILES.pop(sandbox_key, None)
+                    else:
+                        _DUCKDB_SANDBOXED_FILES[sandbox_key] = remaining
+        else:
+            _close_handles()
 
     def _sandbox_file_key(self) -> tuple[str, str] | None:
         if not self.enforce_read_only or str(self.database) == ":memory:":
             return None
         return (str(pathlib.Path(self.database).resolve()), self.memory_limit)
+
+    @staticmethod
+    def _verify_sandbox_state(con: Any, *, require_read_only: bool) -> bool:
+        """Verify live DuckDB engine settings prove the sandbox is locked down."""
+        try:
+            row = con.execute(
+                "SELECT current_setting('lock_configuration'), "
+                "current_setting('enable_external_access'), "
+                "current_setting('autoinstall_known_extensions'), "
+                "current_setting('autoload_known_extensions'), "
+                "current_setting('allow_community_extensions'), "
+                "current_setting('access_mode'), "
+                "current_setting('disabled_filesystems')"
+            ).fetchone()
+        except Exception:  # noqa: BLE001 - fail closed
+            return False
+        if not row or len(row) != 7:
+            return False
+        (
+            locked,
+            external,
+            autoinstall,
+            autoload,
+            community,
+            access_mode,
+            disabled_fs,
+        ) = row
+
+        def _is_true(v: Any) -> bool:
+            return v is True or str(v).lower() == "true"
+
+        def _is_false(v: Any) -> bool:
+            return v is False or str(v).lower() == "false"
+
+        if not (
+            _is_true(locked)
+            and _is_false(external)
+            and _is_false(autoinstall)
+            and _is_false(autoload)
+            and _is_false(community)
+        ):
+            return False
+        if require_read_only and str(access_mode).lower() != "read_only":
+            return False
+        if "localfilesystem" in str(disabled_fs or "").lower():
+            return True
+        # DuckDB >= 2.0 treats disabled_filesystems as a write-only setting and
+        # returns '' from current_setting('disabled_filesystems'). Probe with a
+        # harmless nonexistent glob pattern; DuckDB rejects it immediately with
+        # PermissionException naming LocalFileSystem before touching disk.
+        try:
+            con.execute("SELECT * FROM glob('__contextlift_sandbox_probe__')").fetchall()
+            return False
+        except Exception as probe_exc:  # noqa: BLE001
+            probe_msg = str(probe_exc).lower()
+            return "localfilesystem" in probe_msg and "disabled" in probe_msg
 
     @staticmethod
     def _verify_existing_sandbox(
@@ -1508,35 +1604,16 @@ class DuckDBExecutor:
         """Return True only when this process already locked this exact file DB."""
         if key is None:
             return False
-        if "configuration has been locked" not in str(exc).lower():
+        msg = str(exc).lower()
+        is_locked_err = "configuration has been locked" in msg or (
+            "localfilesystem" in msg and "disabled" in msg
+        )
+        if not is_locked_err:
             return False
         with _DUCKDB_SANDBOXED_LOCK:
             if _DUCKDB_SANDBOXED_FILES.get(key, 0) <= 0:
                 return False
-        try:
-            row = con.execute(
-                "SELECT current_setting('lock_configuration'), "
-                "current_setting('enable_external_access'), "
-                "current_setting('autoinstall_known_extensions'), "
-                "current_setting('autoload_known_extensions'), "
-                "current_setting('allow_community_extensions')"
-            ).fetchone()
-        except Exception:  # noqa: BLE001 - fail closed
-            return False
-        if not row or len(row) != 5:
-            return False
-        locked, external, autoinstall, autoload, community = row
-        def _is_true(v: Any) -> bool:
-            return v is True or str(v).lower() == "true"
-        def _is_false(v: Any) -> bool:
-            return v is False or str(v).lower() == "false"
-        return (
-            _is_true(locked)
-            and _is_false(external)
-            and _is_false(autoinstall)
-            and _is_false(autoload)
-            and _is_false(community)
-        )
+        return DuckDBExecutor._verify_sandbox_state(con, require_read_only=True)
 
     def _open_raw_connection(self) -> tuple[Any, tuple[str, str] | None]:
         try:
@@ -1562,9 +1639,9 @@ class DuckDBExecutor:
             # `duckdb.connect(path, read_only=True)` (such as schema inspection
             # helpers in the same process) if the first handle supplied a custom
             # boot `config` dict. Opening read-only and immediately applying all
-            # sandbox SET statements before any user query keeps the identical
-            # fail-closed lockdown while staying compatible with concurrent
-            # read-only handles to the same file.
+            # sandbox SET statements under a per-file guard keeps fail-closed
+            # lockdown airtight while serializing concurrent opens and closes on
+            # the same file.
             if is_memory:
                 config = {
                     "enable_external_access": "false",
@@ -1578,32 +1655,71 @@ class DuckDBExecutor:
                     "SET disabled_filesystems = 'LocalFileSystem'",
                     "SET lock_configuration = true",
                 )
-            else:
+                try:
+                    for stmt in sandbox_stmts:
+                        con.execute(stmt)
+                    if not self._verify_sandbox_state(con, require_read_only=False):
+                        raise RuntimeError("sandbox verification failed")
+                except Exception as exc:
+                    try:
+                        con.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise RuntimeError(
+                        f"DuckDB sandbox initialization failed (fail-closed): "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                return con, None
+
+            assert key is not None
+            sandbox_stmts = (
+                f"SET memory_limit = '{mem_limit}'",
+                "SET autoinstall_known_extensions = false",
+                "SET autoload_known_extensions = false",
+                "SET allow_community_extensions = false",
+                "SET enable_external_access = false",
+                "SET disabled_filesystems = 'LocalFileSystem'",
+                "SET lock_configuration = true",
+            )
+            with _duckdb_path_guard(key[0]):
+                with _DUCKDB_SANDBOXED_LOCK:
+                    already_registered = _DUCKDB_SANDBOXED_FILES.get(key, 0) > 0
                 con = duckdb.connect(db_str, read_only=True)
-                sandbox_stmts = (
-                    f"SET memory_limit = '{mem_limit}'",
-                    "SET autoinstall_known_extensions = false",
-                    "SET autoload_known_extensions = false",
-                    "SET allow_community_extensions = false",
-                    "SET enable_external_access = false",
-                    "SET disabled_filesystems = 'LocalFileSystem'",
-                    "SET lock_configuration = true",
-                )
-            try:
-                for stmt in sandbox_stmts:
-                    con.execute(stmt)
-            except Exception as exc:
-                if self._verify_existing_sandbox(con, exc, key):
+                if already_registered and self._verify_sandbox_state(
+                    con, require_read_only=True
+                ):
+                    with _DUCKDB_SANDBOXED_LOCK:
+                        _DUCKDB_SANDBOXED_FILES[key] = (
+                            _DUCKDB_SANDBOXED_FILES.get(key, 0) + 1
+                        )
                     return con, key
                 try:
-                    con.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                raise RuntimeError(
-                    f"DuckDB sandbox initialization failed (fail-closed): "
-                    f"{type(exc).__name__}: {exc}"
-                ) from exc
-            return con, key
+                    for stmt in sandbox_stmts:
+                        con.execute(stmt)
+                    if not self._verify_sandbox_state(con, require_read_only=True):
+                        raise RuntimeError("sandbox verification failed")
+                except Exception as exc:
+                    if already_registered and self._verify_existing_sandbox(
+                        con, exc, key
+                    ):
+                        with _DUCKDB_SANDBOXED_LOCK:
+                            _DUCKDB_SANDBOXED_FILES[key] = (
+                                _DUCKDB_SANDBOXED_FILES.get(key, 0) + 1
+                            )
+                        return con, key
+                    try:
+                        con.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise RuntimeError(
+                        f"DuckDB sandbox initialization failed (fail-closed): "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                with _DUCKDB_SANDBOXED_LOCK:
+                    _DUCKDB_SANDBOXED_FILES[key] = (
+                        _DUCKDB_SANDBOXED_FILES.get(key, 0) + 1
+                    )
+                return con, key
         con = duckdb.connect(
             db_str,
             read_only=False,
@@ -1616,11 +1732,6 @@ class DuckDBExecutor:
             if self._base_con is not None:
                 return self._base_con
             con, key = self._open_raw_connection()
-            if key is not None:
-                with _DUCKDB_SANDBOXED_LOCK:
-                    _DUCKDB_SANDBOXED_FILES[key] = (
-                        _DUCKDB_SANDBOXED_FILES.get(key, 0) + 1
-                    )
             self._base_con = con
             self._sandbox_key = key
             return con
@@ -1642,27 +1753,39 @@ class DuckDBExecutor:
 
     def _get_thread_connection(self) -> Any:
         """Return this thread's reusable sandboxed DuckDB cursor, opening on first use."""
-        base = self._ensure_base_connection()
-        con = getattr(self._local, "con", None)
-        if con is not None and getattr(self._local, "base", None) is base:
+        for _ in range(2):
+            base = self._ensure_base_connection()
+            con = getattr(self._local, "con", None)
+            if con is not None and getattr(self._local, "base", None) is base:
+                return con
+            cursor_fn = getattr(base, "cursor", None)
+            if callable(cursor_fn):
+                try:
+                    con = cursor_fn()
+                except Exception:  # noqa: BLE001 - primary connection broken; rebuild
+                    self.close()
+                    base = self._ensure_base_connection()
+                    cursor_fn = getattr(base, "cursor", None)
+                    con = cursor_fn() if callable(cursor_fn) else base
+            else:
+                con = base
+            orphan = False
+            with self._lock:
+                if con is not base:
+                    if self._base_con is base:
+                        self._thread_conns.add(con)
+                    else:
+                        orphan = True
+            if orphan:
+                try:
+                    con.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            self._local.con = con
+            self._local.base = base
             return con
-        cursor_fn = getattr(base, "cursor", None)
-        if callable(cursor_fn):
-            try:
-                con = cursor_fn()
-            except Exception:  # noqa: BLE001 - primary connection broken; rebuild
-                self.close()
-                base = self._ensure_base_connection()
-                cursor_fn = getattr(base, "cursor", None)
-                con = cursor_fn() if callable(cursor_fn) else base
-        else:
-            con = base
-        with self._lock:
-            if con is not base:
-                self._thread_conns.add(con)
-        self._local.con = con
-        self._local.base = base
-        return con
+        raise RuntimeError("DuckDBExecutor closed while acquiring thread connection")
 
     def _evict_thread_connection(self, con: Any) -> None:
         """Close and drop a thread-local connection after timeout or connection error."""
