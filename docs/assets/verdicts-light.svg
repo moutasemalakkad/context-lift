@@ -27,7 +27,7 @@
   <line class="zero" x1="443.7" y1="46" x2="443.7" y2="264"/>
   <g class="row" style="animation-delay:0.12s">
     <text class="title" x="12" y="90">Definitions written by people</text>
-    <text class="sub" x="12" y="110">BIRD, 3 databases · 39 questions</text>
+    <text class="sub" x="12" y="110">BIRD, 3 DBs (K=1) · 39 questions</text>
     <path class="ci" d="M568.1 94 L450.2 94" stroke="#1a7f37" pathLength="1" style="animation-delay:0.28s"/>
     <path class="ci" d="M568.1 94 L678.5 94" stroke="#1a7f37" pathLength="1" style="animation-delay:0.28s"/>
     <line class="cap" x1="450.2" y1="88.5" x2="450.2" y2="99.5" stroke="#1a7f37" style="animation-delay:0.46s"/>
@@ -53,7 +53,7 @@
   <line class="sep" x1="12" y1="196" x2="868" y2="196"/>
   <g class="row" style="animation-delay:0.88s">
     <text class="title" x="12" y="226">Perfect retrieval</text>
-    <text class="sub" x="12" y="246">vs. sending all 22 KB · 139 questions</text>
+    <text class="sub" x="12" y="246">Toxicology vs. all 22 KB · 139 questions</text>
     <path class="ci" d="M397.4 230 L352.2 230" stroke="#cf222e" pathLength="1" style="animation-delay:1.04s"/>
     <path class="ci" d="M397.4 230 L439.4 230" stroke="#cf222e" pathLength="1" style="animation-delay:1.04s"/>
     <line class="cap" x1="352.2" y1="224.5" x2="352.2" y2="235.5" stroke="#cf222e" style="animation-delay:1.22s"/>

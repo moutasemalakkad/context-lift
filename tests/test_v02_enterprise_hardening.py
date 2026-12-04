@@ -715,7 +715,7 @@ def test_round_workspace_populates_next_bundle_history_and_history_ignores_cwd(
         "--predictions-control", str(ctrl),
         "--predictions-treatment", str(treat),
         "--target-lift", "100",
-        "--yes", "--budget", "1",
+        "--yes", "--budget", "1", "--positive-control",
     ])
     capsys.readouterr()
     assert rc == 0
@@ -949,6 +949,7 @@ def test_lint_qualified_cols_db_enums_conflicts_and_round_gate(tmp_path, capsys)
         "round", "--db", str(db), "--spec", str(spec), "--golds", str(golds),
         "--predictions-control", str(ctrl), "--predictions-treatment", str(treat),
         "--target-lift", "100", "--yes", "--budget", "1", "--allow-lint-refusals",
+        "--positive-control",
     ])
     capsys.readouterr()
     assert waived_rc == 0

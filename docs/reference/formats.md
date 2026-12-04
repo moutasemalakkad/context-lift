@@ -42,7 +42,7 @@ spec/
 
 ### `vocabulary/*.yaml` and `relationships.yaml`
 
-- `vocabulary/*.yaml`: list of `{name, definition, synonyms: [...]}` mappings.
+- `vocabulary/*.yaml`: list of `{name, definition, also_called: [...]}` mappings.
 - `relationships.yaml`: list of `{relationship, left, right, on}` mappings (YAML 1.2 safe loading keeps unquoted `on:` as a string key).
 
 ## CSV schemas
@@ -117,13 +117,13 @@ Written by `round --attestation-out` (and `.contextlift/attestation.json` under 
 ```json
 {
   "schema_version": "1.0",
-  "contextlift_version": "0.3.0",
+  "contextlift_version": "0.3.1",
   "timestamp": "2026-12-03T12:00:00Z",
   "prev_attestation_sha256": null,
   "arms": { "control_arm_id": "...", "treatment_arm_id": "..." },
   "hashes": { "spec_sha256": "...", "golds_sha256": "...", "holdout_split_sha256": "..." },
   "runner": { "runner_id": "openai:gpt-4.1", "model": "openai:gpt-4.1" },
-  "warehouse": { "dialect": "duckdb", "db": "duckdb://warehouse.duckdb", "db_role": null },
+  "warehouse": { "dialect": "duckdb", "db": "duckdb://warehouse.duckdb", "db_role": null, "db_role_enforced": false },
   "metrics": { "verdict": "REAL GAIN", "safety": "SAFE", "holdout_n": 30, "lift_points": 20.0, "fixed": 6, "broke": 0 },
   "policy": { "enforced": true, "passed": true, "violations": [] },
   "seal_metadata": { "kind": "hmac-sha256-integrity-seal", "signer": "ci-bot", "ci_run_url": "..." },

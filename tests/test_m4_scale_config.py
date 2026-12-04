@@ -60,7 +60,8 @@ def test_atomic_write_text_and_json_enforce_mode_and_clean_up_on_error(tmp_path)
     target = tmp_path / "nested" / "secret.json"
     atomic_write_json(target, {"ok": True}, mode=0o600)
     assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
-    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
     # Verify failed replace cleans up temp files
     dir_target = tmp_path / "as_dir"
@@ -450,7 +451,11 @@ def test_apply_config_defaults_never_overrides_explicit_cli_flags():
         model="gemini-2.5-pro",
         command=None,
     )
-    apply_config_defaults(ns, cfg, explicit_keys={"db", "model"})
+    # Without trust_config=True, executable runner.command in contextlift.yaml is refused.
+    with pytest.raises(SystemExit, match="trust-config"):
+        apply_config_defaults(ns, cfg, explicit_keys={"db", "model"})
+
+    apply_config_defaults(ns, cfg, explicit_keys={"db", "model"}, trust_config=True)
     assert ns.db == "sqlite:///cli.db"          # CLI wins
     assert ns.model == "gemini-2.5-pro"         # CLI wins
     assert ns.budget == 10.0                    # filled from config
@@ -461,7 +466,7 @@ def test_apply_config_defaults_never_overrides_explicit_cli_flags():
 
     # Without explicit_keys, only None fields get filled
     ns2 = argparse.Namespace(db="sqlite:///cli.db", budget=None, reps=5)
-    apply_config_defaults(ns2, cfg)
+    apply_config_defaults(ns2, cfg, trust_config=True)
     assert ns2.db == "sqlite:///cli.db"
     assert ns2.reps == 5
     assert ns2.budget == 10.0

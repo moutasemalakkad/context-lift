@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Which context item to look at first, and why.
 
 A round gives one number for a whole arm. On a customer estate that number is

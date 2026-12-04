@@ -1,21 +1,29 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
   "name": "io.github.moutasemalakkad/contextlift",
-  "description": "Certified read-only business context MCP server backed by contextlift specs and cryptographic evaluation attestations.",
+  "description": "Certified read-only business context MCP server backed by contextlift specs and attestations.",
   "repository": {
     "url": "https://github.com/moutasemalakkad/context-lift",
     "source": "github"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "packages": [
     {
       "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
       "identifier": "contextlift",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "transport": {
         "type": "stdio"
       },
       "runtimeHint": "uvx",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--with",
+          "value": "pyyaml>=6"
+        }
+      ],
       "packageArguments": [
         {
           "type": "positional",
@@ -34,33 +42,15 @@
           "description": "Optional path to attestation.json verifying the served spec.",
           "isRequired": false
         }
+      ],
+      "environmentVariables": [
+        {
+          "name": "CONTEXTLIFT_SIGN_KEY",
+          "description": "HMAC-SHA256 verification key for signed attestation.json bundles.",
+          "isRequired": false,
+          "isSecret": true
+        }
       ]
-    }
-  ],
-  "tools": [
-    {
-      "name": "search_schema",
-      "description": "Search verified table and column descriptions in the certified spec."
-    },
-    {
-      "name": "get_metric",
-      "description": "Look up a governed business term or metric definition."
-    },
-    {
-      "name": "get_join_path",
-      "description": "Retrieve documented join keys and relationships involving a table."
-    },
-    {
-      "name": "list_rules",
-      "description": "List verified SQL generation and business-logic rules."
-    },
-    {
-      "name": "lookup_verified_example",
-      "description": "Find top-matching curated worked SQL examples (holdout-isolated)."
-    },
-    {
-      "name": "get_attestation_status",
-      "description": "Return SHA-256 verification, signature, and policy gate status for the served context."
     }
   ]
 }

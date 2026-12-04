@@ -31,11 +31,11 @@ inputs:
     required: false
     default: ""
   db-path:
-    description: "Optional database path or URI (SQLite, DuckDB, postgres://, snowflake://, databricks://, bq://)."
+    description: "Optional database path or URI (SQLite, DuckDB, postgresql://, snowflake://, databricks://, bq://)."
     required: false
     default: ""
   db-role:
-    description: "Optional read-only database role for row-level security enforcement."
+    description: "Optional read-only database role for row-level security enforcement (Postgres or Snowflake)."
     required: false
     default: ""
   golds-csv:
@@ -48,6 +48,22 @@ inputs:
     default: ""
   predictions-treatment:
     description: "Optional offline candidate predictions CSV for `contextlift round`."
+    required: false
+    default: ""
+  runner:
+    description: "Optional live runner backend for `contextlift round` (e.g. openai, anthropic, gemini, echo, or module:attr)."
+    required: false
+    default: ""
+  budget:
+    description: "Maximum spend budget in USD for `contextlift round`."
+    required: false
+    default: "1"
+  target-lift:
+    description: "Optional minimum resolvable lift threshold in percentage points for `contextlift round`."
+    required: false
+    default: ""
+  sign-key:
+    description: "Optional HMAC signing secret for `attestation.json` (prefer passing via repository secret)."
     required: false
     default: ""
   strict-report:
@@ -75,7 +91,7 @@ inputs:
     required: false
     default: "duckdb,yaml"
   version:
-    description: "Optional contextlift package version to install from PyPI (empty installs latest)."
+    description: "Optional contextlift PyPI version; defaults to the action tag version when pinned (e.g. @v0.3.1) or latest."
     required: false
     default: ""
   post-comment:
@@ -83,7 +99,7 @@ inputs:
     required: false
     default: "true"
   fail-on-refusal:
-    description: "Fail the workflow step when lint records hard refusals or round policy fails."
+    description: "Fail the workflow step when lint records hard refusals, gate flags answer-key defects, or round policy fails."
     required: false
     default: "true"
   github-token:
@@ -115,16 +131,21 @@ runs:
       env:
         CL_EXTRAS: ${{ inputs.extras }}
         CL_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
       run: |
         set -euo pipefail
         pkg="contextlift"
         if [ -n "$CL_EXTRAS" ]; then
           pkg="contextlift[$CL_EXTRAS]"
         fi
-        if [ -n "$CL_VERSION" ]; then
-          pkg="${pkg}==${CL_VERSION}"
+        resolved_ver="$CL_VERSION"
+        if [ -z "$resolved_ver" ] && [[ "$ACTION_REF" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+          resolved_ver="${BASH_REMATCH[1]}"
         fi
-        python3 -m pip install --quiet "$pkg"
+        if [ -n "$resolved_ver" ]; then
+          pkg="${pkg}==${resolved_ver}"
+        fi
+        python -m pip install --quiet "$pkg"
 
     - name: Run Context-Lift lint, gate, and evaluation
       id: run_ci
@@ -141,6 +162,10 @@ runs:
         GOLDS_CSV: ${{ inputs.golds-csv }}
         PRED_CTRL: ${{ inputs.predictions-control }}
         PRED_TREAT: ${{ inputs.predictions-treatment }}
+        RUNNER: ${{ inputs.runner }}
+        BUDGET: ${{ inputs.budget }}
+        TARGET_LIFT: ${{ inputs.target-lift }}
+        SIGN_KEY: ${{ inputs.sign-key }}
         STRICT_REPORT: ${{ inputs.strict-report }}
         TOLERATE_REPORT: ${{ inputs.tolerate-report }}
         ATTR_REPORT: ${{ inputs.attribution-report }}
@@ -176,17 +201,37 @@ runs:
           [ -n "$DB_ROLE" ] && GATE_ARGS+=(--db-role "$DB_ROLE")
           set +e
           contextlift "${GATE_ARGS[@]}" > .contextlift-ci/gate.json
+          GATE_RC=$?
           set -e
+          if [ "$GATE_RC" -ne 0 ]; then
+            FAILED=1
+          fi
         fi
 
         REPORT_FILE="$STRICT_REPORT"
-        if [ -z "$REPORT_FILE" ] && [ -n "$DB_PATH" ] && [ -n "$GOLDS_CSV" ] && [ -n "$PRED_CTRL" ] && [ -n "$PRED_TREAT" ]; then
-          ROUND_ARGS=(--workspace .contextlift-ci/ws round --db "$DB_PATH" --spec "$SPEC_DIR" --golds "$GOLDS_CSV" --predictions-control "$PRED_CTRL" --predictions-treatment "$PRED_TREAT" --yes --budget 1 --out .contextlift-ci/round.json)
+        CAN_RUN_CSV=0
+        if [ -n "$PRED_CTRL" ] && [ -n "$PRED_TREAT" ]; then
+          CAN_RUN_CSV=1
+        fi
+        if [ -z "$REPORT_FILE" ] && [ -n "$DB_PATH" ] && [ -n "$GOLDS_CSV" ] && { [ "$CAN_RUN_CSV" -eq 1 ] || [ -n "$RUNNER" ]; }; then
+          ROUND_ARGS=(--workspace .contextlift-ci/ws round --db "$DB_PATH" --golds "$GOLDS_CSV" --yes --budget "${BUDGET:-1}" --out .contextlift-ci/round.json)
+          [ -n "$SPEC_DIR" ] && [ -e "$SPEC_DIR" ] && ROUND_ARGS+=(--spec "$SPEC_DIR")
+          if [ "$CAN_RUN_CSV" -eq 1 ]; then
+            ROUND_ARGS+=(--predictions-control "$PRED_CTRL" --predictions-treatment "$PRED_TREAT")
+          elif [ -n "$RUNNER" ]; then
+            ROUND_ARGS+=(--runner "$RUNNER")
+          fi
+          [ -n "$DOMAIN" ] && ROUND_ARGS+=(--domain "$DOMAIN")
+          [ -n "$TARGET_LIFT" ] && ROUND_ARGS+=(--target-lift "$TARGET_LIFT")
           [ -n "$DB_ROLE" ] && ROUND_ARGS+=(--db-role "$DB_ROLE")
           [ -n "$ATTEST_OUT" ] && ROUND_ARGS+=(--attestation-out "$ATTEST_OUT")
           [ -n "$OTEL_OUT" ] && ROUND_ARGS+=(--otel-out "$OTEL_OUT")
           set +e
-          contextlift "${ROUND_ARGS[@]}"
+          if [ -n "$SIGN_KEY" ]; then
+            CONTEXTLIFT_SIGN_KEY="$SIGN_KEY" contextlift "${ROUND_ARGS[@]}"
+          else
+            contextlift "${ROUND_ARGS[@]}"
+          fi
           ROUND_RC=$?
           set -e
           if [ "$ROUND_RC" -ne 0 ]; then
@@ -217,19 +262,26 @@ runs:
         REPO: ${{ github.repository }}
       run: |
         set -euo pipefail
-        EXISTING_ID=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" \
-          --jq '.[] | select(.body | contains("<!-- contextlift-pr-summary -->")) | .id' | head -n 1 || true)
+        EXISTING_ID=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+          --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- contextlift-pr-summary -->"))) | .id' | head -n 1 || true)
+        set +e
         if [ -n "$EXISTING_ID" ]; then
           gh api --method PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
             -F "body=@.contextlift-ci/pr_summary.md" > /dev/null
+          POST_RC=$?
         else
           gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
             -F "body=@.contextlift-ci/pr_summary.md" > /dev/null
+          POST_RC=$?
+        fi
+        set -e
+        if [ "$POST_RC" -ne 0 ]; then
+          echo "::warning::Could not post or update PR comment (common on fork PRs without pull-requests:write); summary was written to GITHUB_STEP_SUMMARY."
         fi
 
     - name: Enforce gate policy
       if: ${{ inputs.fail-on-refusal == 'true' && steps.run_ci.outputs.failed == '1' }}
       shell: bash
       run: |
-        echo "Context-Lift gate recorded lint refusal(s) or policy violation(s). See PR summary above." >&2
+        echo "Context-Lift gate recorded lint refusal(s), answer-key gate defect(s), or policy violation(s). See PR summary above." >&2
         exit 1

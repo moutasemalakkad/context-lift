@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Shared CLI helpers, loaders, formatters, cost/budget guards, and builders."""
 
 import argparse
@@ -508,9 +508,10 @@ def _default_executor_for(args: argparse.Namespace, row_cap: int | None | object
             max_result_bytes=DEFAULT_MAX_RESULT_BYTES,
             db_role=db_role)
     except ImportError:
+        from ..workspace import redact_uri_secrets
         kind = parse_db_spec(args.db).kind
         extra = kind if kind in ("bigquery", "duckdb", "postgres", "snowflake", "databricks") else "bigquery"
-        raise SystemExit(f"--db {args.db}: the [{extra}] extra is not installed in "
+        raise SystemExit(f"--db {redact_uri_secrets(args.db)}: the [{extra}] extra is not installed in "
                          f"this Python ({sys.executable}): pip install 'contextlift[{extra}]'")
 
 
@@ -1128,6 +1129,7 @@ def _make_runner(
             usd_per_call=getattr(args, "usd_per_call", None),
             max_turns=int(getattr(args, "max_turns", 1) or 1),
             clarifier_cmd=getattr(args, "clarifier_cmd", None),
+            pass_env=getattr(args, "pass_env", None),
         )
 
     if choice.startswith("openai:") or choice == "openai":
@@ -1145,16 +1147,28 @@ def _make_runner(
         )
         schema_path = getattr(args, "schema", None)
         schema_txt = pathlib.Path(schema_path).read_text(encoding="utf-8") if schema_path else ""
-        return OpenAICompatRunner(
-            model=resolved_model,
-            base_url=getattr(args, "base_url", None),
-            dialect=dialect,
-            schema=schema_txt,
-            timeout=getattr(args, "timeout", None) or 120.0,
-            budget_usd=getattr(args, "budget", None),
-            usd_per_call=getattr(args, "usd_per_call", None),
-            allow_private_endpoint=bool(getattr(args, "allow_private_endpoint", False)),
-        )
+        try:
+            return OpenAICompatRunner(
+                model=resolved_model,
+                base_url=getattr(args, "base_url", None),
+                dialect=dialect,
+                schema=schema_txt,
+                timeout=getattr(args, "timeout", None) or 120.0,
+                budget_usd=getattr(args, "budget", None),
+                usd_per_call=getattr(args, "usd_per_call", None),
+                allow_private_endpoint=bool(getattr(args, "allow_private_endpoint", False)),
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            if "OPENAI_API_KEY" in msg or "api key" in msg.lower():
+                print(
+                    f"missing OPENAI_API_KEY: set OPENAI_API_KEY before running --runner {choice}, "
+                    "or score offline with --predictions-control and --predictions-treatment",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"invalid --runner {choice} configuration: {msg}", file=sys.stderr)
+            raise SystemExit(2) from None
 
     if choice.startswith("anthropic:") or choice == "anthropic":
         from ..runners.openai_compat import AnthropicRunner
@@ -1171,16 +1185,28 @@ def _make_runner(
         )
         schema_path = getattr(args, "schema", None)
         schema_txt = pathlib.Path(schema_path).read_text(encoding="utf-8") if schema_path else ""
-        return AnthropicRunner(
-            model=resolved_model,
-            base_url=getattr(args, "base_url", None),
-            dialect=dialect,
-            schema=schema_txt,
-            timeout=getattr(args, "timeout", None) or 120.0,
-            budget_usd=getattr(args, "budget", None),
-            usd_per_call=getattr(args, "usd_per_call", None),
-            allow_private_endpoint=bool(getattr(args, "allow_private_endpoint", False)),
-        )
+        try:
+            return AnthropicRunner(
+                model=resolved_model,
+                base_url=getattr(args, "base_url", None),
+                dialect=dialect,
+                schema=schema_txt,
+                timeout=getattr(args, "timeout", None) or 120.0,
+                budget_usd=getattr(args, "budget", None),
+                usd_per_call=getattr(args, "usd_per_call", None),
+                allow_private_endpoint=bool(getattr(args, "allow_private_endpoint", False)),
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            if "ANTHROPIC_API_KEY" in msg or "api key" in msg.lower():
+                print(
+                    f"missing ANTHROPIC_API_KEY: set ANTHROPIC_API_KEY before running --runner {choice}, "
+                    "or score offline with --predictions-control and --predictions-treatment",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"invalid --runner {choice} configuration: {msg}", file=sys.stderr)
+            raise SystemExit(2) from None
 
     if choice in ("echo", "gemini", "prompt"):
         dialect = getattr(args, "dialect", None)
@@ -1216,6 +1242,16 @@ def _make_runner(
     if ":" not in choice:
         raise SystemExit(
             f"--runner takes ca-api, command, echo, gemini, or MODULE:ATTR, got {choice!r}"
+        )
+    explicit = getattr(args, "_explicit_keys", None)
+    if (
+        isinstance(explicit, set)
+        and not ({"runner", "backend"} & explicit)
+        and not getattr(args, "trust_config", False)
+    ):
+        raise SystemExit(
+            f"refusing to import untrusted runner plugin {choice!r} from contextlift.yaml; "
+            "pass --trust-config or pass --runner MODULE:ATTR explicitly on the command line"
         )
     import importlib
     module_name, _, attr = choice.partition(":")

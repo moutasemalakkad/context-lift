@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Reading table documentation out of a data catalog, and writing it back.
 
 A `DocumentStore` over Google Cloud's Knowledge Catalog (the Dataplex catalog).
@@ -831,7 +831,7 @@ class DataplexTransport:
             from google.cloud import dataplex_v1
         except ImportError as missing:
             raise SystemExit("the [catalog] extra is not installed in this Python: "
-                             "uv pip install -e '.[catalog]'") from missing
+                             'pip install "contextlift[catalog]"') from missing
         from google.api_core import exceptions as api_errors
         self._types = dataplex_v1
         self._errors = api_errors

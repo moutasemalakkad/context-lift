@@ -1,6 +1,6 @@
-"""Knowledge Catalog and evaluation room management commands."""
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
+"""Knowledge Catalog and evaluation room management commands."""
 
 import argparse
 import contextlib
@@ -332,13 +332,15 @@ def _cmd_catalog_route(args: argparse.Namespace) -> int:
     args.routing_out = args.routing_out or "routing.csv"
     pathlib.Path(args.routes_out).write_text(_json.dumps(routes, indent=1))
     pathlib.Path(args.context_out).write_text(_json.dumps(context, indent=1))
+    from ..csv_safe import csv_safe_row
+
     with open(args.routing_out, "w", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["id", "question", "gold_table", "pred_table"])
         for row in rows:
             named = tables_named(row.get("gold_sql", "")) if row.get("gold_sql") else []
-            writer.writerow([row["id"], row["question"], named[0] if named else "",
-                             (routes[row["id"]] or [""])[0]])
+            writer.writerow(csv_safe_row([row["id"], row["question"], named[0] if named else "",
+                             (routes[row["id"]] or [""])[0]]))
     unrouted = sum(1 for r in routes.values() if not r)
     empty = sum(1 for text in context.values() if not text)
     chars = [len(t) for t in context.values() if t]

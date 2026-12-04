@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The first document for each table, drafted from the schema.
 
 The measured routing gain on one estate came from tables having a document at

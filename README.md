@@ -1,3 +1,4 @@
+<!-- mcp-name: io.github.moutasemalakkad/contextlift -->
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
@@ -52,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: moutasemalakkad/context-lift@v0.3.0   # lints, comments on the PR, fails on a refusal
+      - uses: moutasemalakkad/context-lift@v0.3.1   # lints, comments on the PR, fails on a refusal
         with: { spec-dir: spec/, dbt-dir: dbt/ }
 ```
 
@@ -75,14 +76,17 @@ q2,How many trials are running?,SELECT COUNT(*) FROM subscriptions WHERE status 
 Then run the same questions twice, once without the context and once with it:
 
 ```sh
-contextlift init --db warehouse.duckdb                                 # writes contextlift.yaml + schema/
-contextlift round --runner openai:gpt-4.1 --budget 5 --out round.json  # two arms, one verdict
-contextlift bundle                                                     # .contextlift/verdict.html
-contextlift pr-summary --report round.json                             # the comment below
+export OPENAI_API_KEY="your-key"                                        # or score two CSVs offline ($0)
+export CONTEXTLIFT_SIGN_KEY="$(openssl rand -hex 32)"                   # signs .contextlift/attestation.json
+contextlift init --db warehouse.duckdb                                  # writes contextlift.yaml + schema/
+contextlift round --runner openai:gpt-4.1 --target-lift 50 --budget 5 \
+  --out round.json --attestation-out .contextlift/attestation.json      # two arms, one verdict
+contextlift bundle                                                      # .contextlift/verdict.html
+contextlift pr-summary --report round.json                              # the comment below
 ```
 
 Swap in `anthropic:MODEL`, `gemini`, any OpenAI-compatible server (`--base-url`: Ollama, vLLM) or your own agent (`--runner command`), or score two CSVs of answers you already have.
-Every query runs read-only and row-capped, as the `--db-role` you pass. A question set too small to decide is refused before the first paid call.
+Every query runs read-only and row-capped (with `--db-role` scoping on Postgres and Snowflake). A question set too small to decide is refused before the first paid call (~30 questions with `--target-lift 50`; default +6.9 needs ~60 reserved).
 
 <img alt="The pull-request comment: verdict, held-out lift with its interval, questions fixed and broken, Conflict Radar, cost per correct answer, and the rule lines that moved each answer." src="docs/assets/pr-summary.png" width="100%">
 
@@ -91,13 +95,13 @@ Every query runs read-only and row-capped, as the `--db-role` you pass. A questi
 `1 command`
 
 ```sh
-contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json
+contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature
 ```
 
 A local stdio MCP server for Claude Code, Cursor or any MCP client: six tools over your spec, from `get_metric` to `get_attestation_status`, which verifies the round's sealed HMAC integrity and spec hash binding. Or compile the spec into the layer you already run:
 
 ```sh
-contextlift compile --spec spec/ --target snowflake-yaml    # or dbt-yaml, ossie
+contextlift compile --spec spec/ --target snowflake-yaml --attestation .contextlift/attestation.json    # or dbt-yaml, ossie
 ```
 
 <details>
@@ -140,7 +144,7 @@ Every published result:
 
 On BEAVER the worked examples came after hand-written rules scored -0.7 on the working set. Intervals are paired score intervals. [results.json](docs/assets/results.json) names the committed file and the test behind every row.
 
-**WITHDRAWN:** an earlier worked-examples penalty on thelook was one schema, one model, one run, and a scoring bug: `_cmd_classes` graded 22 stored-answer hits as errors. Raw run in [docs/evidence/classes-thelook-cost.txt](docs/evidence/classes-thelook-cost.txt), postmortem in [docs/results.md](docs/results.md).
+**WITHDRAWN:** an earlier worked-examples penalty on thelook was one schema, one model, one run, and a scoring bug: `_cmd_classes` graded 22 stored-answer hits as errors. Raw run in [docs/evidence/classes-thelook-cost.txt](docs/evidence/classes-thelook-cost.txt), postmortem in [docs/how-it-works.md#results](docs/how-it-works.md#results).
 
 </details>
 

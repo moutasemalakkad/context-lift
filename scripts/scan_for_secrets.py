@@ -28,7 +28,7 @@ EXAMPLE = secret_scan.EXAMPLE
 
 
 def patterns() -> list[re.Pattern]:
-    return secret_scan.load_patterns(PATTERNS)
+    return secret_scan.load_patterns(PATTERNS, include_builtin=True)
 
 
 def since_ref() -> str | None:

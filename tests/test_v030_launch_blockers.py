@@ -157,18 +157,48 @@ def test_round_attestation_arm_binding_and_one_char_tamper(tmp_path):
     assert att_path.is_file()
 
     spec = read_spec(spec_dir)
-    srv = CertifiedContextMCPServer(spec, attestation_path=att_path)
+    # Unsigned attestation proves local SHA-256 integrity only, NOT signed certification.
+    srv_unsigned = CertifiedContextMCPServer(spec, attestation_path=att_path)
+    st_unsigned = srv_unsigned.call_tool("get_attestation_status")
+    assert st_unsigned["local_integrity_ok"] is True
+    assert st_unsigned["signed"] is False
+    assert st_unsigned["certified"] is False
+    assert "unsigned" in st_unsigned["certification_reason"]
+
+    # Now produce a HMAC-SHA256 signed attestation and verify full certification.
+    signed_att = tmp_path / "att_signed.json"
+    ws_signed = tmp_path / ".contextlift_signed"
+    rc_signed = main([
+        "--workspace", str(ws_signed),
+        "round",
+        "--db", str(db_path),
+        "--spec", str(spec_dir),
+        "--golds", str(golds_csv),
+        "--predictions-control", str(ctrl_csv),
+        "--predictions-treatment", str(treat_csv),
+        "--target-lift", "50",
+        "--yes",
+        "--out", str(tmp_path / "round_signed.json"),
+        "--attestation-out", str(signed_att),
+        "--sign-key", "test-ci-key",
+    ])
+    assert rc_signed == 0
+    srv = CertifiedContextMCPServer(spec, attestation_path=signed_att, sign_key="test-ci-key")
     status = srv.call_tool("get_attestation_status")
     assert status["attestation_verified"] is True
+    assert status["signed"] is True
     assert status["attestation_arm_matches"] is True
     assert status["spec_sha256"] == status["attested_spec_sha256"]
     assert status["verdict"] == "REAL GAIN"
     assert status["certified"] is True
     assert status["certification_reason"] == "certified"
 
-    # Compile with real matching REAL GAIN attestation -> certified
-    rendered_ok, meta_ok = compile_spec(spec, "snowflake-yaml", attestation=att_path)
+    # Compile with signed matching REAL GAIN attestation -> certified
+    rendered_ok, meta_ok = compile_spec(
+        spec, "snowflake-yaml", attestation=signed_att, sign_key="test-ci-key",
+    )
     assert meta_ok["certified"] is True
+    assert meta_ok["signed"] is True
     assert meta_ok["attestation_arm_matches"] is True
     assert "Certified contextlift arm " in rendered_ok
     assert "certified=YES" in rendered_ok
@@ -177,7 +207,7 @@ def test_round_attestation_arm_binding_and_one_char_tamper(tmp_path):
     rule_file = spec_dir / "rules" / "00-definitions.md"
     rule_file.write_text(rule_file.read_text(encoding="utf-8") + " ", encoding="utf-8")
     spec_mutated = read_spec(spec_dir)
-    srv_mut = CertifiedContextMCPServer(spec_mutated, attestation_path=att_path)
+    srv_mut = CertifiedContextMCPServer(spec_mutated, attestation_path=signed_att, sign_key="test-ci-key")
     status_mut = srv_mut.call_tool("get_attestation_status")
     assert status_mut["attestation_verified"] is True
     assert status_mut["attestation_arm_matches"] is False
@@ -185,7 +215,9 @@ def test_round_attestation_arm_binding_and_one_char_tamper(tmp_path):
     assert status_mut["certified"] is False
     assert "modified" in status_mut["certification_reason"]
 
-    rendered_mut, meta_mut = compile_spec(spec_mutated, "snowflake-yaml", attestation=att_path)
+    rendered_mut, meta_mut = compile_spec(
+        spec_mutated, "snowflake-yaml", attestation=signed_att, sign_key="test-ci-key",
+    )
     assert meta_mut["certified"] is False
     assert "Certified contextlift arm " not in rendered_mut
     assert "UNVERIFIED contextlift arm " in rendered_mut

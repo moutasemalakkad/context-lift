@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """contextlift — measure whether curated business context makes a data agent
 more accurate, and find out what to fix next.
 
@@ -36,4 +36,4 @@ Plumbing:
 The order these run in, and why: `contextlift next` proposes the next command
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"

@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Read an Apache Ossie file: a semantic model somebody else already wrote.
 
 Apache Ossie is an interchange format, meaning a YAML or JSON file shape any
@@ -237,8 +237,13 @@ def _read_relationship(relationship: dict, model: SemanticModel,
     # A composite key joins on several columns at once, so every pair is kept
     # and joined with AND. Dropping the extra pairs would state a join that
     # returns more rows than the real one.
-    pairs = [f"{left}.{a} = {right}.{b}"
-             for a, b in zip(from_columns, to_columns)]
+    join_sql = str(relationship.get("join_sql") or relationship.get("expr") or relationship.get("on") or "").strip()
+    if join_sql:
+        on_expr = join_sql
+    else:
+        pairs = [f"{left}.{a} = {right}.{b}"
+                 for a, b in zip(from_columns, to_columns)]
+        on_expr = " AND ".join(pairs)
     instructions, synonyms, _ = _ai_context(relationship)
     name = str(relationship.get("name") or "")
     if instructions:
@@ -246,7 +251,7 @@ def _read_relationship(relationship: dict, model: SemanticModel,
     if synonyms and name:
         model.synonyms[name] = synonyms
     model.joins.append(JoinPath(left=left, right=right,
-                               on=" AND ".join(pairs), relationship=name))
+                               on=on_expr, relationship=name))
 
 
 def _one_table(sql: str, table_of: dict[str, str]) -> str:

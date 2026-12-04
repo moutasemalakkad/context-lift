@@ -4,10 +4,10 @@
 
     python scripts/make_social_card.py            # or: make social-card
 
-Embedding the SHA-256 of (results-dark.svg, social-card.html) directly inside
-the PNG metadata lets tests/test_results_chart.py fail deterministically if
-results.json or the chart changes without regenerating social-card.png, without
-relying on git checkout mtimes.
+Embedding the SHA-256 of (wordmark-dark.svg, verdicts-dark.svg, social-card.html)
+directly inside the PNG metadata lets tests/test_results_chart.py fail
+deterministically if results.json or the brand SVGs change without regenerating
+social-card.png, without relying on git checkout mtimes.
 """
 from __future__ import annotations
 
@@ -22,7 +22,8 @@ import zlib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "docs" / "assets"
 CARD_HTML = ASSETS / "social-card.html"
-CHART_DARK = ASSETS / "results-dark.svg"
+WORDMARK_DARK = ASSETS / "wordmark-dark.svg"
+VERDICTS_DARK = ASSETS / "verdicts-dark.svg"
 CARD_PNG = ASSETS / "social-card.png"
 DEFAULT_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 STAMP_KEYWORD = b"contextlift-source-sha256"
@@ -32,7 +33,7 @@ PNG_SIG = b"\x89PNG\r\n\x1a\n"
 def source_digest() -> str:
     """Deterministic SHA-256 over the exact files rendered into social-card.png."""
     h = hashlib.sha256()
-    for path in (CHART_DARK, CARD_HTML):
+    for path in (WORDMARK_DARK, VERDICTS_DARK, CARD_HTML):
         h.update(path.name.encode("utf-8") + b"\x00")
         h.update(path.read_bytes() + b"\x00")
     return h.hexdigest()
@@ -102,16 +103,43 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 1
 
-    cmd = [
-        str(chrome),
-        "--headless",
-        "--disable-gpu",
-        "--hide-scrollbars",
-        f"--screenshot={CARD_PNG}",
-        "--window-size=1280,640",
-        f"file://{CARD_HTML}",
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    # Embed each SVG as an isolated data:image/svg+xml URI with CSS animations
+    # disabled so headless Chrome renders the final settled state with zero
+    # cross-SVG CSS class collisions (e.g. .ci/.dot in wordmark vs verdicts).
+    import base64
+    import tempfile
+
+    def _static_svg_data_uri(svg_path: pathlib.Path) -> str:
+        svg_text = svg_path.read_text(encoding="utf-8").replace(
+            "</style>",
+            "\n    * { animation: none !important; }\n  </style>",
+            1,
+        )
+        b64 = base64.b64encode(svg_text.encode("utf-8")).decode("ascii")
+        return f"data:image/svg+xml;base64,{b64}"
+
+    raw_html = CARD_HTML.read_text(encoding="utf-8")
+    render_html = raw_html.replace(
+        'src="wordmark-dark.svg"',
+        f'src="{_static_svg_data_uri(WORDMARK_DARK)}"',
+    ).replace(
+        'src="verdicts-dark.svg"',
+        f'src="{_static_svg_data_uri(VERDICTS_DARK)}"',
+    )
+
+    with tempfile.TemporaryDirectory(prefix="contextlift_social_") as tmp:
+        tmp_html = pathlib.Path(tmp) / "social-card-render.html"
+        tmp_html.write_text(render_html, encoding="utf-8")
+        cmd = [
+            str(chrome),
+            "--headless",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            f"--screenshot={CARD_PNG}",
+            "--window-size=1280,640",
+            f"file://{tmp_html}",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 or not CARD_PNG.is_file():
         if res.stderr:
             print(res.stderr, file=sys.stderr)

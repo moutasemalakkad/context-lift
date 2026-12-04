@@ -26,17 +26,40 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       # A tag of v0.2.0 on a pyproject still saying 0.1.0 publishes 0.1.0 and
-      # the tag then points at a version that was never released.
-      - name: the tag and pyproject.toml must agree
+      # the tag then points at a version that was never released. Verify every
+      # version-bearing file agrees with the tag before building or publishing.
+      - name: the tag and all version-bearing files must agree
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          tagged="${GITHUB_REF#refs/tags/v}"
-          declared=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
-          echo "tag says $tagged, pyproject.toml says $declared"
-          test "$tagged" = "$declared" || {
-            echo "FAIL: bump version in pyproject.toml, or retag"
-            exit 1
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          tagged = os.environ["GITHUB_REF"].removeprefix("refs/tags/v")
+          pyproject = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m_py = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
+          init_py = pathlib.Path("src/context_lift/__init__.py").read_text(encoding="utf-8")
+          m_init = re.search(r'^__version__\s*=\s*"([^"]+)"', init_py, re.M)
+          server = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
+          citation = pathlib.Path("CITATION.cff").read_text(encoding="utf-8")
+          m_cit = re.search(r'^version:\s*([^\s#]+)', citation, re.M)
+          gemini = json.loads(
+              pathlib.Path(".gemini/extensions/contextlift/gemini-extension.json").read_text(encoding="utf-8")
+          )
+
+          checks = {
+              "pyproject.toml": m_py.group(1) if m_py else None,
+              "src/context_lift/__init__.py": m_init.group(1) if m_init else None,
+              "server.json (version)": server.get("version"),
+              "server.json (packages[0].version)": (server.get("packages") or [{}])[0].get("version"),
+              "CITATION.cff": m_cit.group(1).strip('"\'') if m_cit else None,
+              ".gemini/extensions/contextlift/gemini-extension.json": gemini.get("version"),
           }
+          mismatches = {k: v for k, v in checks.items() if v != tagged}
+          for k, v in checks.items():
+              print(f"{k}: {v} (tag={tagged})")
+          if mismatches:
+              raise SystemExit(f"FAIL: version mismatch against tag v{tagged}: {mismatches}")
+          PY
 
       - name: install
         run: make install
@@ -49,6 +72,28 @@ jobs:
       # README, so a wheel that cannot do it must not be published.
       - name: the wheel alone must run the demo
         run: make check-wheel
+
+      - name: validate distributions with twine and metadata/size checks
+        run: |
+          uvx twine check dist/*
+          python3 - <<'PY'
+          import pathlib, tarfile, zipfile
+
+          sdists = sorted(pathlib.Path("dist").glob("*.tar.gz"))
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(sdists) == 1 and len(wheels) == 1, (sdists, wheels)
+          sdist_bytes = sdists[0].stat().st_size
+          assert sdist_bytes < 2 * 1024 * 1024, f"sdist too large: {sdist_bytes} bytes"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              pkg_infos = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO")]
+              pkg_info = tf.extractfile(pkg_infos[0]).read().decode("utf-8")
+              assert "Metadata-Version: 2.4" in pkg_info
+          with zipfile.ZipFile(wheels[0]) as zf:
+              meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+              meta = zf.read(meta_names[0]).decode("utf-8")
+              assert "Metadata-Version: 2.4" in meta
+          print(f"OK: sdist={sdist_bytes} bytes, Metadata-Version: 2.4 verified")
+          PY
 
       - name: publish to PyPI
         if: startsWith(github.ref, 'refs/tags/')

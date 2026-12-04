@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Business definitions read out of a query log by counting, not by opinion.
 
 The problem this solves. A round on one enterprise estate measured an agent

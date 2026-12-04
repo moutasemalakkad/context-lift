@@ -121,6 +121,23 @@ button.warn-confirm-btn:hover { opacity: 0.92; }
   margin-bottom: 16px;
   font-size: 0.9rem;
 }
+.pack-footer {
+  margin-top: 24px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 0.78rem;
+  color: var(--muted);
+  text-align: right;
+}
+.pack-footer a {
+  color: inherit;
+  text-decoration: none;
+  opacity: 0.8;
+}
+.pack-footer a:hover {
+  text-decoration: underline;
+  opacity: 1;
+}
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -137,6 +154,16 @@ button.warn-confirm-btn:hover { opacity: 0.92; }
   margin-bottom: 10px;
 }
 .card-meta, .status-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.complex-sql-banner {
+  background: var(--pending-bg);
+  color: var(--pending-ink);
+  border: 1px solid #f59e0b;
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin: 0 0 10px;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
 .pill, .badge {
   display: inline-block;
   font-size: 0.78rem;
@@ -276,7 +303,7 @@ textarea.business-note {
     </div>
   </noscript>
   <main>
-<article class="card" data-candidate-id="fin_q01" data-domains="finance">
+<article class="card" data-candidate-id="fin_q01" data-sql-sha256="2bb052b03c9472a00b1e8ccf1a02a7e20a2001a5c9e3a4529a0d793a7344f9d4" data-initial-verifier="jane.finance@corp.com" data-initial-decision="approve" data-initial-note="" data-domains="finance">
   <div class="card-head">
     <div class="card-meta">
       <span class="pill pill-id">fin_q01</span>
@@ -291,8 +318,8 @@ textarea.business-note {
   <h2 class="question">What is Recognized Net Revenue in USD and invoice count by fiscal quarter?</h2>
   <section class="contract">
     <div class="section-label">Plain-English Answer Contract</div>
-    <p class="contract-summary">Computes Sum of net_amt_local * usd_rate (as net_rev_usd), Distinct count of inv_id (as invoice_count), Minimum of acct_email (as sample_contact_email), from erp_ar_inv, fx_rates_daily, dim_calendar, grouped by fiscal_qtr, filtered to inv_status equals &#x27;POSTED&#x27;, excluding void rows (keeps only rows where is_void = 0); deleted rows (keeps only rows with no deleted_at); company_code = &#x27;00999&#x27;, using join rules: fx_rates_daily (join): FX date matched on posting_dt (via rate_dt); dim_calendar (join): fiscal / calendar date matched on inv_dt (via cal_dt).</p>
-    <dl class="kv-grid"><div class="kv"><dt>Metrics</dt><dd>Sum of net_amt_local * usd_rate (as net_rev_usd), Distinct count of inv_id (as invoice_count), Minimum of acct_email (as sample_contact_email)</dd></div><div class="kv"><dt>Sources</dt><dd>erp_ar_inv, fx_rates_daily, dim_calendar</dd></div><div class="kv"><dt>Grain</dt><dd>fiscal_qtr</dd></div><div class="kv"><dt>Inclusions</dt><dd>inv_status equals &#x27;POSTED&#x27;</dd></div><div class="kv"><dt>Exclusions</dt><dd>excludes void rows (keeps only rows where is_void = 0); excludes deleted rows (keeps only rows with no deleted_at); excludes company_code = &#x27;00999&#x27;</dd></div><div class="kv kv-wide"><dt>Join &amp; As-Of Rules</dt><dd>fx_rates_daily (join): FX date matched on posting_dt (via rate_dt); dim_calendar (join): fiscal / calendar date matched on inv_dt (via cal_dt)</dd></div><div class="kv"><dt>Ordering</dt><dd>fiscal_qtr (lowest first)</dd></div></dl>
+    <p class="contract-summary">Computes Sum of net_amt_local * usd_rate (as net_rev_usd), Distinct count of inv_id (as invoice_count), Minimum of acct_email (as sample_contact_email), from erp_ar_inv, fx_rates_daily, dim_calendar, grouped by fiscal_qtr, filtered to erp_ar_inv.inv_status equals &#x27;POSTED&#x27;, excluding void rows (keeps only rows where is_void = 0); deleted rows (keeps only rows with no deleted_at); erp_ar_inv.company_code = &#x27;00999&#x27;, using join rules: fx_rates_daily (join): FX date matched on posting_dt (via rate_dt); dim_calendar (join): fiscal / calendar date matched on inv_dt (via cal_dt).</p>
+    <dl class="kv-grid"><div class="kv"><dt>Metrics</dt><dd>Sum of net_amt_local * usd_rate (as net_rev_usd), Distinct count of inv_id (as invoice_count), Minimum of acct_email (as sample_contact_email)</dd></div><div class="kv"><dt>Sources</dt><dd>erp_ar_inv, fx_rates_daily, dim_calendar</dd></div><div class="kv"><dt>Grain</dt><dd>fiscal_qtr</dd></div><div class="kv"><dt>Inclusions</dt><dd>erp_ar_inv.inv_status equals &#x27;POSTED&#x27;</dd></div><div class="kv"><dt>Exclusions</dt><dd>excludes void rows (keeps only rows where is_void = 0); excludes deleted rows (keeps only rows with no deleted_at); excludes erp_ar_inv.company_code = &#x27;00999&#x27;</dd></div><div class="kv kv-wide"><dt>Join &amp; As-Of Rules</dt><dd>fx_rates_daily (join): FX date matched on posting_dt (via rate_dt); dim_calendar (join): fiscal / calendar date matched on inv_dt (via cal_dt)</dd></div><div class="kv"><dt>Ordering</dt><dd>fiscal_qtr (lowest first)</dd></div></dl>
   </section>
   <div class="preview-wrap"><div class="section-label">Sample output (up to 5 rows, PII masked)</div><div class="table-scroll"><table class="preview-table"><thead><tr><th>fiscal_qtr</th><th>net_rev_usd</th><th>invoice_count</th><th>sample_contact_email</th></tr></thead><tbody><tr><td>FY26-Q1</td><td>5,509,104.00</td><td>3</td><td>[REDACTED_EMAIL]</td></tr><tr><td>FY26-Q2</td><td>1,774,417.30</td><td>3</td><td>[REDACTED_EMAIL]</td></tr></tbody></table></div></div>
   <details class="sql-toggle">
@@ -329,7 +356,7 @@ textarea.business-note {
     <div class="note-error" role="alert"></div>
   </fieldset>
 </article>
-<article class="card" data-candidate-id="fin_q02" data-domains="finance">
+<article class="card" data-candidate-id="fin_q02" data-sql-sha256="9c9cd33bedac0b4f187a97d445674e412475f1e8738cb8106890327426f1fd60" data-initial-verifier="" data-initial-decision="" data-initial-note="" data-domains="finance">
   <div class="card-head">
     <div class="card-meta">
       <span class="pill pill-id">fin_q02</span>
@@ -375,6 +402,9 @@ textarea.business-note {
   </fieldset>
 </article>
   </main>
+  <footer class="pack-footer">
+    <a href="https://github.com/moutasemalakkad/context-lift" rel="noopener noreferrer">Generated by contextlift</a>
+  </footer>
 </div>
 <script>
 (function () {
@@ -421,11 +451,44 @@ textarea.business-note {
     }
   }
 
+  function updateSignoffBadge(card) {
+    var badge = card.querySelector('[data-role="human-signoff"]');
+    if (!badge) return;
+    var dec = selectedDecision(card);
+    var noteEl = card.querySelector('.business-note');
+    var noteVal = (noteEl && noteEl.value || '').trim();
+    var initDec = card.getAttribute('data-initial-decision') || '';
+    var initNote = (card.getAttribute('data-initial-note') || '').trim();
+    var initVerifier = (card.getAttribute('data-initial-verifier') || '').trim();
+    var curReviewer = (reviewerInput && reviewerInput.value || '').trim();
+    var untouched = Boolean(initVerifier && dec === initDec && noteVal === initNote);
+    var whoName = untouched ? initVerifier : (curReviewer || initVerifier);
+    var whoSuffix = whoName ? ' (by ' + whoName + ')' : '';
+    badge.classList.remove(
+      'human-pending', 'human-approved', 'human-wrong-definition',
+      'human-not-a-question', 'human-rejected'
+    );
+    if (dec === 'approve') {
+      badge.classList.add('human-approved');
+      badge.textContent = 'Human decision: Approved' + whoSuffix;
+    } else if (dec === 'wrong_definition') {
+      badge.classList.add('human-wrong-definition');
+      badge.textContent = 'Human decision: Wrong definition' + whoSuffix;
+    } else if (dec === 'not_a_question') {
+      badge.classList.add('human-not-a-question');
+      badge.textContent = 'Human decision: Not a business question' + whoSuffix;
+    } else {
+      badge.classList.add('human-pending');
+      badge.textContent = 'Human sign-off: pending';
+    }
+  }
+
   function syncCardValidation(card, showMissingError) {
     var dec = selectedDecision(card);
     var noteEl = card.querySelector('.business-note');
     var errEl = card.querySelector('.note-error');
     var noteVal = (noteEl && noteEl.value || '').trim();
+    updateSignoffBadge(card);
     if (dec === 'wrong_definition') {
       card.classList.add('note-required');
       if (noteEl) noteEl.required = true;
@@ -456,7 +519,8 @@ textarea.business-note {
     var noteEl = card.querySelector('.business-note');
     initialState.items[cid] = {
       decision: selectedDecision(card),
-      note: (noteEl && noteEl.value) || ''
+      note: (noteEl && noteEl.value) || '',
+      sql_sha256: card.getAttribute('data-sql-sha256') || ''
     };
   });
 
@@ -505,7 +569,8 @@ textarea.business-note {
       var noteEl = card.querySelector('.business-note');
       snapshot.items[cid] = {
         decision: selectedDecision(card),
-        note: (noteEl && noteEl.value) || ''
+        note: (noteEl && noteEl.value) || '',
+        sql_sha256: card.getAttribute('data-sql-sha256') || ''
       };
     });
     try {
@@ -524,7 +589,13 @@ textarea.business-note {
     var items = state.items || {};
     cards.forEach(function (card) {
       var cid = card.getAttribute('data-candidate-id') || '';
+      var cardHash = card.getAttribute('data-sql-sha256') || '';
       var entry = items[cid];
+      // Do not restore a stale draft decision if the candidate SQL changed.
+      if (entry && entry.sql_sha256 && cardHash && entry.sql_sha256 !== cardHash) {
+        syncCardValidation(card, false);
+        return;
+      }
       var radios = card.querySelectorAll('input[type="radio"]');
       var noteEl = card.querySelector('.business-note');
       var targetDec = entry && typeof entry.decision === 'string' ? entry.decision : '';
@@ -562,6 +633,7 @@ textarea.business-note {
     var missingNoteCards = [];
     cards.forEach(function (card) {
       var cid = card.getAttribute('data-candidate-id') || '';
+      var cardHash = card.getAttribute('data-sql-sha256') || '';
       var dec = selectedDecision(card);
       if (!dec) {
         undecidedIds.push(cid);
@@ -576,11 +648,18 @@ textarea.business-note {
         return;
       }
       syncCardValidation(card, false);
+      var initDec = card.getAttribute('data-initial-decision') || '';
+      var initNote = (card.getAttribute('data-initial-note') || '').trim();
+      var initVerifier = (card.getAttribute('data-initial-verifier') || '').trim();
+      var effectiveVerifier = (initVerifier && dec === initDec && noteVal === initNote)
+        ? initVerifier
+        : reviewer;
       decisions.push({
         id: cid,
         decision: dec,
         business_note: noteVal,
-        human_verified_by: reviewer
+        human_verified_by: effectiveVerifier,
+        sql_sha256: cardHash
       });
     });
     if (missingNoteCards.length > 0) {
@@ -668,7 +747,10 @@ textarea.business-note {
   });
 
   if (reviewerInput) {
-    reviewerInput.addEventListener('input', saveDraft);
+    reviewerInput.addEventListener('input', function () {
+      cards.forEach(updateSignoffBadge);
+      saveDraft();
+    });
   }
 
   if (domainSelect) {

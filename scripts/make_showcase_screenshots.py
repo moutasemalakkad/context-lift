@@ -148,6 +148,7 @@ def _md_to_html(md_text: str) -> str:
     def _inline(text: str) -> str:
         # Preserve already-escaped HTML entities from pr_summary while rendering inline MD
         s = text
+        s = re.sub(r"\\([\[\]\(\)\|\!])", r"\1", s)
         s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
         s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
         return s
@@ -597,31 +598,13 @@ def main(argv: list[str] | None = None) -> int:
         tol_ab_out = root / "tol_ablate.json"
         tol_ab_out.write_text(tol_ab_buf.getvalue(), encoding="utf-8")
 
-        # Cost efficiency file (realistic OpenAI/Anthropic run spend on 28 questions)
-        cost_out = root / "cost.json"
-        cost_out.write_text(
-            json.dumps({
-                "without_usd": 0.1120,
-                "with_usd": 0.1200,
-                "without_correct": 10,
-                "with_correct": 25,
-            }),
-            encoding="utf-8",
-        )
-
-        # Build REAL PR summary markdown via load_pr_summary_inputs -> format_pr_summary
+        # Build REAL PR summary markdown strictly from real CLI outputs
         pr_summary = load_pr_summary_inputs(
             report_path=round_out,
             tolerate_report_path=tol_ab_out,
             lint_path=lint_out,
             attribution_path=attr_out,
-            cost_path=cost_out,
         )
-        pr_summary["pareto"] = {
-            "latency_delta_ms": -140.0,
-            "turns_delta": -0.45,
-            "cost_delta_usd": -0.0064,
-        }
         pr_md = format_pr_summary(pr_summary, fmt="markdown")
 
         # --- Screenshot 1: pr-summary.png ---
@@ -683,18 +666,7 @@ def main(argv: list[str] | None = None) -> int:
         _screenshot(chrome, pr_frame, ASSETS / "pr-summary.png")
 
         # --- Screenshot 2: verdict-bundle.png + live docs/site/verdict.html ---
-        verdict_data = collect(ws)
-        verdict_data["cost_per_correct"] = {
-            "without": 0.0112,
-            "with": 0.0048,
-            "text": "$0.0048",
-            "reason": "with the context, against $0.0112 without it",
-        }
-        verdict_data["ablation"]["pareto"] = {
-            "latency_delta_ms": -140.0,
-            "turns_delta": -0.45,
-            "cost_delta_usd": -0.0064,
-        }
+        verdict_data = collect(ws, sign_key="showcase-ci-signing-key")
         verdict_html_full = render(verdict_data)
         (SITE / "verdict.html").write_text(verdict_html_full, encoding="utf-8")
 

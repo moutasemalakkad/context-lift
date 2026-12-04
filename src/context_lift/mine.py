@@ -1,3 +1,5 @@
+# Copyright 2026 Moutasem Akkad
+# SPDX-License-Identifier: Apache-2.0
 """Turn a warehouse's query history into candidate gold questions.
 
 Writing an eval set by hand is the slowest part of starting an evaluation, and
@@ -1248,7 +1250,14 @@ def candidate_row(candidate: Candidate) -> list:
     all at once when a run finishes, and row by row while it is still
     going -- and two column lists that agree today will not agree after the
     next column is added to one of them."""
-    return [getattr(candidate, name) for name in CANDIDATE_COLUMNS]
+    from .csv_safe import csv_safe_cell
+
+    return [
+        getattr(candidate, name)
+        if name == "gold_sql"
+        else csv_safe_cell(getattr(candidate, name))
+        for name in CANDIDATE_COLUMNS
+    ]
 
 
 class CandidateWriter:

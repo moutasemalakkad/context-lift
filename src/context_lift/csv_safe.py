@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Spreadsheet CSV formula injection neutralization (OWASP CSV injection).
 
 Spreadsheet applications (Excel, LibreOffice Calc, Google Sheets) interpret
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from typing import Any
+import unicodedata
 
 FORMULA_TRIGGERS = ("=", "+", "-", "@")
 LEADING_TRIGGERS = ("=", "+", "-", "@", "\t", "\r", "\n")
@@ -27,14 +28,18 @@ GUARD_PREFIX = "'"
 def needs_csv_guard(text: str) -> bool:
     """Return True if `text` would be interpreted as a spreadsheet formula.
 
-    Matches OWASP CSV injection vectors: leading `=`, `+`, `-`, `@`, `\\t`,
-    `\\r`, `\\n`, or any of `=`, `+`, `-`, `@` after leading whitespace.
+    Matches OWASP CSV injection vectors after NFKC normalization and Unicode
+    whitespace stripping (catching full-width `＝`, `＋`, `－`, `＠`, and
+    non-breaking spaces like `\\xa0=` in addition to ASCII triggers).
     """
     if not text:
         return False
-    if text[0] in LEADING_TRIGGERS:
+    normalized = unicodedata.normalize("NFKC", text)
+    if not normalized:
+        return False
+    if normalized[0] in LEADING_TRIGGERS:
         return True
-    stripped = text.lstrip(" \t\r\n")
+    stripped = normalized.lstrip()
     return bool(stripped) and stripped[0] in FORMULA_TRIGGERS
 
 

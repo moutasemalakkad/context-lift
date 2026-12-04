@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The context map: rules, the tables and columns they name, and the
 questions whose answers touch those columns, as nodes and edges a caller
 can draw or walk.

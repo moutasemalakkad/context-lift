@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Smart zero-friction `contextlift init` bootstrapper.
 
 Detects local DuckDB/SQLite databases, dbt projects (`dbt_project.yml`), or
@@ -244,9 +244,23 @@ def run_init(
         atomic_write_text(review_sheet, buf.getvalue())
         candidates_path = str(cand_csv)
 
+    from .workspace import redact_uri_secrets
+
+    safe_db = redact_uri_secrets(detected_db) if detected_db else None
+    db_credentials_redacted = bool(detected_db and safe_db != detected_db)
+
     cfg_path = root / "contextlift.yaml"
     if not cfg_path.exists() or force:
-        db_line = f"db: {detected_db}\n" if detected_db else "# db: duckdb://warehouse.duckdb\n"
+        if safe_db:
+            db_line = f"db: {safe_db}\n"
+            if db_credentials_redacted:
+                db_line = (
+                    "# Credentials were stripped from --db; supply password/token via environment "
+                    "variables (e.g. PGPASSWORD, SNOWFLAKE_PASSWORD, DATABRICKS_TOKEN).\n"
+                    f"db: {safe_db}\n"
+                )
+        else:
+            db_line = "# db: duckdb://warehouse.duckdb\n"
         cfg_text = (
             "# contextlift project configuration (CLI flags always override)\n"
             f"{db_line}"
@@ -261,29 +275,31 @@ def run_init(
             "  require_holdout: true\n"
             "  require_lint_clean: true\n"
             "  require_leak_clean: true\n"
+            "  allowed_verdicts:\n"
+            "    - REAL GAIN\n"
         )
         atomic_write_text(cfg_path, cfg_text)
 
     lint_cmd = (
         f"contextlift lint --spec {spec_rel}/"
         + (f" --dbt {dbt_cli_arg}" if detected_dbt else "")
-        + (f" --db {detected_db}" if detected_db else "")
+        + (f" --db {safe_db}" if safe_db else "")
     )
     review_cmd = (
         f"contextlift review --sheet review/review.csv --html"
-        + (f" --db {detected_db}" if detected_db else "")
+        + (f" --db {safe_db}" if safe_db else "")
         if candidates
         else "contextlift review --candidates candidates.csv --out review/ && contextlift review --sheet review/review.csv --html"
     )
     round_cmd = (
         f"contextlift --workspace .contextlift round --spec {spec_rel}/ --golds golds.csv"
-        + (f" --db {detected_db}" if detected_db else "")
+        + (f" --db {safe_db}" if safe_db else "")
     )
 
     return InitResult(
         project_dir=str(root),
         config_path=str(cfg_path),
-        detected_db=detected_db,
+        detected_db=safe_db,
         detected_dbt=detected_dbt,
         spec_dir=str(spec_dir),
         candidates_path=candidates_path,

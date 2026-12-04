@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Which of the rules broke that question? Halve the set, do not serialise.
 
 Five rules go in with one round, the safety line says two held-out questions

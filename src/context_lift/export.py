@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The spec repo as the source of truth: files in, two arms out.
 
 This is file mode, the v1 default. A person authors context as files in their
@@ -151,7 +151,7 @@ def safe_load_yaml(text: str, source_name: str = "YAML file"):
         import yaml
     except ImportError as missing:  # pragma: no cover - depends on the extra
         raise SystemExit(
-            f"reading {source_name} needs pyyaml: `uv pip install -e '.[yaml]'`. "
+            f'reading {source_name} needs pyyaml: `pip install "contextlift[yaml]"`. '
             "A .json file of the same shape needs nothing."
         ) from missing
     parsed = yaml.load(text, Loader=_yaml12_safe_loader())

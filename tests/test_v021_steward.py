@@ -596,7 +596,7 @@ def test_multi_domain_toolbar_and_card_data_domains_from_tags_and_schema_inferen
     # Offline guarantee + human writing style across generated packs
     for text in (inferred_html, scoped_html, tagged_html, sqlite_html):
         assert "http://" not in text
-        assert "https://" not in text
+        assert "https://" not in text.replace("https://github.com/moutasemalakkad/context-lift", "")
         assert "\u2014" not in text
         assert "\u2013" not in text
         assert not re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", text)

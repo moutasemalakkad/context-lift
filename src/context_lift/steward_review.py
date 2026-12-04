@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Business Steward Review Pack HTML generator, decision importer, and review
 audit helpers.
 
@@ -109,6 +109,7 @@ class AnswerContract:
     notes: tuple[str, ...] = ()
     join_rules: tuple[str, ...] = ()
     cte_steps: tuple[str, ...] = ()
+    complex_sql_warning: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,7 +124,22 @@ class AnswerContract:
             "notes": list(self.notes),
             "join_rules": list(self.join_rules),
             "cte_steps": list(self.cte_steps),
+            "complex_sql_warning": self.complex_sql_warning,
         }
+
+
+def compute_sql_sha256(sql: str) -> str:
+    """Canonical SHA-256 hex digest binding a steward decision to exact gold SQL."""
+    return hashlib.sha256((sql or "").strip().encode("utf-8")).hexdigest()
+
+
+def _sql_hash_matches(stored_hash: str, raw_sql: str) -> bool:
+    """Return True if stored_hash (64-char SHA-256 or legacy 12-char stamp) matches raw_sql."""
+    stored = (stored_hash or "").strip().lower()
+    if not stored:
+        return True
+    current = compute_sql_sha256(raw_sql)
+    return stored == current or (len(stored) == 12 and current.startswith(stored))
 
 
 def _extract_comments_and_clean_sql(sql: str) -> tuple[str, list[str]]:
@@ -792,12 +808,23 @@ def _normalize_table_key(raw: str) -> str:
     return ".".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else "")
 
 
-def _strip_aliases_in_expr(expr: str) -> str:
+def _strip_aliases_in_expr(
+    expr: str,
+    *,
+    alias_map: dict[str, str] | None = None,
+    keep_table_prefix: bool = False,
+) -> str:
     """Strip table alias prefixes (such as l., fx., ap.) outside quoted strings
-    while keeping string literals, decimal numbers, and column names intact."""
+    while keeping string literals, decimal numbers, and column names intact.
+
+    When `keep_table_prefix=True` (multi-table scope), resolve aliases via
+    `alias_map` and preserve `table.column` qualifiers so predicates on
+    identically named columns across joined tables stay unambiguous.
+    """
     text = " ".join(expr.strip().split())
     if not text:
         return ""
+    norm_aliases = {k.lower(): v for k, v in (alias_map or {}).items()}
     out: list[str] = []
     i = 0
     n = len(text)
@@ -831,7 +858,13 @@ def _strip_aliases_in_expr(expr: str) -> str:
                     parts.append(m_next.group(1))
                     pos = m_next.end()
                 if len(parts) >= 2:
-                    out.append(parts[-1])
+                    if keep_table_prefix:
+                        prefix_raw = parts[-2]
+                        resolved = norm_aliases.get(prefix_raw.lower(), prefix_raw)
+                        short_tbl = resolved.split(".")[-1]
+                        out.append(f"{short_tbl}.{parts[-1]}")
+                    else:
+                        out.append(parts[-1])
                     i = pos
                     continue
                 # Strip backticks/double-quotes on bare identifiers too
@@ -1496,71 +1529,166 @@ def _humanize_value_expr(val: str) -> str:
     return _strip_aliases_in_expr(cleaned)
 
 
-def _classify_predicate(pred: str) -> tuple[str, str]:
-    """Return ('exclusion' | 'inclusion', plain_english_text) for one predicate."""
-    text = _unwrap_outer_parens(" ".join(pred.strip().split()))
+def describe_boolean(
+    expr: str,
+    *,
+    alias_map: dict[str, str] | None = None,
+    keep_table_prefix: bool = False,
+    top_level_either: bool = False,
+) -> tuple[str, str]:
+    """Translate a SQL boolean predicate (possibly nested AND/OR) into plain
+    English while preserving SQL precedence: top-level OR is split first and
+    grouped AND branches are parenthesized; AND operands that contain top-level
+    OR are parenthesized so `a OR b AND c` and `(a OR b) AND c` produce distinct
+    descriptions.
+    """
+    text = _unwrap_outer_parens(" ".join((expr or "").strip().split()))
     if not text:
         return "inclusion", ""
 
-    # Compound AND/OR inside a single predicate (for example inside CASE WHEN)
     or_parts = _split_top_level_or(text)
     if len(or_parts) > 1:
-        sub_descs = [_classify_predicate(p)[1] for p in or_parts]
-        return "inclusion", " or ".join(d for d in sub_descs if d)
+        branch_descs: list[str] = []
+        for branch in or_parts:
+            branch_clean = _unwrap_outer_parens(branch)
+            and_sub = _split_top_level_and(branch_clean)
+            if len(and_sub) > 1:
+                _, desc = describe_boolean(
+                    branch_clean,
+                    alias_map=alias_map,
+                    keep_table_prefix=keep_table_prefix,
+                    top_level_either=False,
+                )
+                if desc:
+                    branch_descs.append(f"({desc})")
+            else:
+                _, desc = describe_boolean(
+                    branch_clean,
+                    alias_map=alias_map,
+                    keep_table_prefix=keep_table_prefix,
+                    top_level_either=False,
+                )
+                if desc:
+                    branch_descs.append(desc)
+        if not branch_descs:
+            return "inclusion", ""
+        if top_level_either:
+            return "inclusion", "EITHER " + ", OR ".join(branch_descs)
+        return "inclusion", " or ".join(branch_descs)
+
     and_parts = _split_top_level_and(text)
     if len(and_parts) > 1:
-        sub_res = [_classify_predicate(p) for p in and_parts]
-        all_excl = all(k == "exclusion" for k, _ in sub_res)
-        return ("exclusion" if all_excl else "inclusion"), " and ".join(d for _, d in sub_res if d)
+        part_res: list[tuple[str, str]] = []
+        for part in and_parts:
+            part_clean = _unwrap_outer_parens(part)
+            has_inner_or = len(_split_top_level_or(part_clean)) > 1
+            kind, desc = describe_boolean(
+                part_clean,
+                alias_map=alias_map,
+                keep_table_prefix=keep_table_prefix,
+                top_level_either=False,
+            )
+            if desc:
+                if has_inner_or:
+                    desc = f"({desc})"
+                part_res.append((kind, desc))
+        if not part_res:
+            return "inclusion", ""
+        all_excl = all(k == "exclusion" for k, _ in part_res)
+        return ("exclusion" if all_excl else "inclusion"), " and ".join(d for _, d in part_res)
+
+    return _classify_atomic_predicate(
+        text,
+        alias_map=alias_map,
+        keep_table_prefix=keep_table_prefix,
+    )
+
+
+def _classify_predicate(
+    pred: str,
+    *,
+    alias_map: dict[str, str] | None = None,
+    keep_table_prefix: bool = False,
+) -> tuple[str, str]:
+    """Return ('exclusion' | 'inclusion', plain_english_text) for one predicate."""
+    return describe_boolean(
+        pred,
+        alias_map=alias_map,
+        keep_table_prefix=keep_table_prefix,
+        top_level_either=False,
+    )
+
+
+def _classify_atomic_predicate(
+    text: str,
+    *,
+    alias_map: dict[str, str] | None = None,
+    keep_table_prefix: bool = False,
+) -> tuple[str, str]:
+    """Classify a single atomic SQL predicate without top-level AND/OR."""
+    def _col(raw: str) -> str:
+        return _strip_aliases_in_expr(
+            _unwrap_col_expr(raw),
+            alias_map=alias_map,
+            keep_table_prefix=keep_table_prefix,
+        )
+
+    def _expr(raw: str) -> str:
+        return _strip_aliases_in_expr(
+            raw,
+            alias_map=alias_map,
+            keep_table_prefix=keep_table_prefix,
+        )
 
     # Explicit exclusions first
     m = re.match(r"^(.+?)\s+NOT\s+IN\s*\((.+)\)$", text, re.I)
     if m:
-        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
-        vals = _strip_aliases_in_expr(_clean_ident(m.group(2)))
+        col = _col(m.group(1))
+        vals = _expr(_clean_ident(m.group(2)))
         return "exclusion", f"excludes {col} in ({vals})"
 
     m = re.match(r"^(.+?)\s*(?:!=|<>)\s*(.+)$", text)
     if m:
-        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        col = _col(m.group(1))
         val = _humanize_value_expr(m.group(2))
         return "exclusion", f"excludes {col} = {val}"
 
     m = re.match(r"^(.+?)\s+NOT\s+I?LIKE\s+(.+)$", text, re.I)
     if m:
-        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        col = _col(m.group(1))
         val = _humanize_value_expr(m.group(2))
         return "exclusion", f"excludes {col} matching {val}"
 
     m = re.match(r"^(.+?)\s+IS\s+NOT\s+NULL$", text, re.I)
     if m:
-        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        col = _col(m.group(1))
         return "exclusion", f"excludes missing {col}"
 
     m = re.match(r"^NOT\s+(.+)$", text, re.I)
     if m:
         inner = _unwrap_outer_parens(m.group(1))
-        return "exclusion", f"excludes {_strip_aliases_in_expr(inner)}"
+        return "exclusion", f"excludes {_expr(inner)}"
 
     # IS NULL: soft-delete / void / cancel timestamps are exclusions; other columns are inclusions
     m = re.match(r"^(.+?)\s+IS\s+NULL$", text, re.I)
     if m:
-        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        col = _col(m.group(1))
+        col_leaf = col.rsplit(".", 1)[-1]
         for pat, label in _SOFT_DELETE_TS_COL:
-            if pat.search(col):
-                return "exclusion", f"excludes {label} rows (keeps only rows with no {col})"
+            if pat.search(col_leaf):
+                return "exclusion", f"excludes {label} rows (keeps only rows with no {col_leaf})"
         return "inclusion", f"{col} is empty"
 
     # Inclusions
     m = re.match(r"^(.+?)\s+IN\s*\((.+)\)$", text, re.I)
     if m:
-        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
-        vals = _strip_aliases_in_expr(_clean_ident(m.group(2)))
+        col = _col(m.group(1))
+        vals = _expr(_clean_ident(m.group(2)))
         return "inclusion", f"{col} in ({vals})"
 
     m = re.match(r"^(.+?)\s+BETWEEN\s+(.+?)\s+AND\s+(.+)$", text, re.I)
     if m:
-        col = _strip_aliases_in_expr(_unwrap_col_expr(m.group(1)))
+        col = _col(m.group(1))
         lo = _humanize_value_expr(m.group(2))
         hi = _humanize_value_expr(m.group(3))
         return "inclusion", f"{col} between {lo} and {hi}"
@@ -1568,16 +1696,17 @@ def _classify_predicate(pred: str) -> tuple[str, str]:
     comp = _find_top_level_comparison(text)
     if comp is not None:
         lhs_raw, op, rhs_raw = comp
-        col = _strip_aliases_in_expr(_unwrap_col_expr(lhs_raw))
+        col = _col(lhs_raw)
+        col_leaf = col.rsplit(".", 1)[-1]
         val = _humanize_value_expr(rhs_raw)
         if op == "=":
             val_low = val.strip().lower()
             if val_low in _FALSY_LITERALS:
                 for pat, noun in _NEG_BOOL_FLAG_COL:
-                    if pat.search(col):
-                        return "exclusion", f"excludes {noun} rows (keeps only rows where {col} = {val})"
-            if val_low in _TRUTHY_LITERALS and _CURRENT_FLAG_COL.search(col):
-                return "inclusion", f"current record only ({col} equals {val})"
+                    if pat.search(col_leaf):
+                        return "exclusion", f"excludes {noun} rows (keeps only rows where {col_leaf} = {val})"
+            if val_low in _TRUTHY_LITERALS and _CURRENT_FLAG_COL.search(col_leaf):
+                return "inclusion", f"current record only ({col_leaf} equals {val})"
         op_words = {
             "=": "equals",
             ">=": "at least",
@@ -1587,7 +1716,7 @@ def _classify_predicate(pred: str) -> tuple[str, str]:
         }
         return "inclusion", f"{col} {op_words[op]} {val}"
 
-    return "inclusion", _strip_aliases_in_expr(_clean_ident(text))
+    return "inclusion", _expr(_clean_ident(text))
 
 
 @dataclass
@@ -1831,14 +1960,30 @@ def _humanize_func_expr(core: str, ctx: _ExprContext) -> str | None:
 
 
 def _humanize_agg_call(core: str, ctx: _ExprContext, *, in_ratio_den: bool = False) -> str | None:
-    """If `core` is a single aggregate call like SUM(...), COUNT(...), AVG(...), humanize it."""
+    """If `core` is a single aggregate call like SUM(...), COUNT(...), AVG(...),
+    optionally followed by `FILTER (WHERE ...)`, humanize it."""
     m = re.match(r"^(COUNT|SUM|AVG|MIN|MAX)\s*\(", core, re.I)
     if not m:
         return None
     open_idx = m.end() - 1
     close_idx = _find_matching_paren(core, open_idx)
-    if close_idx != len(core) - 1:
+    if close_idx < 0:
         return None
+    filter_where: str | None = None
+    if close_idx != len(core) - 1:
+        tail = core[close_idx + 1 :].strip()
+        m_filt = re.match(r"^FILTER\s*\(", tail, re.I)
+        if not m_filt:
+            return None
+        f_open = m_filt.end() - 1
+        f_close = _find_matching_paren(tail, f_open)
+        if f_close != len(tail) - 1:
+            return None
+        f_inner = tail[f_open + 1 : f_close].strip()
+        m_where = re.match(r"^WHERE\s+(.+)$", f_inner, re.I | re.S)
+        if not m_where:
+            return None
+        filter_where = m_where.group(1).strip()
     fn = m.group(1).upper()
     inner_raw = core[open_idx + 1 : close_idx].strip()
 
@@ -1847,7 +1992,9 @@ def _humanize_agg_call(core: str, ctx: _ExprContext, *, in_ratio_den: bool = Fal
         is_distinct = True
         inner_raw = re.sub(r"^DISTINCT\s+", "", inner_raw, count=1, flags=re.I).strip()
 
+    multi_table = len(set(ctx.alias_map.values())) > 1
     sole_cte = _sole_grouped_cte(ctx)
+    base_desc: str | None = None
     if inner_raw == "*" or (fn == "COUNT" and not is_distinct and inner_raw == "1"):
         if sole_cte is not None:
             if sole_cte.name not in ctx.referenced_ctes:
@@ -1856,50 +2003,76 @@ def _humanize_agg_call(core: str, ctx: _ExprContext, *, in_ratio_den: bool = Fal
             entity_cols = [g for g in sole_cte.grain if g.lower() not in outer_g] or list(sole_cte.grain)
             entity_label = ", ".join(entity_cols)
             if in_ratio_den:
-                return f"total unique {entity_label}"
-            return f"Count of unique {entity_label}" if fn == "COUNT" else f"{_AGG_LABELS[fn]} of unique {entity_label}"
-        if in_ratio_den:
-            return "total records"
-        return "Count of rows" if fn == "COUNT" else f"{_AGG_LABELS[fn]} of rows"
+                base_desc = f"total unique {entity_label}"
+            else:
+                base_desc = f"Count of unique {entity_label}" if fn == "COUNT" else f"{_AGG_LABELS[fn]} of unique {entity_label}"
+        elif in_ratio_den:
+            base_desc = "total records"
+        else:
+            base_desc = "Count of rows" if fn == "COUNT" else f"{_AGG_LABELS[fn]} of rows"
 
-    label = "Distinct count" if is_distinct else _AGG_LABELS[fn]
+    if base_desc is None:
+        label = "Distinct count" if is_distinct else _AGG_LABELS[fn]
 
-    # Conditional aggregate: SUM(CASE WHEN ... THEN ... ELSE 0 END)
-    parsed_case = _parse_case_expr(inner_raw)
-    if parsed_case is not None:
-        branches, else_val = parsed_case
-        else_zero_or_null = (
-            else_val is None
-            or else_val.strip().upper() == "NULL"
-            or else_val.strip() in ("0", "0.0", "0.00")
-        )
-        if len(branches) == 1 and else_zero_or_null:
-            cond_raw, val_raw = branches[0]
-            cond_kind, cond_desc = _classify_predicate(cond_raw)
-            val_clean = val_raw.strip()
-            if cond_kind == "exclusion" and cond_desc and cond_desc not in ctx.inline_exclusions:
-                ctx.inline_exclusions.append(cond_desc)
-            if fn == "SUM" and val_clean in ("1", "1.0"):
-                if sole_cte is not None:
-                    if sole_cte.name not in ctx.referenced_ctes:
-                        ctx.referenced_ctes.append(sole_cte.name)
-                    outer_g = {g.lower() for g in ctx.group_cols}
-                    entity_cols = [g for g in sole_cte.grain if g.lower() not in outer_g] or list(sole_cte.grain)
-                    entity_noun = f"unique {', '.join(entity_cols)}"
+        # Conditional aggregate: SUM(CASE WHEN ... THEN ... ELSE 0 END)
+        parsed_case = _parse_case_expr(inner_raw)
+        if parsed_case is not None:
+            branches, else_val = parsed_case
+            else_zero_or_null = (
+                else_val is None
+                or else_val.strip().upper() == "NULL"
+                or else_val.strip() in ("0", "0.0", "0.00")
+            )
+            if len(branches) == 1 and else_zero_or_null:
+                cond_raw, val_raw = branches[0]
+                cond_kind, cond_desc = describe_boolean(
+                    cond_raw,
+                    alias_map=ctx.alias_map,
+                    keep_table_prefix=multi_table,
+                )
+                val_clean = val_raw.strip()
+                if cond_kind == "exclusion" and cond_desc and cond_desc not in ctx.inline_exclusions:
+                    ctx.inline_exclusions.append(cond_desc)
+                if fn == "SUM" and val_clean in ("1", "1.0"):
+                    if sole_cte is not None:
+                        if sole_cte.name not in ctx.referenced_ctes:
+                            ctx.referenced_ctes.append(sole_cte.name)
+                        outer_g = {g.lower() for g in ctx.group_cols}
+                        entity_cols = [g for g in sole_cte.grain if g.lower() not in outer_g] or list(sole_cte.grain)
+                        entity_noun = f"unique {', '.join(entity_cols)}"
+                    else:
+                        entity_noun = "records"
+                    if cond_kind == "exclusion":
+                        base_desc = f"number of {entity_noun}, {cond_desc}"
+                    else:
+                        base_desc = f"number of {entity_noun} where {cond_desc}"
                 else:
-                    entity_noun = "records"
-                if cond_kind == "exclusion":
-                    return f"number of {entity_noun}, {cond_desc}"
-                return f"number of {entity_noun} where {cond_desc}"
-            val_desc = _humanize_sql_expr(val_raw, ctx)
-            if cond_kind == "exclusion":
-                return f"{label} of {val_desc}, {cond_desc}"
-            return f"{label} of {val_desc} where {cond_desc}"
+                    val_desc = _humanize_sql_expr(val_raw, ctx)
+                    if cond_kind == "exclusion":
+                        base_desc = f"{label} of {val_desc}, {cond_desc}"
+                    else:
+                        base_desc = f"{label} of {val_desc} where {cond_desc}"
 
-    inner_desc = _humanize_sql_expr(inner_raw, ctx)
-    if _has_top_level_add_sub_words(inner_desc) or (" minus " in inner_desc or " plus " in inner_desc):
-        return f"{label} of ({inner_desc})"
-    return f"{label} of {inner_desc}"
+        if base_desc is None:
+            inner_desc = _humanize_sql_expr(inner_raw, ctx)
+            if _has_top_level_add_sub_words(inner_desc) or (" minus " in inner_desc or " plus " in inner_desc):
+                base_desc = f"{label} of ({inner_desc})"
+            else:
+                base_desc = f"{label} of {inner_desc}"
+
+    if filter_where:
+        f_kind, f_desc = describe_boolean(
+            filter_where,
+            alias_map=ctx.alias_map,
+            keep_table_prefix=multi_table,
+        )
+        if f_desc:
+            if f_kind == "exclusion":
+                if f_desc not in ctx.inline_exclusions:
+                    ctx.inline_exclusions.append(f_desc)
+                return f"{base_desc}, {f_desc}"
+            return f"{base_desc} where {f_desc}"
+    return base_desc
 
 
 def _humanize_sql_expr(
@@ -2216,6 +2389,30 @@ def _collect_clause_filters(
     """Collect inclusions, exclusions, and join/as-of rules from FROM JOINs,
     WHERE, and HAVING in a single SELECT block. Returns the block's alias_map."""
     alias_map, joins = _extract_from_joins(clause_map.get("FROM", ""))
+    multi_table = len(joins) > 0 or len(set(alias_map.values())) > 1
+    # Map left-joined alias/table -> (short_table_name, right-side join key columns)
+    # so only `<alias>.<join_key> IS NULL` is rewritten as an anti-join, leaving
+    # non-key nullable columns like `c.churned_at IS NULL` intact.
+    left_join_key_cols: dict[str, tuple[str, set[str]]] = {}
+    for j in joins:
+        if "LEFT" in j["join_kind"].upper():
+            short_t = j["target_table"].split(".")[-1]
+            aliases_for_j = {short_t.lower(), j["target_table"].lower()}
+            if j["alias"]:
+                aliases_for_j.add(j["alias"].lower())
+            key_cols: set[str] = set()
+            on_raw = _unwrap_outer_parens(j.get("on_clause") or "")
+            if on_raw:
+                for p in _split_top_level_and(on_raw):
+                    if _is_equi_join_key_pred(p):
+                        for tbl_ref, col_ref in re.findall(
+                            r"[`\"]?([A-Za-z_]\w*)[`\"]?\.[`\"]?([A-Za-z_]\w*)[`\"]?",
+                            p,
+                        ):
+                            if tbl_ref.lower() in aliases_for_j:
+                                key_cols.add(col_ref.lower())
+            for a_key in aliases_for_j:
+                left_join_key_cols[a_key] = (short_t, key_cols)
 
     # 1. JOIN ... ON non-key predicates, explicit date-basis joins, and SCD-2 as-of rules
     for join in joins:
@@ -2224,35 +2421,57 @@ def _collect_clause_filters(
         on_body = _unwrap_outer_parens(join["on_clause"])
         if not on_body:
             continue
-        raw_preds = _split_top_level_and(on_body)
-        date_basis_rules: list[str] = []
-        non_key_preds: list[str] = []
-        for p in raw_preds:
-            if _is_equi_join_key_pred(p):
-                d_rule = _extract_date_equi_join_rule(
-                    p, target_table=target, target_alias=join["alias"]
-                )
-                if d_rule and d_rule not in date_basis_rules:
-                    date_basis_rules.append(d_rule)
-            else:
-                non_key_preds.append(p)
-        if not non_key_preds and not date_basis_rules:
-            continue
-        scd2_rules, remaining = _pair_scd2_predicates(non_key_preds, target_alias=join["alias"])
-        per_join_rules: list[str] = list(date_basis_rules) + list(scd2_rules)
         join_scope = f"in {target} {join_kind}"
-        for pred in remaining:
-            kind, desc = _classify_predicate(pred)
-            if not desc:
+        per_join_rules: list[str] = []
+        if len(_split_top_level_or(on_body)) > 1:
+            kind, desc = describe_boolean(
+                on_body,
+                alias_map=alias_map,
+                keep_table_prefix=multi_table,
+                top_level_either=False,
+            )
+            if desc:
+                per_join_rules.append(desc)
+                tagged = f"{desc} ({join_scope})"
+                if kind == "exclusion":
+                    if tagged not in exclusions:
+                        exclusions.append(tagged)
+                else:
+                    if tagged not in inclusions:
+                        inclusions.append(tagged)
+        else:
+            raw_preds = _split_top_level_and(on_body)
+            date_basis_rules: list[str] = []
+            non_key_preds: list[str] = []
+            for p in raw_preds:
+                if _is_equi_join_key_pred(p):
+                    d_rule = _extract_date_equi_join_rule(
+                        p, target_table=target, target_alias=join["alias"]
+                    )
+                    if d_rule and d_rule not in date_basis_rules:
+                        date_basis_rules.append(d_rule)
+                else:
+                    non_key_preds.append(p)
+            if not non_key_preds and not date_basis_rules:
                 continue
-            per_join_rules.append(desc)
-            tagged = f"{desc} ({join_scope})"
-            if kind == "exclusion":
-                if tagged not in exclusions:
-                    exclusions.append(tagged)
-            else:
-                if tagged not in inclusions:
-                    inclusions.append(tagged)
+            scd2_rules, remaining = _pair_scd2_predicates(non_key_preds, target_alias=join["alias"])
+            per_join_rules = list(date_basis_rules) + list(scd2_rules)
+            for pred in remaining:
+                kind, desc = describe_boolean(
+                    pred,
+                    alias_map=alias_map,
+                    keep_table_prefix=multi_table,
+                )
+                if not desc:
+                    continue
+                per_join_rules.append(desc)
+                tagged = f"{desc} ({join_scope})"
+                if kind == "exclusion":
+                    if tagged not in exclusions:
+                        exclusions.append(tagged)
+                else:
+                    if tagged not in inclusions:
+                        inclusions.append(tagged)
         if per_join_rules:
             rule_line = f"{target} ({join_kind}): {'; '.join(per_join_rules)}"
             if scope_tag:
@@ -2260,12 +2479,30 @@ def _collect_clause_filters(
             if rule_line not in join_rules:
                 join_rules.append(rule_line)
 
-    # 2. WHERE and HAVING predicates (with SCD-2 interval pairing on WHERE too)
+    # 2. WHERE and HAVING predicates (respecting SQL precedence: AND binds tighter than OR)
     for clause_name in ("WHERE", "HAVING"):
         body = clause_map.get(clause_name, "")
         if not body:
             continue
-        preds = _split_top_level_and(body)
+        unwrapped_body = _unwrap_outer_parens(body)
+        or_branches = _split_top_level_or(unwrapped_body)
+        if len(or_branches) > 1:
+            _, combined = describe_boolean(
+                unwrapped_body,
+                alias_map=alias_map,
+                keep_table_prefix=multi_table,
+                top_level_either=True,
+            )
+            if combined:
+                if clause_name == "HAVING":
+                    combined = f"group filter: {combined}"
+                if scope_tag:
+                    combined = f"{combined} ({scope_tag})"
+                if combined not in inclusions:
+                    inclusions.append(combined)
+            continue
+
+        preds = _split_top_level_and(unwrapped_body)
         if clause_name == "WHERE":
             scd2_where, preds = _pair_scd2_predicates(preds)
             for s_rule in scd2_where:
@@ -2273,7 +2510,31 @@ def _collect_clause_filters(
                 if entry not in join_rules:
                     join_rules.append(entry)
         for pred in preds:
-            kind, desc = _classify_predicate(pred)
+            # Anti-join detection: LEFT JOIN <t> <alias> ON ... = <alias>.<key>
+            # ... WHERE <alias>.<key> IS NULL (restricted to actual join key columns).
+            anti_matched = False
+            if clause_name == "WHERE" and left_join_key_cols:
+                m_null = re.match(
+                    r"^[`\"]?([A-Za-z_]\w*)[`\"]?\.[`\"]?([A-Za-z_]\w*)[`\"]?\s+IS\s+NULL$",
+                    _unwrap_outer_parens(pred).strip(),
+                    re.I,
+                )
+                if m_null and m_null.group(1).lower() in left_join_key_cols:
+                    target_tbl, key_cols = left_join_key_cols[m_null.group(1).lower()]
+                    if m_null.group(2).lower() in key_cols:
+                        desc = f"rows with no matching {target_tbl}"
+                        if scope_tag:
+                            desc = f"{desc} ({scope_tag})"
+                        if desc not in inclusions:
+                            inclusions.append(desc)
+                        anti_matched = True
+            if anti_matched:
+                continue
+            kind, desc = describe_boolean(
+                pred,
+                alias_map=alias_map,
+                keep_table_prefix=multi_table,
+            )
             if not desc:
                 continue
             if clause_name == "HAVING":
@@ -2296,6 +2557,163 @@ def _collect_predicates(
 ) -> None:
     """Backward-compatible wrapper collecting WHERE, HAVING, and JOIN ON filters."""
     _collect_clause_filters(clause_map, inclusions, exclusions, [])
+
+
+def _strip_single_quoted_literals(sql_text: str) -> str:
+    """Replace single-quoted string contents with empty quotes for safe construct scanning."""
+    out: list[str] = []
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if ch == "'":
+            out.append("''")
+            i += 1
+            while i < n:
+                if sql_text[i] == "'" and i + 1 < n and sql_text[i + 1] == "'":
+                    i += 2
+                    continue
+                if sql_text[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_set_ops_with_kind(sql_text: str) -> list[tuple[str, str]]:
+    """Split a SQL query on top-level UNION [ALL|DISTINCT] / INTERSECT / EXCEPT.
+
+    Returns a list of `(operator_name, branch_sql)` tuples where the first branch
+    has `operator_name == ""` and subsequent branches carry the normalized
+    operator name (e.g. `"UNION ALL"`, `"EXCEPT"`, `"INTERSECT"`).
+    """
+    set_op_re = re.compile(r"\b(?:UNION(?:\s+ALL|\s+DISTINCT)?|INTERSECT|EXCEPT)\b", re.I)
+    branches: list[tuple[str, str]] = []
+    start = 0
+    pending_op = ""
+    depth = 0
+    in_single = False
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and sql_text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (i == 0 or not (sql_text[i - 1].isalnum() or sql_text[i - 1] == "_")):
+            m = set_op_re.match(sql_text, i)
+            if m:
+                chunk = sql_text[start:i].strip()
+                if chunk:
+                    branches.append((pending_op, chunk))
+                pending_op = " ".join(m.group(0).upper().split())
+                i = m.end()
+                start = i
+                continue
+        i += 1
+    tail = sql_text[start:].strip()
+    if tail:
+        branches.append((pending_op, tail))
+    return branches
+
+
+def _split_top_level_set_ops(sql_text: str) -> list[str]:
+    """Split a SQL query on top-level UNION [ALL] / INTERSECT / EXCEPT."""
+    return [branch for _, branch in _split_top_level_set_ops_with_kind(sql_text)]
+
+
+def _extract_derived_subqueries(sql_text: str) -> list[str]:
+    """Extract parenthesized `(SELECT ...)` derived tables inside FROM/JOIN clauses."""
+    found: list[str] = []
+    pat = re.compile(r"\b(?:FROM|JOIN)\s*\(", re.I)
+    for m in pat.finditer(sql_text):
+        open_idx = m.end() - 1
+        depth = 1
+        in_single = False
+        i = open_idx + 1
+        n = len(sql_text)
+        while i < n and depth > 0:
+            ch = sql_text[i]
+            if in_single:
+                if ch == "'" and i + 1 < n and sql_text[i + 1] == "'":
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if ch == "'":
+                in_single = True
+                i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            inner = sql_text[open_idx + 1 : i - 1].strip()
+            if re.match(r"^(?:WITH|SELECT)\b", inner, re.I):
+                found.append(inner)
+    return found
+
+
+def _has_comma_join(sql_text: str) -> bool:
+    """Return True if any SELECT block's FROM clause contains a top-level comma join."""
+    for branch in _split_top_level_set_ops(sql_text):
+        from_body = _extract_clauses(branch).get("FROM", "")
+        if from_body and len(_split_top_level(from_body, ",")) > 1:
+            return True
+    return False
+
+
+def _detect_complex_sql_constructs(sql_text: str) -> list[str]:
+    """Return human-readable names of complex SQL constructs that may be only partially summarized."""
+    unquoted = _strip_single_quoted_literals(sql_text)
+    constructs: list[str] = []
+    if re.search(r"\bUNION(?:\s+ALL)?\b", unquoted, re.I):
+        constructs.append("UNION")
+    if re.search(r"\b(?:INTERSECT|EXCEPT)\b", unquoted, re.I):
+        constructs.append("set operation")
+    if re.search(r"\bQUALIFY\b", unquoted, re.I):
+        constructs.append("QUALIFY")
+    if re.search(r"\bOVER\s*\(", unquoted, re.I):
+        constructs.append("window function")
+    if re.search(r"\bEXISTS\s*\(", unquoted, re.I):
+        constructs.append("EXISTS subquery")
+    if re.search(r"\bIN\s*\(\s*SELECT\b", unquoted, re.I):
+        constructs.append("IN subquery")
+    if re.search(
+        r"(?:=|<>|!=|<=|>=|<|>|,|\bSELECT|\bWHERE|\bAND|\bOR|\bCASE|\bWHEN|\bTHEN|\bELSE)\s*\(\s*SELECT\b",
+        unquoted,
+        re.I,
+    ):
+        constructs.append("scalar/correlated subquery")
+    if _has_comma_join(unquoted):
+        constructs.append("comma join")
+    if re.search(r"\bFILTER\s*\(\s*WHERE\b", unquoted, re.I):
+        constructs.append("FILTER (WHERE ...)")
+    return constructs
 
 
 def _extract_tables_from_sql(sql_fragment: str) -> list[str]:
@@ -2431,7 +2849,14 @@ def summarize_sql_contract(
         cte_profiles[cte_name.lower()] = profile
         cte_profiles_ordered.append(profile)
 
-    clauses = _extract_clauses(clean_sql)
+    # Split top-level set operations (UNION / UNION ALL / INTERSECT / EXCEPT)
+    # on the outermost query BEFORE extracting branch 1 clauses so set-op
+    # keywords and subsequent branches never bleed into branch 1 predicates.
+    outer_select_hits = _top_level_keyword_positions(clean_sql, ("SELECT",))
+    outer_sql = clean_sql[outer_select_hits[0][1]:] if outer_select_hits else clean_sql
+    set_branches_with_op = _split_top_level_set_ops_with_kind(outer_sql)
+    primary_branch_sql = set_branches_with_op[0][1] if set_branches_with_op else outer_sql
+    clauses = _extract_clauses(primary_branch_sql)
     inclusions: list[str] = []
     exclusions: list[str] = []
     join_rules: list[str] = []
@@ -2453,7 +2878,61 @@ def summarize_sql_contract(
             if tagged not in join_rules:
                 join_rules.append(tagged)
 
-    outer_alias_map = _collect_clause_filters(clauses, inclusions, exclusions, join_rules)
+    branch1_scope = "branch 1" if len(set_branches_with_op) > 1 else ""
+    outer_alias_map = _collect_clause_filters(
+        clauses, inclusions, exclusions, join_rules, scope_tag=branch1_scope
+    )
+
+    # Recurse into UNION / INTERSECT / EXCEPT branches and derived FROM/JOIN subqueries
+    # so filters inside combined branches or subqueries are surfaced cleanly.
+    if len(set_branches_with_op) > 1:
+        for b_idx, (op_name, branch_sql) in enumerate(set_branches_with_op[1:], start=2):
+            b_clauses = _extract_clauses(branch_sql)
+            if op_name.upper().startswith("EXCEPT"):
+                b_inc: list[str] = []
+                b_exc: list[str] = []
+                b_jrules: list[str] = []
+                _collect_clause_filters(b_clauses, b_inc, b_exc, b_jrules)
+                b_tables = _extract_tables_from_sql(branch_sql)
+                tbl_label = ", ".join(b_tables) if b_tables else f"branch {b_idx}"
+                detail_parts = b_inc + b_exc
+                if detail_parts:
+                    exc_line = (
+                        f"excludes rows from {tbl_label} where "
+                        f"{'; '.join(detail_parts)} (EXCEPT)"
+                    )
+                else:
+                    exc_line = f"excludes rows matching {tbl_label} (EXCEPT)"
+                if exc_line not in exclusions:
+                    exclusions.append(exc_line)
+                for jr in b_jrules:
+                    tagged_jr = f"EXCEPT branch {b_idx} -> {jr}"
+                    if tagged_jr not in join_rules:
+                        join_rules.append(tagged_jr)
+            else:
+                tag = f"{op_name} branch {b_idx}" if op_name else f"branch {b_idx}"
+                _collect_clause_filters(
+                    b_clauses, inclusions, exclusions, join_rules, scope_tag=tag
+                )
+    for sub_idx, sub_sql in enumerate(_extract_derived_subqueries(clean_sql), start=1):
+        sub_branches = _split_top_level_set_ops(sub_sql)
+        for sb_idx, sb_sql in enumerate(sub_branches, start=1):
+            tag = (
+                f"subquery {sub_idx} branch {sb_idx}"
+                if len(sub_branches) > 1
+                else (f"subquery {sub_idx}" if sub_idx > 1 else "subquery")
+            )
+            _collect_clause_filters(
+                _extract_clauses(sb_sql), inclusions, exclusions, join_rules, scope_tag=tag
+            )
+
+    complex_constructs = _detect_complex_sql_constructs(clean_sql)
+    complex_sql_warning = (
+        f"Complex SQL: partial plain-English summary "
+        f"(uses {', '.join(complex_constructs)}; review raw SQL before approving)"
+        if complex_constructs
+        else ""
+    )
 
     select_body = clauses.get("SELECT", "")
     distinct_prefix = False
@@ -2655,6 +3134,7 @@ def summarize_sql_contract(
         notes=tuple(notes_list),
         join_rules=tuple(join_rules),
         cte_steps=tuple(cte_steps),
+        complex_sql_warning=complex_sql_warning,
     )
 
 
@@ -2676,6 +3156,15 @@ _PHONE_RE = re.compile(
 # dollar and NPS floats are never mangled into `7712484.[REDACTED_ID]`.
 _LONG_DIGITS_RE = re.compile(r"(?<!\.)\b\d{10,}\b(?!\.\d)")
 _CARD_LIKE_RE = re.compile(r"\b(?:\d{4}[\s\-]){3}\d{4}\b")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:"
+    r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+    r"|\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|dapi[a-f0-9]{16,})\b"
+    r")"
+)
 
 _PII_COL_EXACT = frozenset({
     "email", "e_mail", "email_address", "user_email", "customer_email",
@@ -2851,7 +3340,8 @@ def _mask_cell_value(
             return _format_decimal_preview(col_name, Decimal(stripped))
         except InvalidOperation:
             return stripped
-    masked = _EMAIL_RE.sub("[REDACTED_EMAIL]", text)
+    masked = _SECRET_TOKEN_RE.sub("[REDACTED_TOKEN]", text)
+    masked = _EMAIL_RE.sub("[REDACTED_EMAIL]", masked)
     masked = _UUID_RE.sub("[REDACTED_ID]", masked)
     masked = _SSN_RE.sub("[REDACTED_SSN]", masked)
     masked = _CARD_LIKE_RE.sub("[REDACTED_ID]", masked)
@@ -3013,14 +3503,28 @@ def _ai_precheck_info(row: dict[str, str]) -> tuple[str, str]:
     return f"AI pre-check{model_tag}: {verdict}{reason_tag} (not human sign-off)", "ai-draft"
 
 
+def _steward_sql_tampered(row: dict[str, str]) -> bool:
+    """Return True if a human-reviewed row carries a stored sql_sha256 that does
+    not match its current gold_sql."""
+    if (row.get("source") or "").strip() != PERSON_SOURCE:
+        return False
+    stored = (row.get("sql_sha256") or "").strip()
+    if not stored:
+        return False
+    return not _sql_hash_matches(stored, row.get("gold_sql") or "")
+
+
 def _human_signoff_info(row: dict[str, str]) -> tuple[str, str, str]:
     """Return (label, status_class, preselected_decision) for genuine human
-    sign-off ONLY (never populated from model-reviewed drafts, and never
-    rendering a green approval badge on rejected rows)."""
+    sign-off ONLY (never populated from model-reviewed drafts, never carrying
+    forward stale approvals after SQL changes, and never rendering a green
+    approval badge on rejected rows)."""
     source = (row.get("source") or "").strip()
     verifier = (row.get(HUMAN_VERIFIED_COLUMN) or "").strip()
     if source != PERSON_SOURCE:
         return "Human sign-off: pending", "human-pending", ""
+    if _steward_sql_tampered(row):
+        return "Human sign-off: pending (SQL changed)", "human-pending", ""
     keep = (row.get("keep") or "").strip().lower()
     reason = (row.get("reason") or "").strip().lower()
     who = f" (by {verifier})" if verifier else ""
@@ -3113,10 +3617,33 @@ def _render_card(
         f" data-domains=\"{_e(','.join(d.lower() for d in domains))}\""
         if domains else ""
     )
+    sql_hash = compute_sql_sha256(sql)
+    sql_tampered = _steward_sql_tampered(row)
+    raw_verifier = (row.get(HUMAN_VERIFIED_COLUMN) or "").strip()
+    initial_verifier = (
+        raw_verifier
+        if ((row.get("source") or "").strip() == PERSON_SOURCE and not sql_tampered)
+        else ""
+    )
+    tamper_banner = (
+        f"    <div class=\"complex-sql-banner\" role=\"alert\">"
+        f"SQL changed since {_e(raw_verifier or 'steward')} approved; re-review required</div>\n"
+        if sql_tampered
+        else ""
+    )
+    complex_banner = (
+        f"    <div class=\"complex-sql-banner\" role=\"note\">{_e(contract.complex_sql_warning)}</div>\n"
+        if contract.complex_sql_warning
+        else ""
+    )
     note_req_cls = " note-required" if preselected == "wrong_definition" else ""
 
     return (
-        f"<article class=\"card{note_req_cls}\" data-candidate-id=\"{_e(cid)}\"{domain_attr}>\n"
+        f"<article class=\"card{note_req_cls}\" data-candidate-id=\"{_e(cid)}\""
+        f" data-sql-sha256=\"{_e(sql_hash)}\""
+        f" data-initial-verifier=\"{_e(initial_verifier)}\""
+        f" data-initial-decision=\"{_e(preselected)}\""
+        f" data-initial-note=\"{_e(existing_comment)}\"{domain_attr}>\n"
         f"  <div class=\"card-head\">\n"
         f"    <div class=\"card-meta\">\n"
         f"      <span class=\"pill pill-id\">{_e(cid)}</span>\n"
@@ -3131,6 +3658,8 @@ def _render_card(
         f"  <h2 class=\"question\">{_e(question)}</h2>\n"
         f"  <section class=\"contract\">\n"
         f"    <div class=\"section-label\">Plain-English Answer Contract</div>\n"
+        f"{tamper_banner}"
+        f"{complex_banner}"
         f"    <p class=\"contract-summary\">{_e(contract.summary)}</p>\n"
         f"    <dl class=\"kv-grid\">{dl_items}</dl>\n"
         f"  </section>\n"
@@ -3273,6 +3802,23 @@ button.warn-confirm-btn:hover { opacity: 0.92; }
   margin-bottom: 16px;
   font-size: 0.9rem;
 }
+.pack-footer {
+  margin-top: 24px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 0.78rem;
+  color: var(--muted);
+  text-align: right;
+}
+.pack-footer a {
+  color: inherit;
+  text-decoration: none;
+  opacity: 0.8;
+}
+.pack-footer a:hover {
+  text-decoration: underline;
+  opacity: 1;
+}
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -3289,6 +3835,16 @@ button.warn-confirm-btn:hover { opacity: 0.92; }
   margin-bottom: 10px;
 }
 .card-meta, .status-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.complex-sql-banner {
+  background: var(--pending-bg);
+  color: var(--pending-ink);
+  border: 1px solid #f59e0b;
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin: 0 0 10px;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
 .pill, .badge {
   display: inline-block;
   font-size: 0.78rem;
@@ -3437,11 +3993,44 @@ _STEWARD_JS = """
     }
   }
 
+  function updateSignoffBadge(card) {
+    var badge = card.querySelector('[data-role="human-signoff"]');
+    if (!badge) return;
+    var dec = selectedDecision(card);
+    var noteEl = card.querySelector('.business-note');
+    var noteVal = (noteEl && noteEl.value || '').trim();
+    var initDec = card.getAttribute('data-initial-decision') || '';
+    var initNote = (card.getAttribute('data-initial-note') || '').trim();
+    var initVerifier = (card.getAttribute('data-initial-verifier') || '').trim();
+    var curReviewer = (reviewerInput && reviewerInput.value || '').trim();
+    var untouched = Boolean(initVerifier && dec === initDec && noteVal === initNote);
+    var whoName = untouched ? initVerifier : (curReviewer || initVerifier);
+    var whoSuffix = whoName ? ' (by ' + whoName + ')' : '';
+    badge.classList.remove(
+      'human-pending', 'human-approved', 'human-wrong-definition',
+      'human-not-a-question', 'human-rejected'
+    );
+    if (dec === 'approve') {
+      badge.classList.add('human-approved');
+      badge.textContent = 'Human decision: Approved' + whoSuffix;
+    } else if (dec === 'wrong_definition') {
+      badge.classList.add('human-wrong-definition');
+      badge.textContent = 'Human decision: Wrong definition' + whoSuffix;
+    } else if (dec === 'not_a_question') {
+      badge.classList.add('human-not-a-question');
+      badge.textContent = 'Human decision: Not a business question' + whoSuffix;
+    } else {
+      badge.classList.add('human-pending');
+      badge.textContent = 'Human sign-off: pending';
+    }
+  }
+
   function syncCardValidation(card, showMissingError) {
     var dec = selectedDecision(card);
     var noteEl = card.querySelector('.business-note');
     var errEl = card.querySelector('.note-error');
     var noteVal = (noteEl && noteEl.value || '').trim();
+    updateSignoffBadge(card);
     if (dec === 'wrong_definition') {
       card.classList.add('note-required');
       if (noteEl) noteEl.required = true;
@@ -3472,7 +4061,8 @@ _STEWARD_JS = """
     var noteEl = card.querySelector('.business-note');
     initialState.items[cid] = {
       decision: selectedDecision(card),
-      note: (noteEl && noteEl.value) || ''
+      note: (noteEl && noteEl.value) || '',
+      sql_sha256: card.getAttribute('data-sql-sha256') || ''
     };
   });
 
@@ -3521,7 +4111,8 @@ _STEWARD_JS = """
       var noteEl = card.querySelector('.business-note');
       snapshot.items[cid] = {
         decision: selectedDecision(card),
-        note: (noteEl && noteEl.value) || ''
+        note: (noteEl && noteEl.value) || '',
+        sql_sha256: card.getAttribute('data-sql-sha256') || ''
       };
     });
     try {
@@ -3540,7 +4131,13 @@ _STEWARD_JS = """
     var items = state.items || {};
     cards.forEach(function (card) {
       var cid = card.getAttribute('data-candidate-id') || '';
+      var cardHash = card.getAttribute('data-sql-sha256') || '';
       var entry = items[cid];
+      // Do not restore a stale draft decision if the candidate SQL changed.
+      if (entry && entry.sql_sha256 && cardHash && entry.sql_sha256 !== cardHash) {
+        syncCardValidation(card, false);
+        return;
+      }
       var radios = card.querySelectorAll('input[type="radio"]');
       var noteEl = card.querySelector('.business-note');
       var targetDec = entry && typeof entry.decision === 'string' ? entry.decision : '';
@@ -3578,6 +4175,7 @@ _STEWARD_JS = """
     var missingNoteCards = [];
     cards.forEach(function (card) {
       var cid = card.getAttribute('data-candidate-id') || '';
+      var cardHash = card.getAttribute('data-sql-sha256') || '';
       var dec = selectedDecision(card);
       if (!dec) {
         undecidedIds.push(cid);
@@ -3592,11 +4190,18 @@ _STEWARD_JS = """
         return;
       }
       syncCardValidation(card, false);
+      var initDec = card.getAttribute('data-initial-decision') || '';
+      var initNote = (card.getAttribute('data-initial-note') || '').trim();
+      var initVerifier = (card.getAttribute('data-initial-verifier') || '').trim();
+      var effectiveVerifier = (initVerifier && dec === initDec && noteVal === initNote)
+        ? initVerifier
+        : reviewer;
       decisions.push({
         id: cid,
         decision: dec,
         business_note: noteVal,
-        human_verified_by: reviewer
+        human_verified_by: effectiveVerifier,
+        sql_sha256: cardHash
       });
     });
     if (missingNoteCards.length > 0) {
@@ -3684,7 +4289,10 @@ _STEWARD_JS = """
   });
 
   if (reviewerInput) {
-    reviewerInput.addEventListener('input', saveDraft);
+    reviewerInput.addEventListener('input', function () {
+      cards.forEach(updateSignoffBadge);
+      saveDraft();
+    });
   }
 
   if (domainSelect) {
@@ -3939,6 +4547,9 @@ def render_steward_review_html(
   <main>
 {cards_html}
   </main>
+  <footer class="pack-footer">
+    <a href="https://github.com/moutasemalakkad/context-lift" rel="noopener noreferrer">Generated by contextlift</a>
+  </footer>
 </div>
 <script>{_STEWARD_JS}</script>
 </body>
@@ -4001,11 +4612,18 @@ def import_steward_decisions(
     sheet = pathlib.Path(sheet_path)
     decisions_file = pathlib.Path(decisions_path)
     payload = json.loads(decisions_file.read_text(encoding="utf-8"))
+    schema_v1_plus = False
     if isinstance(payload, list):
         top_reviewer = ""
         items = payload
     elif isinstance(payload, dict):
         top_reviewer = str(payload.get(HUMAN_VERIFIED_COLUMN) or "").strip()
+        raw_sv = payload.get("schema_version")
+        if raw_sv is not None and str(raw_sv).strip() != "":
+            try:
+                schema_v1_plus = float(str(raw_sv).strip()) >= 1.0
+            except ValueError:
+                schema_v1_plus = True
         items = payload.get("decisions")
         if not isinstance(items, list):
             raise ValueError(f"{decisions_file}: missing 'decisions' list")
@@ -4021,7 +4639,7 @@ def import_steward_decisions(
         (row.get("id") or "").strip(): row for row in rows
     }
 
-    for required in ("keep", "reason", COMMENT_COLUMN, "source", HUMAN_VERIFIED_COLUMN):
+    for required in ("keep", "reason", COMMENT_COLUMN, "source", HUMAN_VERIFIED_COLUMN, "sql_sha256"):
         if required not in columns:
             columns.append(required)
     columns = ordered_columns(columns)
@@ -4051,6 +4669,26 @@ def import_steward_decisions(
             unknown_ids.append(cid)
             continue
 
+        raw_sql = row.get("gold_sql") or ""
+        current_hash = compute_sql_sha256(raw_sql)
+        approved_hash = str(entry.get("sql_sha256") or "").strip().lower()
+        if (schema_v1_plus or raw_sql.strip()) and not approved_hash:
+            raise ValueError(
+                f"candidate {cid!r}: missing sql_sha256 binding decision to gold_sql; "
+                "export decisions from the steward HTML pack or supply sql_sha256"
+            )
+        if approved_hash:
+            hash_matches = (
+                approved_hash == current_hash
+                or (len(approved_hash) == 12 and current_hash.startswith(approved_hash))
+            )
+            if not hash_matches:
+                raise ValueError(
+                    f"candidate {cid!r}: gold_sql changed since steward approval "
+                    f"(approved sql_sha256={approved_hash[:16]}, current={current_hash[:16]}); "
+                    "re-review required before importing decisions"
+                )
+
         if decision == "approve":
             row["keep"] = "yes"
             row["reason"] = "matches"
@@ -4069,6 +4707,7 @@ def import_steward_decisions(
             comments_added += 1
         row["source"] = PERSON_SOURCE
         row[HUMAN_VERIFIED_COLUMN] = reviewer
+        row["sql_sha256"] = current_hash if raw_sql.strip() else approved_hash
         updated += 1
 
     target = pathlib.Path(out_path) if out_path is not None else sheet

@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Curate-split-only context improvement suggestions (`contextlift suggest`).
 
 Translates `triage` failure buckets and negative `attribute` blame into
@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import pathlib
 import shlex
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +30,7 @@ from .harness import EvalReport, load_report
 from .io_atomic import atomic_write_text
 from .leakage import check_leakage
 from .lint import lint, lint_with_db
+from .runners.command import safe_subprocess_env
 from .triage import triage as triage_report
 
 
@@ -107,12 +110,15 @@ class SuggestResult:
         return "\n".join(lines) + "\n"
 
 
-def _load_id_set(path: str | pathlib.Path | None) -> set[str]:
+def _load_id_set(path: str | pathlib.Path | None, *, label: str = "id file") -> set[str]:
     if not path:
         return set()
     p = pathlib.Path(path)
     if not p.is_file():
-        return set()
+        raise SystemExit(
+            f"REFUSED: {label} not found: {p}. "
+            "Cannot verify holdout/curate split boundary when the ID file is missing."
+        )
     return {
         line.strip().split("#rep")[0]
         for line in p.read_text(encoding="utf-8").splitlines()
@@ -161,7 +167,7 @@ def _screen_candidate(
         leak_rep = check_leakage(holdout_golds, new_body)
         if leak_rep.findings:
             leak_clean = False
-            leak_notes = [f"{lf.question_id}: {lf.kind}" for lf in leak_rep.findings]
+            leak_notes = [f"{lf.gold_id}: {lf.kind}" for lf in leak_rep.findings]
 
     diff = "".join(
         difflib.unified_diff(
@@ -184,12 +190,13 @@ def suggest_patches(
     holdout_golds: list[tuple[str, str, str]] | None = None,
     db: str | None = None,
     proposer_cmd: str | None = None,
+    pass_env: Sequence[str] | None = None,
 ) -> SuggestResult:
     """Propose lint- and leak-screened context patches strictly from curate-set failures."""
     eval_rep = load_report(report) if isinstance(report, (str, pathlib.Path)) else report
     report_ids = {r.id.split("#rep")[0] for r in eval_rep.results}
 
-    holdout_ids = _load_id_set(holdout_ids_path)
+    holdout_ids = _load_id_set(holdout_ids_path, label="--holdout-ids")
     overlap = sorted(report_ids & holdout_ids)
     if overlap:
         raise SystemExit(
@@ -198,7 +205,7 @@ def suggest_patches(
             "Never curate from held-out questions."
         )
 
-    curate_ids = _load_id_set(curate_ids_path)
+    curate_ids = _load_id_set(curate_ids_path, label="--curate-ids")
     if curate_ids:
         outside = sorted(report_ids - curate_ids)
         if outside:
@@ -234,11 +241,13 @@ def suggest_patches(
             "tables": sorted(spec.schemas),
         }
         proc = subprocess.run(
-            shlex.split(proposer_cmd),
+            shlex.split(proposer_cmd, posix=(os.name != "nt")),
             shell=False,
             input=json.dumps(payload),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            env=safe_subprocess_env(pass_env),
             timeout=60,
         )
         if proc.returncode == 0 and proc.stdout.strip():

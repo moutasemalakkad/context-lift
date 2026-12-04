@@ -6,15 +6,14 @@
 #   deploy/cloud_run_job.sh run --workspace-gcs gs://BUCKET/ws classes ...
 #   deploy/cloud_run_job.sh sync gs://BUCKET/ws ./local_ws
 #
-# WHY THIS EXISTS, measured 2026-09-12. A corp Google account is refused by
-# the Conversational Analytics API with `access_denied: Account restricted`,
-# raised while minting the token. Five routes were tried:
+# Managed Workspace accounts can be refused by the Conversational Analytics API
+# with `access_denied: Account restricted` when minting OAuth tokens, and org
+# policies often disable downloaded service-account JSON keys.
 #
-#   the account directly                 Account restricted
+#   the user account directly            Account restricted
 #   a second project                     Account restricted (account, not project)
-#   service-account impersonation        Account restricted (the corp identity
-#                                        is still what asks for the token)
-#   a gcert refresh                      Account restricted (OAuth, not LOAS)
+#   service-account impersonation        Account restricted (user identity still mints token)
+#   re-authenticating OAuth credentials  Account restricted
 #   a downloaded service-account key     org policy: enforced: true
 #
 # On Cloud Run the machine IS the service account. Its metadata server hands

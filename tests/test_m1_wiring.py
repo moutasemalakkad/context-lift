@@ -320,7 +320,7 @@ def test_offline_csv_round_runs_without_tty_or_yes_or_budget(tmp_path, capsys):
         "--workspace", str(ws), "round",
         "--db", db, "--spec", str(spec), "--golds", golds,
         "--predictions-control", ctrl, "--predictions-treatment", treat,
-        "--target-lift", "100",
+        "--target-lift", "100", "--positive-control",
     ])
     out = capsys.readouterr().out
     assert code == 0, out
@@ -458,7 +458,7 @@ def test_round_default_workspace_ledger_resolves_split_and_never_burns_on_prefli
         "--workspace", str(ws), "round",
         "--db", db, "--spec", str(spec), "--golds", golds,
         "--predictions-control", ctrl, "--predictions-treatment", treat,
-        "--target-lift", "100",
+        "--target-lift", "100", "--positive-control",
     ]
     assert main(base_argv) == 0
     ledger_file = ws / "holdout_ledger.json"
@@ -792,7 +792,9 @@ def test_spreadsheet_csv_writers_neutralize_formula_injection(tmp_path):
     assert sheet_rows[0]["question"].startswith("'=HYPERLINK")
     assert sheet_rows[0]["gold_sql"] == "SELECT 1"
 
-    # Mark accepted and verify finish() strips the single guard quote cleanly.
+    # Mark accepted and verify finish() keeps spreadsheet formula cells guarded
+    # while strip_csv_guard recovers the exact original question text.
+    from context_lift.csv_safe import strip_csv_guard
     sheet_rows[0]["keep"] = "yes"
     sheet_rows[0]["reason"] = "matches"
     with sheet.open("w", newline="", encoding="utf-8") as handle:
@@ -802,7 +804,8 @@ def test_spreadsheet_csv_writers_neutralize_formula_injection(tmp_path):
     out_golds = tmp_path / "out_golds.csv"
     review.finish(sheet, out_golds)
     gold_rows = list(csv.DictReader(out_golds.open(newline="", encoding="utf-8")))
-    assert gold_rows[0]["question"] == '=HYPERLINK("http://evil","click")'
+    assert gold_rows[0]["question"] == "'=HYPERLINK(\"http://evil\",\"click\")"
+    assert strip_csv_guard(gold_rows[0]["question"]) == '=HYPERLINK("http://evil","click")'
     assert gold_rows[0]["gold_sql"] == "SELECT 1"
 
     # 3) round --run-out (run.csv) guards formula cells while preserving raw SQL columns.
@@ -825,7 +828,7 @@ def test_spreadsheet_csv_writers_neutralize_formula_injection(tmp_path):
     assert main([
         "round", "--db", db, "--spec", str(spec), "--golds", golds_path,
         "--predictions-control", ctrl, "--predictions-treatment", treat,
-        "--target-lift", "100", "--run-out", str(run_out),
+        "--target-lift", "100", "--positive-control", "--run-out", str(run_out),
     ]) == 0
     run_rows = list(csv.DictReader(run_out.open(newline="", encoding="utf-8")))
     assert run_rows

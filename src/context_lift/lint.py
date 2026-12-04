@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Refuse written context with a visible defect, before a round is paid for.
 
 The absence this fills. The framework gates the GOLD SET, sixteen defect
@@ -429,6 +429,7 @@ def _read_domain_dir(domain_dir: pathlib.Path, domain_name: str):
         AUTHORED_DIR,
         EXAMPLES_DIR,
         RULES_DIR,
+        SCHEMA_DIR,
         VOCABULARY_DIR,
         Spec,
         _read_examples,
@@ -444,6 +445,8 @@ def _read_domain_dir(domain_dir: pathlib.Path, domain_name: str):
         for path in sorted(rules_dir.glob("*.md")):
             sub.rules.append((f"{DOMAINS_DIR}/{domain_name}/{path.stem}",
                               path.read_text(encoding="utf-8")))
+    for path in _structured_files(domain_dir / SCHEMA_DIR):
+        _read_schema(path, sub, sub.schemas)
     for path in _structured_files(domain_dir / AUTHORED_DIR):
         _read_schema(path, sub, sub.authored)
     for path in _structured_files(domain_dir / VOCABULARY_DIR):
@@ -516,6 +519,7 @@ def load_domain_spec(
                     kept_terms.append(t)
             spec.terms = kept_terms
         spec.terms.extend(sub.terms)
+        spec.schemas.update(sub.schemas)
         spec.authored.update(sub.authored)
         spec.examples.extend(sub.examples)
 
@@ -1739,6 +1743,41 @@ def validate_literals_against_db(
     return findings, skipped
 
 
+def _verify_lint_db_accessible(db: str | None, executor) -> None:
+    """Fail closed when `--db` was explicitly supplied but does not exist or cannot open."""
+    if not db:
+        return
+    import pathlib
+
+    from .backends_db import normalize_duckdb_path, parse_db_spec
+    from .workspace import redact_uri_secrets
+
+    safe_db = redact_uri_secrets(db)
+    parsed = parse_db_spec(db)
+    if parsed.kind == "duckdb":
+        local_path = normalize_duckdb_path(parsed.spec)
+        if local_path != ":memory:" and not pathlib.Path(local_path).is_file():
+            raise FileNotFoundError(f"database file not found for --db: {safe_db}")
+    elif parsed.kind == "sqlite":
+        spec_str = parsed.spec
+        is_mem = (
+            spec_str == ":memory:"
+            or (spec_str.startswith("file:") and "mode=memory" in spec_str.lower())
+        )
+        if not is_mem:
+            local_sqlite = spec_str
+            if local_sqlite.startswith("sqlite:///"):
+                local_sqlite = local_sqlite[len("sqlite:///"):]
+            elif local_sqlite.startswith("file:"):
+                local_sqlite = local_sqlite[len("file:"):].split("?", 1)[0]
+            if not pathlib.Path(local_sqlite).is_file():
+                raise FileNotFoundError(f"database file not found for --db: {safe_db}")
+    if executor is not None:
+        probe = executor.execute("SELECT 1")
+        if not probe.ok:
+            raise RuntimeError(f"could not query --db {safe_db}: {probe.error}")
+
+
 def lint_with_db(
     spec,
     executor=None,
@@ -1755,8 +1794,11 @@ def lint_with_db(
     """
     report = lint(spec, gold_sql)
     if executor is None and db:
+        _verify_lint_db_accessible(db, None)
         from .backends_db import make_executor
         executor = make_executor(db, db_role=db_role)
+    if db and executor is not None:
+        _verify_lint_db_accessible(db, executor)
     if executor is None:
         report.skipped.append(
             "invalid enum literal: no database (--db) was given, so rule "
@@ -1779,12 +1821,265 @@ def _norm_metric_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
 
 
+def _strip_sql_qualifiers_outside_quotes(expr: str) -> str:
+    """Normalize LookML `${TABLE}.col` and table/alias qualifiers (`o.col`, `orders.col`)
+    to bare column names outside single-quoted string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(expr[i])
+                if expr[i] == "'" and i + 1 < n and expr[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                if expr[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        # LookML `${TABLE}.col`
+        if expr[i:].startswith("${table}."):
+            i += len("${table}.")
+            continue
+        # Identifier chain `a.b` or `schema.table.col` (not decimals like `1.5`)
+        prev_is_ident = bool(out) and (out[-1][-1].isalnum() or out[-1][-1] in ("_", "."))
+        if not prev_is_ident and (ch.isalpha() or ch == "_"):
+            m = re.match(r"([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)+)", expr[i:])
+            if m:
+                chain = m.group(1)
+                # Keep function/method calls intact only on last segment (`t.col` -> `col`)
+                out.append(chain.rsplit(".", 1)[-1])
+                i += len(chain)
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_char(expr: str, sep: str) -> list[str]:
+    """Split `expr` by single-character `sep` outside parens and single-quoted strings."""
+    parts: list[str] = []
+    depth = 0
+    in_single = False
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and expr[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch == sep:
+            parts.append(expr[start:i])
+            start = i + 1
+        i += 1
+    parts.append(expr[start:])
+    return parts
+
+
+def _unwrap_outer_parens_sql(s: str) -> str:
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        in_single = False
+        balanced = True
+        for idx, ch in enumerate(s):
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    balanced = False
+                    break
+        if balanced and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _canonicalize_sql_expr(s: str) -> str:
+    """Recursively unwrap redundant parens and flatten/sort commutative `+` and `*` trees."""
+    s = _unwrap_outer_parens_sql(s.strip())
+    if not s:
+        return ""
+
+    # Function call `fn(arg1, arg2, ...)`
+    m_fn = re.match(r"^([a-z_][a-z0-9_]*)\((.*)\)$", s)
+    if m_fn:
+        fn_name, inner = m_fn.group(1), m_fn.group(2)
+        # Verify the opening paren of fn_name matches the very last char
+        depth = 0
+        in_single = False
+        matches_end = True
+        open_pos = len(fn_name)
+        for idx in range(open_pos, len(s)):
+            ch = s[idx]
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    matches_end = False
+                    break
+        if matches_end and depth == 0:
+            args = [_canonicalize_sql_expr(a) for a in _split_top_level_char(inner, ",")]
+            return f"{fn_name}({','.join(args)})"
+
+    # Skip boolean/comparison expressions from arithmetic flattening; canonicalize their operands
+    if any(tok in s for tok in (" and ", " or ", "!=", "<=", ">=", "=", "<", ">")):
+        # Still unwrap redundant inner parens around simple atoms `(col)` -> `col`
+        s = re.sub(r"(?<![a-z0-9_])\(([a-z0-9_']+)\)", r"\1", s)
+        return s
+
+    # Top-level commutative `+` (only when no top-level `-` splits exist)
+    minus_parts = _split_top_level_char(s, "-")
+    plus_parts = _split_top_level_char(s, "+")
+    if len(plus_parts) > 1 and len(minus_parts) == 1:
+        flattened: list[str] = []
+        for p in plus_parts:
+            cp = _canonicalize_sql_expr(p)
+            sub_minus = _split_top_level_char(cp, "-")
+            sub_plus = _split_top_level_char(cp, "+")
+            if len(sub_plus) > 1 and len(sub_minus) == 1:
+                flattened.extend(sub_plus)
+            else:
+                flattened.append(cp)
+        return "+".join(sorted(x for x in flattened if x))
+
+    # Top-level commutative `*` (only when no top-level `/` or `+`/`-` splits exist)
+    div_parts = _split_top_level_char(s, "/")
+    mul_parts = _split_top_level_char(s, "*")
+    if len(mul_parts) > 1 and len(div_parts) == 1 and len(plus_parts) == 1 and len(minus_parts) == 1:
+        flattened = []
+        for p in mul_parts:
+            cp = _canonicalize_sql_expr(p)
+            sub_div = _split_top_level_char(cp, "/")
+            sub_mul = _split_top_level_char(cp, "*")
+            sub_add = _split_top_level_char(cp, "+")
+            sub_sub = _split_top_level_char(cp, "-")
+            if len(sub_mul) > 1 and len(sub_div) == 1 and len(sub_add) == 1 and len(sub_sub) == 1:
+                flattened.extend(sub_mul)
+            else:
+                flattened.append(cp)
+        return "*".join(sorted(x for x in flattened if x))
+
+    return s
+
+
+def _norm_sql_piece(piece: str) -> str:
+    """Normalize a SQL expression or predicate fragment for equivalence checks."""
+    s = (piece or "").strip().lower()
+    if not s:
+        return ""
+    # Normalize LookML filter syntax `col is not "val"` / `col is "val"` before stripping quotes
+    s = re.sub(
+        r"\b([a-z_][a-z0-9_.]*)\s+is\s+not\s+\"([^\"]*)\"",
+        r"\1!='\2'",
+        s,
+    )
+    s = re.sub(
+        r"\b([a-z_][a-z0-9_.]*)\s+is\s+\"([^\"]*)\"",
+        r"\1='\2'",
+        s,
+    )
+    s = re.sub(
+        r"\b([a-z_][a-z0-9_.]*)\s+is\s+not\s+'([^']*)'",
+        r"\1!='\2'",
+        s,
+    )
+    s = re.sub(
+        r"\b([a-z_][a-z0-9_.]*)\s+is\s+'([^']*)'",
+        r"\1='\2'",
+        s,
+    )
+    s = s.replace("<>", "!=")
+    # Remove identifier quotes while keeping single-quoted string literals intact.
+    s = s.replace("`", "").replace('"', "")
+    # Normalize table aliases / qualifiers (`o.amount`, `orders.amount`, `${TABLE}.amount`)
+    s = _strip_sql_qualifiers_outside_quotes(s)
+    # Canonicalize whitespace around operators and punctuation.
+    s = re.sub(r"\s*([(),*/=<>!+-])\s*", r"\1", s)
+    # Restore clean spacing around multi-char operators and SQL keywords.
+    s = re.sub(r"([!=<>])=", r"\1=", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return _canonicalize_sql_expr(s)
+
+
 def _norm_sql_signature(sql: str, restricted_to: str = "") -> str:
-    """Canonical whitespace/quote/case-insensitive signature for formula comparison."""
-    combined = f"{sql or ''} {restricted_to or ''}".strip().lower()
-    combined = re.sub(r"[`\"']", "", combined)
-    combined = re.sub(r"\s+", " ", combined)
-    return combined
+    """Canonical whitespace/quote/case/commutativity-normalized signature for formula comparison."""
+    raw = (sql or "").strip()
+    if "`" in raw:
+        from .compiler import _compile_rule_expression
+
+        raw = _compile_rule_expression(raw)
+
+    # Split core expression and optional FILTER (WHERE ...) / WHERE ... / restricted_to predicates
+    core = raw
+    filter_parts: list[str] = []
+    m_filt = re.search(r"\bFILTER\s*\(\s*WHERE\s+(.+)\)\s*$", core, re.I)
+    if m_filt:
+        filter_parts.append(m_filt.group(1).strip())
+        core = core[: m_filt.start()].strip()
+    else:
+        m_where = re.search(r"\bWHERE\s+(.+)$", core, re.I)
+        if m_where:
+            filter_parts.append(m_where.group(1).strip())
+            core = core[: m_where.start()].strip()
+
+    if restricted_to and restricted_to.strip():
+        filter_parts.append(re.sub(r"^\s*WHERE\s+", "", restricted_to.strip(), flags=re.I))
+
+    norm_core = _norm_sql_piece(core)
+    norm_preds: list[str] = []
+    for fchunk in filter_parts:
+        for pred in re.split(r"\bAND\b", fchunk, flags=re.I):
+            np = _norm_sql_piece(pred)
+            if np:
+                norm_preds.append(np)
+    norm_preds = sorted(set(norm_preds))
+    if norm_preds:
+        return f"{norm_core}|where:{'&'.join(norm_preds)}"
+    return norm_core
+
+
+def _norm_enum_col_key(col_key: str) -> str:
+    """Key cross-layer enum checks preserving `schema.table.column` when qualified
+    so same-named tables in distinct schemas never collide."""
+    parts = [p.strip("`\"' ").lower() for p in str(col_key or "").split(".") if p.strip("`\"' ")]
+    if len(parts) >= 3:
+        return ".".join(parts[-3:])
+    if len(parts) == 2:
+        return f"{parts[0]}.{parts[1]}"
+    return parts[0] if parts else ""
 
 
 def lint_cross_layer(
@@ -1842,10 +2137,22 @@ def lint_cross_layer(
             )
 
     if executor is None and db:
+        _verify_lint_db_accessible(db, None)
         from .backends_db import make_executor
         executor = make_executor(db, db_role=db_role)
+    if db and executor is not None:
+        _verify_lint_db_accessible(db, executor)
 
     for layer_name, sem_model in layers:
+        for bad_path, bad_err in (getattr(sem_model, "unreadable", ()) or ()):
+            combined_report.findings.append(Finding(
+                check="unreadable semantic file",
+                severity=REFUSE,
+                where=f"{layer_name}: {bad_path}",
+                detail=f"failed to parse semantic layer file ({bad_err}); refusing rather than silently passing.",
+                basis="unparseable semantic YAML/JSON files hide broken definitions and must fail closed",
+            ))
+
         layer_spec = semantic_model_to_spec(sem_model, label=layer_name)
         combined_report.rules_seen += len(getattr(sem_model, "metrics", ()))
         combined_report.columns_seen += len(getattr(sem_model, "dimensions", ()))
@@ -1860,9 +2167,9 @@ def lint_cross_layer(
             )
 
         for col_key, vals in (getattr(sem_model, "accepted_values", {}) or {}).items():
-            norm_col = col_key.lower().rsplit(".", 1)[-1] if "." in col_key else col_key.lower()
+            norm_col = _norm_enum_col_key(col_key)
             val_set = {str(v).strip() for v in vals if str(v).strip()}
-            if val_set:
+            if norm_col and val_set:
                 enums_by_col.setdefault(norm_col, []).append((layer_name, val_set))
 
         if executor is not None:
@@ -1907,6 +2214,21 @@ def lint_cross_layer(
             ))
 
     # Detect accepted_values / enum contradictions across layers.
+    # Keep distinct `schema.table.col` keys completely separate so `finance.orders.status`
+    # and `sales.orders.status` never collide; only match an unqualified `table.col`
+    # against a single unambiguous `schema.table.col` when no other schema shares `table.col`.
+    two_part_to_qualified: dict[str, set[str]] = {}
+    for k in enums_by_col:
+        parts = k.split(".")
+        if len(parts) == 3:
+            two_part_to_qualified.setdefault(f"{parts[1]}.{parts[2]}", set()).add(k)
+    for k2 in list(enums_by_col):
+        if len(k2.split(".")) == 2:
+            matches = two_part_to_qualified.get(k2, set())
+            if len(matches) == 1:
+                target_k3 = next(iter(matches))
+                enums_by_col[target_k3].extend(enums_by_col.pop(k2))
+
     for col_name, entries in sorted(enums_by_col.items()):
         by_layer_vals: dict[str, set[str]] = {}
         for lname, vset in entries:
@@ -1953,7 +2275,7 @@ def lint(spec, gold_sql: list[str] | None = None) -> LintReport:
         report.skipped.append(
             "unknown column and ambiguous column: the spec carries no column "
             "names, so there is nothing to check a rule against. Run "
-            "`scripts/spec_schema.py` to write them")
+            "`contextlift init` or `contextlift spec-schema` to write them")
     if not gold_sql:
         report.skipped.append(
             "no question would change: no answer keys were given (--golds), "

@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The first draft of the rules a failure bucket is asking for.
 
 Triage says what kind of wrong the agent is; this reads the failing questions

@@ -1,3 +1,5 @@
+# Copyright 2026 Moutasem Akkad
+# SPDX-License-Identifier: Apache-2.0
 """Sort wrong answers into failure shapes, so curation has a target.
 
 After a scoring run you know the rate. Triage answers the next question: of the

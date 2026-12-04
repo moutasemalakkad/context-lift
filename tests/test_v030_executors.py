@@ -151,8 +151,8 @@ def test_role_validation_rejects_sql_injection():
         PostgresExecutor("postgresql://localhost/db", db_role='reader"; DROP TABLE x; --', connect_fn=lambda _: None)
     with pytest.raises(ValueError, match="invalid --db-role"):
         SnowflakeExecutor("snowflake://acct/db/sch", db_role="ROLE; DROP TABLE x", connect_fn=lambda **_: None)
-    with pytest.raises(ValueError, match="invalid --db-role"):
-        DatabricksExecutor("databricks://host/sql/1.0/wh", db_role="a b", connect_fn=lambda **_: None)
+    with pytest.raises(ValueError, match="not supported"):
+        DatabricksExecutor("databricks://host/sql/1.0/wh", db_role="fin_ro", connect_fn=lambda **_: None)
 
 
 def test_snowflake_executor_role_timeout_row_cap_and_metadata():
@@ -209,16 +209,16 @@ def test_databricks_executor_caller_identity_and_read_only_rail():
 
     ex = DatabricksExecutor(
         "databricks://dapi_tok@adb-99.cloud.databricks.com/sql/1.0/warehouses/wh1?catalog=main&schema=fin",
-        db_role="fin_rls_user",
         connect_fn=fake_connect,
     )
     assert isinstance(ex, Executor)
+    assert ex.db_role_enforced is False
     res = ex.execute("SELECT region, rev FROM main.fin.orders")
     assert res.ok
     assert res.rows == [{"region": "EMEA", "rev": 42.0}]
     assert seen_kwargs[0]["catalog"] == "main"
     assert seen_kwargs[0]["schema"] == "fin"
-    assert ("X-ContextLift-Caller-Role", "fin_rls_user") in seen_kwargs[0]["http_headers"]
+    assert "http_headers" not in seen_kwargs[0]
 
     for bad in (
         "OPTIMIZE main.fin.orders",

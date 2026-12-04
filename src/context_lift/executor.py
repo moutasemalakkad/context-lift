@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Database backends behind one interface.
 
 The harness, gate, and judge only ever need "run this SQL, give me rows".
@@ -158,7 +158,7 @@ _FILE_READ_EXACT = frozenset({
     "parquet_kv_metadata", "parquet_bloom_probe",
 })
 
-# DuckDB / engine introspection, network, and attach functions.
+# DuckDB / engine introspection, network, and attach functions/views.
 _ENGINE_METADATA_EXACT = frozenset({
     "current_setting",
     "duckdb_secrets", "duckdb_settings", "duckdb_databases",
@@ -172,14 +172,33 @@ _ENGINE_METADATA_EXACT = frozenset({
     "sqlite_attach", "postgres_attach", "mysql_attach",
     "sqlite_query", "postgres_query", "mysql_query",
     "load_aws_credentials", "which_secret", "load_extension",
-    # Postgres filesystem, large-object, dblink, and admin session controls.
-    "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_stat_file",
+    # Postgres filesystem, large-object, dblink, catalog introspection, and admin controls.
+    "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_ls_logdir",
+    "pg_ls_waldir", "pg_ls_tmpdir", "pg_stat_file",
+    "pg_settings", "pg_stat_activity", "pg_authid", "pg_shadow",
     "lo_import", "lo_export", "lo_get", "lo_put",
     "dblink", "dblink_exec", "dblink_connect", "dblink_connect_u",
     "pg_terminate_backend", "pg_cancel_backend", "set_config",
     "pg_reload_conf", "pg_rotate_logfile", "pg_copy_logical_replication_slot",
-    # Databricks / cloud external AI and HTTP exfiltration functions.
-    "ai_query", "ai_generate_text", "ai_classify", "ai_extract", "http_request",
+    "pg_notify",
+    # Databricks / cloud external AI, streaming state, and HTTP exfiltration functions.
+    "ai_query", "ai_gen", "ai_generate_text", "ai_classify", "ai_extract",
+    "ai_summarize", "ai_translate", "ai_similarity", "ai_analyze_sentiment",
+    "ai_fix_grammar", "ai_mask", "http_request", "cloud_files_state",
+})
+
+# Blocked only when invoked as a function call `name(...)` (avoids false positives on
+# benign table or column names such as a table literally named `secret`).
+_BLOCKED_CALL_ONLY_EXACT = frozenset({
+    "query_to_xml", "query_to_json",
+    "setval", "nextval", "pg_notify",
+    "get_presigned_url", "infer_schema",
+    "java_method", "reflect", "secret", "try_secret",
+    "vector_search", "cloud_files_state",
+})
+
+_DATABRICKS_FILE_FORMATS = frozenset({
+    "csv", "json", "parquet", "delta", "orc", "avro", "text", "binaryfile", "xml",
 })
 
 
@@ -444,6 +463,11 @@ def _iter_sql_tokens(
                 yield tok
                 at = end
                 continue
+
+        # Postgres Unicode-escaped identifiers `U&"..."` can smuggle blocked function
+        # or catalog names past denylist checks (e.g. U&"pg_\0072ead_file"). Fail closed.
+        if ch in ("U", "u") and at + 2 < n and text[at + 1] == "&" and text[at + 2] == '"':
+            raise _LexError("Unicode-escaped identifiers (U&\"...\") are not allowed")
 
         # SQLite / standard SQL hex blob literal X'...' / x'...'
         if ch in ("X", "x") and d in ("", "sqlite", "duckdb") and at + 1 < n and text[at + 1] == "'":
@@ -868,6 +892,8 @@ def _check_statement_slice(
             sub += 1
         if sub < end and tokens[sub].kind == "WORD":
             sub_upper = tokens[sub].value.upper()
+            if head_upper == "SHOW" and sub_upper == "ALL":
+                return "rejected: blocked engine introspection command (SHOW ALL)"
             if sub_upper in _FORBIDDEN_COMMAND_KEYWORDS:
                 return NOT_READ_ONLY
             if sub_upper == "WITH":
@@ -914,6 +940,45 @@ def _check_statement_slice(
                 j += 1
             if j < end and tokens[j].kind == "WORD" and tokens[j].value.upper() in _FORBIDDEN_COMMAND_KEYWORDS:
                 return NOT_READ_ONLY
+        elif tok.kind == "WORD" and tok.value.upper() == "INTO":
+            # Block `SELECT ... INTO tbl`, while allowing DuckDB/SQL `UNPIVOT ... INTO NAME ...`
+            prev_tok = tokens[i - 1] if i > start else None
+            next_tok = tokens[i + 1] if i + 1 < end else None
+            is_unpivot_into = (
+                head_upper in ("UNPIVOT", "PIVOT")
+                or (next_tok is not None and next_tok.kind == "WORD" and next_tok.value.upper() == "NAME")
+            )
+            if not is_unpivot_into and not (
+                prev_tok is not None
+                and (
+                    (prev_tok.kind == "PUNCT" and prev_tok.value == ".")
+                    or (prev_tok.kind == "WORD" and prev_tok.value.upper() == "AS")
+                )
+            ):
+                return "rejected: SELECT INTO creates a table and is not read-only"
+        elif tok.kind == "WORD" and tok.value.upper() == "FOR":
+            # Reject row-locking clauses: FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE
+            j = i + 1
+            if j < end and tokens[j].kind == "WORD":
+                w1 = tokens[j].value.upper()
+                if w1 in ("UPDATE", "SHARE"):
+                    return f"rejected: row-locking clause (FOR {w1}) is not read-only"
+                if (
+                    w1 == "KEY"
+                    and j + 1 < end
+                    and tokens[j + 1].kind == "WORD"
+                    and tokens[j + 1].value.upper() == "SHARE"
+                ):
+                    return "rejected: row-locking clause (FOR KEY SHARE) is not read-only"
+                if (
+                    w1 == "NO"
+                    and j + 2 < end
+                    and tokens[j + 1].kind == "WORD"
+                    and tokens[j + 1].value.upper() == "KEY"
+                    and tokens[j + 2].kind == "WORD"
+                    and tokens[j + 2].value.upper() == "UPDATE"
+                ):
+                    return "rejected: row-locking clause (FOR NO KEY UPDATE) is not read-only"
         i += 1
     return None
 
@@ -1024,10 +1089,14 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
                 )
             if (
                 fn_lower in _ENGINE_METADATA_EXACT
+                or fn_lower in _BLOCKED_CALL_ONLY_EXACT
                 or fn_lower.startswith("duckdb_")
                 or fn_lower.startswith("system$")
                 or fn_lower.endswith("_attach")
                 or fn_lower.startswith("http_")
+                or fn_lower.startswith("lo_")
+                or "_to_xml" in fn_lower
+                or (fn_lower.startswith("pg_") and "replication" in fn_lower)
             ):
                 return f"rejected: blocked engine or network function ({fn_lower})"
             if len(parts) >= 2 and parts[-2].lower() == "cortex":
@@ -1044,7 +1113,9 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
 
         # Bare table-valued pragma_* and duckdb_* catalog tables without parentheses
         # (e.g. SELECT * FROM duckdb_tables, SELECT * FROM main.duckdb_columns,
-        # SELECT * FROM emp, duckdb_views, SELECT * FROM pragma_database_list).
+        # SELECT * FROM emp, duckdb_views, SELECT * FROM pragma_database_list),
+        # Snowflake `@stage` file queries, and Databricks `<fmt>.\`/path\`` refs
+        # (including after LATERAL).
         check_table_pos = False
         if tok.kind == "WORD":
             upper = tok.value.upper()
@@ -1057,7 +1128,43 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
             check_table_pos = True
 
         if check_table_pos and idx + 1 < n:
-            name = _table_ref_leaf(tokens, idx + 1)
+            ref_idx = idx + 1
+            while ref_idx < n and (
+                (
+                    tokens[ref_idx].kind == "WORD"
+                    and tokens[ref_idx].value.upper() in ("LATERAL", "ONLY", "TABLE")
+                )
+                or (tokens[ref_idx].kind == "PUNCT" and tokens[ref_idx].value == "(")
+            ):
+                ref_idx += 1
+            if ref_idx >= n:
+                continue
+            next_tok = tokens[ref_idx]
+            # Snowflake stage file reads: FROM @my_stage/file.csv, FROM @~, FROM @%tbl
+            if next_tok.kind == "PUNCT" and next_tok.value == "@":
+                return "rejected: reads a stage file directly (@stage)"
+            # Databricks direct file format table reads: FROM <fmt>.`/path`, FROM LATERAL parquet.`/path`,
+            # FROM (parquet.`/path`), FROM delta."/path"
+            if (
+                ref_idx + 2 < n
+                and next_tok.kind in ("WORD", "IDENT", "DQUOTE")
+                and tokens[ref_idx + 1].kind == "PUNCT"
+                and tokens[ref_idx + 1].value == "."
+            ):
+                fmt_prefix = next_tok.value.lower()
+                rhs_tok = tokens[ref_idx + 2]
+                if fmt_prefix == "binaryfile":
+                    return "rejected: reads raw files directly (binaryfile.)"
+                if fmt_prefix in _DATABRICKS_FILE_FORMATS and (
+                    rhs_tok.kind in ("IDENT", "STRING")
+                    or (
+                        rhs_tok.kind == "DQUOTE"
+                        and (d == "databricks" or "/" in rhs_tok.value or "\\" in rhs_tok.value or ":" in rhs_tok.value)
+                    )
+                    or (d == "databricks" and fmt_prefix == "text")
+                ):
+                    return f"rejected: reads raw files directly ({fmt_prefix}.)"
+            name = _table_ref_leaf(tokens, ref_idx)
             if name:
                 if name.startswith("pragma_") and (d == "duckdb" or name != "pragma_table_info"):
                     return f"rejected: blocked engine or network function ({name})"
@@ -1635,7 +1742,7 @@ class DuckDBExecutor:
         except ImportError as missing:  # pragma: no cover - import guard
             raise SystemExit(
                 "DuckDB is not installed. `pip install contextlift[duckdb]`, or "
-                "`uv pip install duckdb`. It is an optional extra so the core "
+                '`pip install "contextlift[duckdb]"`. It is an optional extra so the core '
                 "stays dependency-free") from missing
         db_str = str(self.database)
         _validate_local_db_path(
@@ -2141,6 +2248,12 @@ class BigQueryExecutor:
     ):
         if max_result_bytes is not None and max_result_bytes <= 0:
             raise ValueError("max_result_bytes must be positive")
+        if isinstance(db_role, str) and db_role.strip():
+            raise ValueError(
+                "--db-role is not supported on BigQuery because BigQuery does not enforce "
+                "SQL-session role switching; authenticate with a least-privilege service account "
+                "or IAM impersonation instead."
+            )
         self._bq = _load_bigquery()
         self.project = project
         self.dataset = dataset
@@ -2151,7 +2264,8 @@ class BigQueryExecutor:
         self.timeout_seconds = timeout_seconds
         self.use_query_cache = use_query_cache
         self.max_result_bytes = max_result_bytes
-        self.db_role = db_role.strip() if isinstance(db_role, str) and db_role.strip() else None
+        self.db_role = None
+        self.db_role_enforced = False
         # what the executed jobs reported; the CLI writes this into the run
         # manifest as telemetry. elapsed_seconds is wall-clock time from the
         # first call to the end of the last one, dry-runs included: the time
@@ -2549,6 +2663,7 @@ class PostgresExecutor:
         uri_role = (query.get("role") or [None])[0]
         raw_role = db_role if db_role is not None else uri_role
         self.db_role = _validate_sql_role(raw_role) if raw_role else None
+        self.db_role_enforced = bool(self.db_role)
         # Strip non-libpq `role` query parameter before passing DSN to psycopg.
         if "role" in query:
             clean_query = {k: v for k, v in query.items() if k != "role"}
@@ -2574,12 +2689,25 @@ class PostgresExecutor:
     def _open_connection(self):
         if self._connect_fn is not None:
             return self._connect_fn(self.dsn)
-        return self._driver.connect(self.dsn)
+        return self._driver.connect(self.dsn, options="-c default_transaction_read_only=on")
 
     def _configure_session(self, conn: Any) -> None:
+        # Enforce connection-level read-only BEFORE opening any transaction so
+        # `SET SESSION CHARACTERISTICS` takes immediate effect for the very first query.
+        if hasattr(conn, "autocommit"):
+            try:
+                conn.autocommit = True
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(conn, "read_only"):
+            try:
+                conn.read_only = True
+            except Exception:  # noqa: BLE001
+                pass
         cur = conn.cursor()
         try:
             cur.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            cur.execute("SET default_transaction_read_only = on")
             if self.timeout_seconds is not None and self.timeout_seconds > 0:
                 ms = max(1, int(self.timeout_seconds * 1000))
                 cur.execute(f"SET statement_timeout = {ms}")
@@ -2699,8 +2827,10 @@ class SnowflakeExecutor:
         if raw_role:
             self.db_role: str | None = _validate_sql_role(raw_role)
             self.params["role"] = self.db_role
+            self.db_role_enforced = True
         else:
             self.db_role = None
+            self.db_role_enforced = False
         self.row_cap = row_cap
         self.timeout_seconds = timeout_seconds
         self.max_result_bytes = max_result_bytes
@@ -2832,7 +2962,14 @@ class DatabricksExecutor:
         self.uri = uri
         self.params = parse_databricks_uri(uri)
         raw_role = db_role if db_role is not None else self.params.pop("role", None)
-        self.db_role = _validate_sql_role(raw_role) if raw_role else None
+        if isinstance(raw_role, str) and raw_role.strip():
+            raise ValueError(
+                "--db-role is not supported on Databricks SQL because session-level role switching "
+                "is not enforced by the driver; authenticate with a least-privilege Databricks token "
+                "or service principal instead."
+            )
+        self.db_role = None
+        self.db_role_enforced = False
         self.row_cap = row_cap
         self.timeout_seconds = timeout_seconds
         self.max_result_bytes = max_result_bytes
@@ -2854,10 +2991,6 @@ class DatabricksExecutor:
         kwargs = dict(self.params)
         if "access_token" not in kwargs and os.environ.get("DATABRICKS_TOKEN"):
             kwargs["access_token"] = os.environ["DATABRICKS_TOKEN"]
-        if self.db_role:
-            headers = dict(kwargs.get("http_headers") or {})
-            headers["X-ContextLift-Caller-Role"] = self.db_role
-            kwargs["http_headers"] = list(headers.items())
         if self._connect_fn is not None:
             return self._connect_fn(**kwargs)
         return self._driver.connect(**kwargs)

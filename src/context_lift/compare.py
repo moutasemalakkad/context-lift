@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Execution / denotation comparison between two SQL result sets.
 
 This is the Spider/BIRD "execution accuracy" metric: rather than comparing

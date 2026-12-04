@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Pick a database by its `--db` value, and the two commands that read a
 warehouse's metadata: `schema` and `log`.
 
@@ -163,6 +163,24 @@ def is_remote_warehouse(spec: str | None) -> bool:
     ))
 
 
+def normalize_duckdb_path(raw_spec: str) -> str:
+    """Normalize a DuckDB path or `duckdb://` URI across POSIX and Windows.
+
+    Handles `duckdb:///:memory:` -> `:memory:` and strips the leading slash
+    before Windows drive letters (`duckdb:///C:/data/db.duckdb` -> `C:/data/db.duckdb`).
+    """
+    path = raw_spec
+    if path.startswith("duckdb://"):
+        path = path[len("duckdb://"):]
+        while path.startswith("//"):
+            path = path[1:]
+    if path in ("", ":memory:", "/:memory:"):
+        return ":memory:"
+    if len(path) >= 3 and path[0] == "/" and path[1].isalpha() and path[2] == ":":
+        path = path[1:]
+    return path
+
+
 def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
                   row_cap: int | None = DEFAULT_ROW_CAP,
                   maximum_bytes_billed: int = DEFAULT_MAX_BYTES,
@@ -182,12 +200,7 @@ def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SEC
     parsed = parse_db_spec(spec)
     if parsed.kind == "duckdb":
         from .executor import DuckDBExecutor
-        if parsed.spec.startswith("duckdb://"):
-            path = parsed.spec[len("duckdb://"):]
-            while path.startswith("//"):
-                path = path[1:]
-        else:
-            path = parsed.spec
+        path = normalize_duckdb_path(parsed.spec)
         return DuckDBExecutor(path, row_cap=row_cap,
                               timeout_seconds=timeout_seconds,
                               memory_limit=memory_limit,
@@ -870,11 +883,13 @@ DEMAND_COLUMNS = ["dataset", "jobs", "distinct_shapes", "distinct_accounts",
 def _write_columns(rows: list[dict], path: str, columns: list[str]) -> int:
     """Only the named columns reach the file: the window totals demand_sql
     puts on every row are printed, not stored."""
+    from .csv_safe import csv_safe_row
+
     with open(path, "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         for row in rows:
-            writer.writerow({k: row.get(k) for k in columns})
+            writer.writerow(csv_safe_row({k: row.get(k) for k in columns}, skip_columns=("sql",)))
     return len(rows)
 
 

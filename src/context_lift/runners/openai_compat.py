@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Zero-dependency stdlib HTTP runners for OpenAI-compatible and Anthropic APIs.
 
 Supports:
@@ -22,6 +22,7 @@ import json
 import os
 import pathlib
 import re
+import socket
 import stat
 import threading
 import time
@@ -68,14 +69,130 @@ _BLOCKED_METADATA_HOSTS = frozenset({
     "metadata",
     "instance-data",
     "169.254.169.254",
+    "100.100.100.200",
     "fd00:ec2::254",
 })
 
+# RFC 6598 Shared Address Space (CGNAT), including Alibaba Cloud IMDS 100.100.100.200.
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
-def _validate_base_url(url: str, *, allow_private_endpoint: bool = False) -> str:
+
+_NONCANONICAL_INT_RE = re.compile(r"^(?:0x[0-9a-f]+|0o[0-7]+|[0-9]+)$", re.IGNORECASE)
+_ALL_NUMERIC_PARTS_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*$", re.IGNORECASE)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect blocker preventing SSRF bypass and API-key leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError(f"HTTP redirects are blocked by SSRF guard (status {code})")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _is_noncanonical_ip_host(host: str) -> bool:
+    """Detect decimal, hex, octal, or short-form IPv4 host encodings (e.g. 2852039166, 0xa9fea9fe, 0251.0376.0251.0376, 169.254.43518, 0)."""
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if _NONCANONICAL_INT_RE.match(h):
+        return True
+    if _ALL_NUMERIC_PARTS_RE.match(h):
+        parts = h.split(".")
+        if len(parts) != 4:
+            return True
+        for part in parts:
+            if part.startswith("0x") or (len(part) > 1 and part.startswith("0")):
+                return True
+    return False
+
+
+def _validate_ip_address(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    url: str,
+    *,
+    allow_loopback: bool = True,
+) -> None:
+    check_ips = [ip]
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        check_ips.append(ip.ipv4_mapped)
+    for addr in check_ips:
+        if addr.is_loopback:
+            if allow_loopback:
+                continue
+            raise ValueError(
+                f"refusing base_url {url!r}: non-localhost hostname resolved to loopback address {addr} "
+                "(SSRF protection); use localhost/127.0.0.1 directly or pass --allow-private-endpoint"
+            )
+        is_cgnat = isinstance(addr, ipaddress.IPv4Address) and (addr in _CGNAT_NETWORK)
+        if (
+            addr.is_link_local
+            or addr.is_unspecified
+            or addr.is_private
+            or addr.is_multicast
+            or addr.is_reserved
+            or is_cgnat
+        ):
+            raise ValueError(
+                f"refusing base_url {url!r}: non-loopback link-local or private address {addr} "
+                "is blocked by default (SSRF protection); pass --allow-private-endpoint "
+                "(allow_private_endpoint=True) if targeting a trusted VPC/private proxy"
+            )
+
+
+def _resolve_and_validate_host(
+    url: str,
+    *,
+    allow_private_endpoint: bool = False,
+    resolver: Callable[..., Any] = socket.getaddrinfo,
+) -> None:
+    """Resolve DNS hostnames and validate every returned IP against SSRF rules."""
+    if allow_private_endpoint:
+        return
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost":
+        return
+    ip_literal = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(ip_literal)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        _validate_ip_address(ip, url, allow_loopback=True)
+        return
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        infos = resolver(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(
+            f"refusing base_url {url!r}: DNS lookup failed for {host!r} ({exc}); "
+            "cannot verify target IP is public (SSRF protection)"
+        ) from exc
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        _validate_ip_address(resolved_ip, url, allow_loopback=False)
+
+
+def _validate_base_url(
+    url: str,
+    *,
+    allow_private_endpoint: bool = False,
+    resolve_dns: bool = False,
+    resolver: Callable[..., Any] = socket.getaddrinfo,
+) -> str:
     """Validate that a runner endpoint uses http:// or https://, has no control
-    chars, and does not target cloud metadata, link-local, or non-loopback
-    private network addresses unless `allow_private_endpoint=True`.
+    chars, rejects non-canonical numeric/octal/hex hosts, and does not target
+    cloud metadata, link-local, or non-loopback private network addresses unless
+    `allow_private_endpoint=True`.
 
     Loopback (`localhost`, `127.0.0.1`, `::1`) is always allowed so local
     Ollama/vLLM servers work without extra flags.
@@ -99,6 +216,11 @@ def _validate_base_url(url: str, *, allow_private_endpoint: bool = False) -> str
                 f"refusing base_url {url!r}: cloud metadata / internal host {host!r} is blocked by default; "
                 "pass --allow-private-endpoint (allow_private_endpoint=True) only for trusted private proxies"
             )
+        if _is_noncanonical_ip_host(host):
+            raise ValueError(
+                f"refusing base_url {url!r}: non-canonical numeric/octal/hex IP host {host!r} "
+                "is blocked by SSRF guard"
+            )
         # Strip IPv6 zone identifier (e.g. fe80::1%en0) before parsing
         ip_literal = host.split("%", 1)[0]
         try:
@@ -106,24 +228,9 @@ def _validate_base_url(url: str, *, allow_private_endpoint: bool = False) -> str
         except ValueError:
             ip = None
         if ip is not None:
-            check_ips = [ip]
-            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-                check_ips.append(ip.ipv4_mapped)
-            for addr in check_ips:
-                if addr.is_loopback:
-                    continue
-                if (
-                    addr.is_link_local
-                    or addr.is_unspecified
-                    or addr.is_private
-                    or addr.is_multicast
-                    or addr.is_reserved
-                ):
-                    raise ValueError(
-                        f"refusing base_url {url!r}: non-loopback link-local or private address {addr} "
-                        "is blocked by default (SSRF protection); pass --allow-private-endpoint "
-                        "(allow_private_endpoint=True) if targeting a trusted VPC/private proxy"
-                    )
+            _validate_ip_address(ip, url, allow_loopback=True)
+        elif resolve_dns:
+            _resolve_and_validate_host(cleaned, allow_private_endpoint=False, resolver=resolver)
     return cleaned
 
 
@@ -227,7 +334,9 @@ class _HttpJsonRunnerBase:
         self.usd_per_call = usd_per_call
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
-        self._urlopen = urlopen_fn or urllib.request.urlopen
+        self._allow_private_endpoint = bool(allow_private_endpoint)
+        self._uses_default_urlopen = urlopen_fn is None
+        self._urlopen = urlopen_fn or _NO_REDIRECT_OPENER.open
         self._sleep = sleep_fn
         self.name = f"{provider_name}:{self.model}"
         self.retries = 0
@@ -287,6 +396,8 @@ class _HttpJsonRunnerBase:
         raise NotImplementedError
 
     def _post_json(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if not self._allow_private_endpoint and self._uses_default_urlopen:
+            _resolve_and_validate_host(url, allow_private_endpoint=False)
         data = json.dumps(payload).encode("utf-8")
         req_headers = {"Content-Type": "application/json", **headers}
         attempts = 0
@@ -295,11 +406,20 @@ class _HttpJsonRunnerBase:
             req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
             try:
                 with self._urlopen(req, timeout=self.timeout) as resp:
+                    status_code = getattr(resp, "status", getattr(resp, "code", 200))
+                    if isinstance(status_code, int) and 300 <= status_code < 400:
+                        raise ValueError(
+                            f"HTTP redirects are blocked by SSRF guard (status {status_code})"
+                        )
                     raw = resp.read()
                 parsed = json.loads(raw.decode("utf-8"))
                 return parsed, call_retries
             except urllib.error.HTTPError as exc:
                 status = getattr(exc, "code", 0)
+                if 300 <= status < 400:
+                    raise ValueError(
+                        f"HTTP redirects are blocked by SSRF guard (status {status})"
+                    ) from exc
                 if status in (429, 500, 502, 503, 504) and attempts < self.max_retries:
                     attempts += 1
                     call_retries += 1

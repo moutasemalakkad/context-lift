@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """One-sided LLM equivalence judge (FLEX-style tiebreaker).
 
 The execution comparator is exact, so it produces false MISMATCH when two

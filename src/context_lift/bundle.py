@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The pinned comparison as one static file: verdict.html plus verdict.json.
 
 `collect` reads a workspace (index, manifests, saved reports, prediction
@@ -42,7 +42,7 @@ from . import __version__
 from .ablate import (UNGATED_WORD, AblationReport, ablate, pool,
                      question_level_lift, questions_for_target, safety_word,
                      verdict_word)
-from .attest import verify_attestation
+from .attest import certification_status, verify_attestation
 from .attribute import attribute, parse_rules
 from .backends_db import parse_db_spec
 from .harness import EvalReport, load_report
@@ -142,7 +142,7 @@ def _arm_material(workspace: pathlib.Path, index: dict, arm: dict) -> dict:
                         / context_record["copy"]).read_text()
     if context_record and context_record.get("path"):
         context_file = pathlib.Path(context_record["path"]).name
-    on_holdout = any(runs[rid]["on_holdout"] for rid in arm["generate_runs"])
+    on_holdout = bool(score_runs) and all(runs[rid]["on_holdout"] for rid in score_runs)
     return {"arm": arm, "score_runs": score_runs, "reports": reports,
             "predictions": predictions, "db_hashes": db_hashes,
             "context_text": context_text, "context_file": context_file,
@@ -250,7 +250,7 @@ def _round_context_info(workspace: pathlib.Path, index: dict, cand_arm: dict) ->
     cand_ctx_sha = cand_arm.get("context_sha256")
     round_runs = sorted(
         (r for r in index["runs"] if r["command"] == "round" and r["finished"]),
-        key=lambda r: (1 if r.get("exit_code") == 0 else 0, r.get("started_at") or ""),
+        key=lambda r: (r.get("started_at") or "", r.get("run_id") or ""),
         reverse=True,
     )
 
@@ -381,6 +381,7 @@ def _ablate_reading(ablation: AblationReport) -> dict:
     if word == "NOT PROVEN" and abs(ablation.lift) > 0:
         n_needed = questions_for_target(round(abs(ablation.lift) * 100.0, 1))
     return {"word": word, "p_text": fmt_p(p_defended),
+            "lift": ablation.lift,
             "without_text": f"{ablation.without_context.point:.1%}",
             "with_text": f"{ablation.with_context.point:.1%}",
             "lift_text": f"{ablation.lift:+.1%}".replace("%", " pts"),
@@ -866,8 +867,31 @@ def _rule_diff(base_text: str | None, cand_text: str | None,
         lineterm=""))
 
 
+def _mask_rows_preview(rows_preview: dict | None) -> dict | None:
+    """Mask PII and credential values in scorer row previews before embedding in bundle outputs."""
+    if not isinstance(rows_preview, dict):
+        return rows_preview
+    from .steward_review import _mask_cell_value
+
+    masked = dict(rows_preview)
+    for side in ("gold", "pred"):
+        side_rows = masked.get(side)
+        if isinstance(side_rows, list):
+            clean_rows = []
+            for row in side_rows:
+                if isinstance(row, dict):
+                    clean_rows.append(
+                        {str(k): _mask_cell_value(str(k), v, format_numbers=False) for k, v in row.items()}
+                    )
+                else:
+                    clean_rows.append(row)
+            masked[side] = clean_rows
+    return masked
+
+
 def collect(workspace: str | pathlib.Path, baseline: str | None = None,
-            candidate: str | None = None, include_rows: bool = True) -> dict:
+            candidate: str | None = None, include_rows: bool = True,
+            sign_key: str | None = None) -> dict:
     """Everything verdict.html shows, as one JSON-serializable dict.
 
     With include_rows off, each `scorer_saw` keeps the verdict and the
@@ -957,9 +981,11 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
     for report in cand["reports"]:
         for result in report.results:
             if result.rows_preview and result.id not in previews:
-                previews[result.id] = {"verdict": result.verdict,
-                                       "detail": result.detail,
-                                       "rows": result.rows_preview if include_rows else None}
+                previews[result.id] = {
+                    "verdict": result.verdict,
+                    "detail": result.detail,
+                    "rows": _mask_rows_preview(result.rows_preview) if include_rows else None,
+                }
 
     questions = []
     for entry in ablation.per_question:
@@ -1110,20 +1136,44 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
     if attestation_path.is_file():
         try:
             att_raw = json.loads(attestation_path.read_text(encoding="utf-8"))
-            att_ok, att_errors = verify_attestation(att_raw)
+            resolved_key = sign_key if sign_key is not None else (os.environ.get("CONTEXTLIFT_SIGN_KEY") or None)
+            if resolved_key == "":
+                resolved_key = None
+            att_ok, att_errors = verify_attestation(att_raw, sign_key=resolved_key)
             sig = att_raw.get("signature") if isinstance(att_raw, dict) else None
+            signed_no_key = bool(
+                isinstance(sig, dict)
+                and resolved_key is None
+                and att_errors
+                and all("no --sign-key" in e for e in att_errors)
+            )
             policy_blk = att_raw.get("policy") if isinstance(att_raw, dict) else None
             policy_passed = (
                 policy_blk.get("passed")
                 if isinstance(policy_blk, dict) and policy_blk.get("enforced")
                 else None
             )
+            policy_violations = (
+                [str(v) for v in (policy_blk.get("violations") or [])]
+                if isinstance(policy_blk, dict) and policy_blk.get("enforced")
+                else []
+            )
+            cert_ok, cert_reason = certification_status(
+                att_raw if isinstance(att_raw, dict) else None,
+                arm_matches=True,
+                integrity_ok=bool(att_ok),
+                require_signature=True,
+            )
             attestation_info = {
                 "present": True,
                 "ok": bool(att_ok),
                 "bundle_sha256": str(att_raw.get("content_sha256") or "")[:12] if isinstance(att_raw, dict) else "",
-                "signed": bool(sig),
+                "signed": bool(isinstance(sig, dict)),
+                "signed_no_key": signed_no_key,
+                "certified": bool(cert_ok),
+                "certification_reason": cert_reason,
                 "policy_passed": policy_passed,
+                "policy_violations": policy_violations,
                 "errors": list(att_errors),
             }
         except (OSError, ValueError, TypeError):
@@ -1132,9 +1182,36 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
                 "ok": False,
                 "bundle_sha256": "",
                 "signed": False,
+                "signed_no_key": False,
+                "certified": False,
+                "certification_reason": "attestation.json could not be parsed",
                 "policy_passed": None,
+                "policy_violations": [],
                 "errors": ["attestation.json could not be parsed"],
             }
+
+    # Drive Band 1 and verdict.json from round_info's authoritative verdict
+    # whenever a recorded round exists (covering INVALID, OVERFIT, REAL LOSS,
+    # UNDERPOWERED, NO CHANGE, NOT PROVEN, REAL GAIN).
+    round_failed_gates = [
+        g for g in ((round_info or {}).get("gates") or [])
+        if isinstance(g, dict) and g.get("passed") is False
+    ]
+    round_verdict: str | None = None
+    if round_info is not None:
+        raw_rv = str(round_info.get("verdict") or "").strip().upper()
+        if raw_rv == "INVALID" or round_failed_gates:
+            round_verdict = "INVALID"
+        elif raw_rv in ("OVERFIT", "REAL LOSS", "UNDERPOWERED", "NO CHANGE", "NOT PROVEN", "REAL GAIN"):
+            round_verdict = raw_rv
+    if round_verdict is not None:
+        word = round_verdict
+
+    slide = _slide_keys(workspace, index, ablation, pool(base["reports"]), cand_pooled, gate_summary)
+    if round_verdict in ("INVALID", "OVERFIT") and isinstance(slide.get("holdout_readings"), list):
+        for hr in slide["holdout_readings"]:
+            if isinstance(hr, dict):
+                hr["word"] = round_verdict
 
     return {
         "contextlift_version": __version__,
@@ -1188,7 +1265,7 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
         "strict_tolerate": _strict_tolerate(base["reports"], cand["reports"]),
         "cost_per_correct": _cost_per_correct(arms[baseline], arms[candidate], ablation),
         "forensics": forensics,
-        **_slide_keys(workspace, index, ablation, pool(base["reports"]), cand_pooled, gate_summary),
+        **slide,
     }
 
 
@@ -1285,6 +1362,7 @@ $forensics_band
   <div style="margin-top:8px"><b>For reproducing this.</b> $who &middot; built $generated_at with contextlift $version
     &middot; baseline runs $base_runs &middot; candidate runs $cand_runs &middot; setup ids $base_arm / $cand_arm
     &middot; database fingerprint $db_sha</div>
+  <div style="margin-top:8px;opacity:0.75"><a href="https://github.com/moutasemalakkad/context-lift" rel="noopener noreferrer" style="color:inherit;text-decoration:none">Generated by contextlift</a></div>
 </footer>
 </body></html>
 """)
@@ -1580,8 +1658,9 @@ def _holdout_html(verdict: dict) -> str:
                         f"<div class='dim'>Reserved regressions ({reading['broke']}): "
                         f"{detail_str} (question text and SQL remain sealed).</div>"
                     )
-            for sentence in reading.get("sentences") or []:
-                parts.append(f"<div class='dim'>{_prose(sentence)}</div>")
+            if reading.get("word") not in ("INVALID", "OVERFIT"):
+                for sentence in reading.get("sentences") or []:
+                    parts.append(f"<div class='dim'>{_prose(sentence)}</div>")
         elif reading.get("rounds"):
             rounds = ", ".join(f"{_e(r['label'])} {_e(r['rate_text'])}" for r in reading["rounds"])
             parts.append(f"<div style='margin-top:8px'>climb over the reserved ids: {rounds} "
@@ -1714,6 +1793,34 @@ PLAIN_WORD = {
 }
 
 
+def _plain_word_text(
+    word: str,
+    lift: float | None = None,
+    fixed: int = 0,
+    broke: int = 0,
+) -> str:
+    """Plain-English explanation for a verdict word, never optimistic on negative lifts."""
+    if word == "UNDERPOWERED" and lift is not None and lift < 0:
+        return (
+            f"Moved {lift * 100:+.1f} pts ({fixed} fixed, {broke} broke); too few questions "
+            "to prove a statistical loss, do not ship without fixing regressions."
+        )
+    return PLAIN_WORD.get(word, "")
+
+
+def _verdict_word_class(word: str, lift: float | None = None, broke: int = 0) -> str:
+    """CSS color class for a Band 1 verdict card."""
+    if word == "REAL GAIN":
+        return "green"
+    if word in ("REAL LOSS", "INVALID", "OVERFIT"):
+        return "red"
+    if word == "NOT PROVEN":
+        return "amber"
+    if word == "UNDERPOWERED" and (lift is not None and lift < 0):
+        return "amber"
+    return "grey"
+
+
 def _latest_holdout_reading(verdict: dict) -> dict | None:
     """Return the newest ablate reading over the reserved (holdout) questions, if any."""
     readings = [
@@ -1723,17 +1830,35 @@ def _latest_holdout_reading(verdict: dict) -> dict | None:
     return readings[-1] if readings else None
 
 
+def _holdout_reading_is_negative(hr: dict) -> bool:
+    if hr.get("lift") is not None:
+        try:
+            return float(hr["lift"]) < 0
+        except (TypeError, ValueError):
+            pass
+    return str(hr.get("lift_text") or "").strip().startswith("-")
+
+
 def _holdout_badge(verdict: dict, on_holdout: bool) -> tuple[str, str, str]:
     """(class, short label, sentence) for the holdout audit card."""
     looks = verdict["holdout_looks"]
     n = verdict["n_holdout"]
     if on_holdout:
+        if verdict["verdict"]["word"] == "INVALID":
+            return ("red", "Invalid reading",
+                    "A round check failed, so this reading is not publishable evidence.")
+        if verdict["verdict"]["word"] == "OVERFIT":
+            return ("red", "Overfit: did not hold",
+                    "The context gained on working questions, but the gain did not carry to held-out questions.")
         if looks <= 1:
             return ("green", "Reported number",
                     "Measured on the reserved questions, read once. This is the number to report.")
         return ("red", f"Read {_times(looks)}",
                 f"Measured on the reserved questions, but they were read {_times(looks)}. A "
                 "second look was chosen knowing the first, so this is a training score now.")
+    if verdict["verdict"]["word"] == "OVERFIT":
+        return ("red", "Overfit: did not hold",
+                "The context gained on the working questions, but it did not carry to the reserved holdout set.")
     if not n:
         return ("red", "No reserved questions",
                 "Nothing was set aside, so there is no honest test yet. Run "
@@ -1745,7 +1870,19 @@ def _holdout_badge(verdict: dict, on_holdout: bool) -> tuple[str, str, str]:
                 "reserved questions are still sealed: not read yet. They are the honest test.")
     if looks == 1:
         if hr:
-            return ("green", f"Reserved: {hr['lift_text']}",
+            hr_word = str(hr.get("word") or "")
+            if hr_word in ("INVALID", "REAL LOSS", "OVERFIT"):
+                badge_cls = "red"
+            elif hr_word == "UNDERPOWERED" and (_holdout_reading_is_negative(hr) or int(hr.get("broke") or 0) > 0):
+                badge_cls = "amber"
+            elif hr_word == "NOT PROVEN" and _holdout_reading_is_negative(hr):
+                badge_cls = "amber"
+            else:
+                badge_cls = "green"
+            if hr_word == "INVALID":
+                return ("red", "Reserved: INVALID",
+                        f"The {n} reserved questions failed a round check and are not publishable evidence.")
+            return (badge_cls, f"Reserved: {hr['lift_text']}",
                     f"The {n} reserved questions were read once: {hr['without_text']} to "
                     f"{hr['with_text']} ({hr['lift_text']}). This is the headline number to report.")
         return ("amber", "Training score",
@@ -1765,8 +1902,9 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
     ab = verdict["ablation"]
     word = ctx["word"]
     sentences = ([f"difference {verdict['lift_interval_text']} at 95%"]
-                 if verdict.get("lift_interval_text") else [])
-    sentences += [_reader_words(s) for s in (verdict.get("verdict_sentences") or [])]
+                 if verdict.get("lift_interval_text") and word != "INVALID" else [])
+    if word not in ("INVALID", "OVERFIT"):
+        sentences += [_reader_words(s) for s in (verdict.get("verdict_sentences") or [])]
     sentence_html = "".join(f"<div class='dim' style='margin-top:6px'>{_prose(s)}</div>"
                             for s in sentences)
 
@@ -1774,12 +1912,26 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
     if not ctx["on_holdout"]:
         hr = _latest_holdout_reading(verdict)
         if hr:
-            hr_word = hr["word"]
-            hr_class = {"REAL GAIN": "green", "REAL LOSS": "red", "NOT PROVEN": "amber"}.get(hr_word, "grey")
+            hr_word = word if word in ("INVALID", "OVERFIT") else hr["word"]
+            hr_lift = hr.get("lift")
+            if hr_lift is None and _holdout_reading_is_negative(hr):
+                try:
+                    hr_lift = float(str(hr.get("lift_text", "")).replace("pts", "").strip()) / 100.0
+                except (TypeError, ValueError):
+                    hr_lift = -0.01
+            hr_fixed = int(hr.get("fixed") or 0)
+            hr_broke = int(hr.get("broke") or 0)
+            hr_class = _verdict_word_class(hr_word, hr_lift, hr_broke)
             looks = verdict.get("holdout_looks") or 0
-            if looks > 1:
+            if hr_word == "INVALID":
+                hr_status = "Round check failed: not evidence"
+                hr_status_class = "red"
+            elif looks > 1:
                 hr_status = f"Read {_times(looks)}: training score now"
                 hr_status_class = "red"
+            elif hr_class in ("red", "amber"):
+                hr_status = "Read once: review before shipping"
+                hr_status_class = hr_class
             else:
                 hr_status = "Read once: headline number to report"
                 hr_status_class = "green"
@@ -1813,12 +1965,13 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
                     f"<div class='dim' style='margin-top:4px'>About <b>{hr['n_needed']} reserved questions</b> "
                     "are needed to confirm a lift of this size (best case).</div>"
                 )
+            hr_plain = _plain_word_text(hr_word, hr_lift, hr_fixed, hr_broke)
             holdout_panel = (
                 f"<div class='verdict v-{hr_class}'>"
                 f"<div class='eyebrow'>Reserved (holdout) questions &middot; "
                 f"<span class='{hr_status_class}'>{_e(hr_status)}</span></div>"
                 f"<div class='word {hr_class}'>{_e(hr_word)}</div>"
-                f"<div class='plain'>{_e(PLAIN_WORD.get(hr_word, ''))}</div>"
+                f"<div class='plain'>{_e(hr_plain)}</div>"
                 f"<div class='dim'>On <b>{hr['n_questions']} reserved questions</b>, each asked "
                 f"{_times(hr.get('n_reps', 1))}: "
                 f"<span class='green'>{hr['fixed']} fixed</span>, "
@@ -1852,12 +2005,16 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
         f"<div class='n'>{ab['lift'] * 100:+.1f} pts</div>"
         f"<div class='dim'>{_e(ctx['range_note'])}</div></div>"
         "</div>")
+    main_plain = _plain_word_text(
+        word, ab.get("lift"), ctx.get("counts", {}).get("fixed", 0), ctx.get("counts", {}).get("broke", 0)
+    )
+    luck_block = "" if word == "INVALID" else f"<div>{ctx['luck_line']}</div>"
     verdict_card = (
         f"<div class='verdict v-{ctx['word_class']}'>"
         f"{working_eyebrow}"
         f"<div class='word {ctx['word_class']}'>{_e(word)}</div>"
-        f"<div class='plain'>{_e(PLAIN_WORD.get(word, ''))}</div>"
-        f"<div>{ctx['luck_line']}</div>{sentence_html}{figs}</div>")
+        f"<div class='plain'>{_e(main_plain)}</div>"
+        f"{luck_block}{sentence_html}{figs}</div>")
     cost = verdict.get("cost_per_correct") or {"text": "N/A", "reason": "no cost was recorded"}
     pareto_note = ""
     pareto = ab.get("pareto") if isinstance(ab, dict) else None
@@ -1869,6 +2026,8 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
             p_bits.append(f"turns {pareto['turns_delta']:+.2f}")
         if pareto.get("cost_delta_usd") is not None:
             p_bits.append(f"cost {pareto['cost_delta_usd']:+.4f} USD")
+        if pareto.get("refusal_delta") is not None and pareto.get("refusal_delta") != 0:
+            p_bits.append(f"refusal {pareto['refusal_delta']:+.1%}")
         if p_bits:
             pareto_note = (
                 "<div class='dim' style='margin-top:4px'>Paired delta: "
@@ -1879,21 +2038,49 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
     att = verdict.get("attestation")
     if isinstance(att, dict) and att.get("present"):
         att_ok = bool(att.get("ok"))
-        att_cls = "green" if att_ok else "red"
-        att_word = "VERIFIED" if att_ok else "INVALID"
+        att_signed = bool(att.get("signed"))
+        signed_no_key = bool(att.get("signed_no_key"))
+        policy_failed = att.get("policy_passed") is False
+        att_certified = att.get("certified")
+        cert_reason = str(att.get("certification_reason") or "").strip()
+        if signed_no_key:
+            att_cls = "grey"
+            att_word = "SIGNED: not checked (no key)"
+        elif not att_ok:
+            att_cls = "red"
+            att_word = "INVALID"
+        elif policy_failed:
+            att_cls = "red"
+            att_word = "POLICY FAILED"
+        elif not att_signed:
+            att_cls = "amber"
+            att_word = "UNSIGNED: local SHA-256 only"
+        elif att_certified is False:
+            att_cls = "red" if ("forced" in cert_reason or "OVERFIT" in cert_reason or "INVALID" in cert_reason) else "amber"
+            att_word = "NOT CERTIFIED"
+        else:
+            att_cls = "green"
+            att_word = "CERTIFIED"
         att_bits = []
         if att.get("bundle_sha256"):
             att_bits.append(f"SHA-256 <span class='mono'>{_e(att['bundle_sha256'])}</span>")
-        att_bits.append("signed" if att.get("signed") else "hash-chained")
-        if att.get("policy_passed") is True:
-            att_bits.append("policy passed")
-        elif att.get("policy_passed") is False:
-            att_bits.append("policy failed")
-        att_detail = (
-            ", ".join(att_bits) + "."
-            if att_ok
-            else "; ".join(_e(e) for e in (att.get("errors") or ["hash verification failed"]))
-        )
+        if signed_no_key:
+            att_bits.append("pass --sign-key or CONTEXTLIFT_SIGN_KEY to verify signature")
+        elif not att_ok:
+            att_bits = [_e(e) for e in (att.get("errors") or ["hash verification failed"])]
+        else:
+            att_bits.append("signed" if att_signed else "unsigned (local SHA-256 only)")
+            if att.get("policy_passed") is True:
+                att_bits.append("policy passed")
+            elif policy_failed:
+                viols = att.get("policy_violations") or []
+                if viols:
+                    att_bits.append("policy failed: " + "; ".join(_e(v) for v in viols[:2]))
+                else:
+                    att_bits.append("policy failed")
+            if att_certified is False and cert_reason and not policy_failed and att_signed:
+                att_bits.append(_e(cert_reason))
+        att_detail = ", ".join(att_bits) + "."
         attest_card = (
             f"<div class='card v-{att_cls}'><div class='k'>Attestation</div>"
             f"<div class='v {att_cls}'>{att_word}</div>"
@@ -2119,8 +2306,15 @@ def _stats_html(verdict: dict, ctx: dict) -> str:
     table = _scroll("<table><tr><th>quantity</th><th>value</th></tr>"
                     + "".join(f"<tr><td>{k}</td><td class='mono'>{v}</td></tr>" for k, v in rows)
                     + "</table>")
-    sentences = "".join(f"<div class='dim'>{_prose(s)}</div>"
-                        for s in verdict.get("verdict_sentences") or [])
+    top_word = str((verdict.get("verdict") or {}).get("word") or "")
+    sentences = (
+        ""
+        if top_word in ("INVALID", "OVERFIT")
+        else "".join(
+            f"<div class='dim'>{_prose(s)}</div>"
+            for s in verdict.get("verdict_sentences") or []
+        )
+    )
     return (f"<div class='dim' style='margin-bottom:8px'>{ctx['stats_line']}</div>{table}"
             + (f"<div style='margin-top:8px'><b>What the terminal prints after the ruling</b>"
                f"{sentences}</div>" if sentences else ""))
@@ -2254,7 +2448,7 @@ def render(verdict: dict) -> str:
     for q in verdict["questions"]:
         counts["unchanged" if q["status"] in ("right", "wrong") else q["status"]] += 1
     word = verdict["verdict"]["word"]
-    word_class = {"REAL GAIN": "green", "REAL LOSS": "red", "NOT PROVEN": "amber"}.get(word, "grey")
+    word_class = _verdict_word_class(word, ab.get("lift"), counts["broke"])
     # The safety word comes from the SAME tally the lead sentence prints, and
     # through `safety_word` so the page and the terminal cannot disagree.
     # Exception: when baseline answered 0 questions right, no working baseline
@@ -2355,6 +2549,7 @@ def render(verdict: dict) -> str:
     headline = {
         "REAL GAIN": f"{cand_label} helps, and the gain is not luck.",
         "REAL LOSS": f"{cand_label} hurts, and the loss is not luck.",
+        "OVERFIT": f"{cand_label} fits the working questions; it did not carry to held-out questions.",
         "NO CHANGE": f"{cand_label} changed nothing.",
         "INVALID": f"{cand_label}: a check failed, so there is no verdict.",
     }.get(word, f"{cand_label} is not proven to help yet.")
@@ -2516,6 +2711,7 @@ def render(verdict: dict) -> str:
     retrieved_only = bool(verdict.get("retrieval")) and not verdict["rule_lines"]
     ctx = {
         "word": word, "word_class": word_class, "luck_line": luck_line,
+        "counts": counts,
         "safety_name": safety_name, "safety_class": safety_class, "safety_line": safety_line,
         "safety_note": safety_note,
         "cand_label": cand_label, "range_note": range_note,
@@ -2572,11 +2768,12 @@ def bundle_inventory(verdict: dict) -> dict:
 
 def write_bundle(workspace: str | pathlib.Path, out: str | None = None,
                  baseline: str | None = None, candidate: str | None = None,
-                 include_rows: bool = True) -> tuple[pathlib.Path, pathlib.Path]:
+                 include_rows: bool = True,
+                 sign_key: str | None = None) -> tuple[pathlib.Path, pathlib.Path]:
     from .workspace import chmod_600
 
     workspace = pathlib.Path(workspace)
-    verdict = collect(workspace, baseline, candidate, include_rows=include_rows)
+    verdict = collect(workspace, baseline, candidate, include_rows=include_rows, sign_key=sign_key)
     html_path = pathlib.Path(out) if out else workspace / "verdict.html"
     json_path = html_path.with_suffix(".json")
     json_path.write_text(json.dumps(verdict, indent=1, default=str))

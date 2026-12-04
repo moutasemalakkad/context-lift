@@ -28,10 +28,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA = ROOT / "docs" / "assets" / "results.json"
 
 
-def _chart():
+def _brand():
+    import sys
     spec = importlib.util.spec_from_file_location(
-        "make_results_chart", ROOT / "scripts" / "make_results_chart.py")
+        "make_brand_assets", ROOT / "scripts" / "make_brand_assets.py")
     module = importlib.util.module_from_spec(spec)
+    sys.modules["make_brand_assets"] = module
     spec.loader.exec_module(module)
     return module
 
@@ -194,10 +196,11 @@ def test_the_undescribed_bi_model_row_matches_the_round_output(results):
 def test_the_committed_svgs_are_what_the_script_produces(results):
     """Regenerating is one command, so a stale picture is nobody's excuse:
     run `make results-chart`."""
-    chart = _chart()
-    for theme in ("light", "dark"):
-        path = DATA.parent / f"results-{theme}.svg"
-        assert path.read_text(encoding="utf-8") == chart.draw(chart.shown(results), theme), (
+    brand = _brand()
+    expected = brand.generate_all(DATA)
+    for name, content in expected.items():
+        path = DATA.parent / name
+        assert path.read_text(encoding="utf-8") == content, (
             f"{path.name} is stale; run `make results-chart`")
 
 
@@ -205,9 +208,7 @@ def test_a_hidden_row_is_still_verified(results):
     """`show_in_readme: false` decides what gets DRAWN, nothing else. Every
     row here is still read back against its source by the tests above, so
     taking a finding off the front page cannot quietly stop checking it."""
-    chart = _chart()
-    drawn = {r["label"] for r in chart.shown(results)}
-    hidden = [r for r in results if r["label"] not in drawn]
+    hidden = [r for r in results if not r.get("show_in_readme", True)]
     assert hidden, ("no row is hidden any more; if that is deliberate, "
                     "delete this test; if not, a finding was dropped")
     for row in hidden:
@@ -239,18 +240,14 @@ def test_every_interval_is_the_paired_score_interval_of_its_counts(results):
 
 def test_the_axis_covers_every_interval_it_draws(results):
     """A whisker wider than the axis gets silently clipped, and the chart then
-    reads as if that interval stopped at the edge. This happened at
-    AXIS_MAX=35 with an interval reaching +49.8."""
-    chart = _chart()
-    intervals = [r["lift_ci_points"] for r in chart.shown(results) if r["lift_ci_points"]]
-    widest = max((iv[1] for iv in intervals), default=0)
-    lowest = min((iv[0] for iv in intervals), default=0)
-    assert widest <= chart.AXIS_MAX, (
-        f"an interval reaches +{widest} but the axis stops at "
-        f"+{chart.AXIS_MAX}, so it is drawn clipped")
-    assert lowest >= chart.AXIS_MIN, (
-        f"an interval reaches {lowest} but the axis starts at "
-        f"{chart.AXIS_MIN}, so it is drawn clipped")
+    reads as if that interval stopped at the edge. Verify verdicts-{dark,light}.svg
+    axis bounds (-20..+45) cover every rendered verdict row."""
+    brand = _brand()
+    rows = brand._load_verdict_rows({"results": results})
+    widest = max((r["ci_high"] for r in rows), default=0.0)
+    lowest = min((r["ci_low"] for r in rows), default=0.0)
+    assert widest <= 45.0, f"an interval reaches +{widest} beyond axis max +45.0"
+    assert lowest >= -20.0, f"an interval reaches {lowest} below axis min -20.0"
 
 
 def test_rows_sourced_from_an_evidence_file_match_that_file(results):
@@ -401,8 +398,9 @@ def test_the_social_card_is_the_size_github_accepts_and_draws_the_real_chart():
     card = ROOT / "docs" / "assets" / "social-card.png"
     page = (ROOT / "docs" / "assets" / "social-card.html").read_text(encoding="utf-8")
 
-    assert "results-dark.svg" in page, (
-        "the card stopped drawing the generated chart, which means its figures "
+    assert "wordmark-dark.svg" in page, "social-card.html must embed wordmark-dark.svg"
+    assert "verdicts-dark.svg" in page, (
+        "the card stopped drawing the generated verdicts chart, which means its figures "
         "are no longer pinned to results.json by anything")
     assert not re.search(r"\+\d+\.\d", page), (
         "a figure was typed into the card; it has to come from the chart, "

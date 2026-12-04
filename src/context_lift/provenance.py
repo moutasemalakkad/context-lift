@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The record that makes a number defensible after the fact.
 
 Knowledge Catalog has no aspect versions, no etag, no diff and no rollback.

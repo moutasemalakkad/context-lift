@@ -215,19 +215,24 @@ def test_review_html_decisions_import_and_harvest_end_to_end(tmp_path, capsys):
     page = review_dir / "steward_review.html"
     assert page.is_file() and "steward review pack" in out
     html = page.read_text(encoding="utf-8")
-    assert "<script src" not in html and "http://" not in html and "https://" not in html
+    assert "<script src" not in html and "http://" not in html
+    assert "https://" not in html.replace("https://github.com/moutasemalakkad/context-lift", "")
     assert "View SQL" in html
 
     # REVIEW.md tells the reviewer what the comment column is for
     doc = (review_dir / "REVIEW.md").read_text(encoding="utf-8")
     assert "`comment`" in doc and "--harvest" in doc
 
+    from context_lift.steward_review import compute_sql_sha256
     decisions = tmp_path / "decisions.json"
     decisions.write_text(json.dumps({"decisions": [
-        {"id": "c1", "decision": "approve", "human_verified_by": "dana@acme.example"},
+        {"id": "c1", "decision": "approve", "human_verified_by": "dana@acme.example",
+         "sql_sha256": compute_sql_sha256("SELECT SUM(net_mrr) FROM subscriptions")},
         {"id": "c2", "decision": "wrong_definition", "human_verified_by": "dana@acme.example",
-         "business_note": "Gross MRR includes refunds; finance quotes net."},
-        {"id": "c3", "decision": "not_a_question", "human_verified_by": "dana@acme.example"},
+         "business_note": "Gross MRR includes refunds; finance quotes net.",
+         "sql_sha256": compute_sql_sha256("SELECT SUM(gross_mrr) FROM subscriptions")},
+        {"id": "c3", "decision": "not_a_question", "human_verified_by": "dana@acme.example",
+         "sql_sha256": compute_sql_sha256("SELECT * FROM settings")},
     ]}), encoding="utf-8")
     assert main(["review", "--sheet", str(sheet), "--import-decisions", str(decisions)]) == 0
     out = capsys.readouterr().out
@@ -343,4 +348,4 @@ def test_the_package_is_0_3_x_with_no_dependencies():
     m = re.search(r'^version = "(0\.3\.\d+)"$', pyproject, re.MULTILINE)
     assert m is not None
     assert re.search(r"^dependencies = \[\]$", pyproject, re.MULTILINE)
-    assert __version__ == m.group(1) == "0.3.0"
+    assert __version__ == m.group(1) == "0.3.1"

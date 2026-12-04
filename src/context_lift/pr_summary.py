@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Format GitHub pull-request summaries for contextlift evaluation gates.
 
 Pure Python 3.10+ stdlib. Produces either a GitHub-flavored Markdown PR comment
@@ -154,17 +154,37 @@ _NON_SCHEMA_PROSE_WORDS = frozenset({
 })
 
 
+_MD_LINK_OR_IMG_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)\n]*)\)")
+
+
+def _escape_md_links_and_brackets(raw: str) -> str:
+    """Neutralize Markdown image/link injections (`![alt](url)`, `[text](url)`, `[ref]`)."""
+    def _esc_link(m: re.Match[str]) -> str:
+        bang, label, target = m.group(1), m.group(2), m.group(3)
+        esc_bang = "\\!" if bang else ""
+        esc_target = target.replace("(", "\\(").replace(")", "\\)")
+        return f"{esc_bang}\\[{label}\\]\\({esc_target}\\)"
+
+    out = _MD_LINK_OR_IMG_RE.sub(_esc_link, raw)
+    # Also escape any remaining standalone `![`, `[`, `]` (e.g. reference links or unbalanced brackets)
+    out = out.replace("![", "\\!\\[").replace("[", "\\[").replace("]", "\\]")
+    # Avoid double-escaping already-escaped brackets produced by _esc_link
+    out = out.replace("\\\\!", "\\!").replace("\\\\[", "\\[").replace("\\\\]", "\\]")
+    return out
+
+
 def _escape_markdown(text: Any) -> str:
-    """Escape HTML tags/comments, GitHub @mentions, and line breaks for Markdown."""
+    """Escape HTML tags/comments, Markdown links/images, GitHub @mentions, and line breaks."""
     raw = str(text or "")
     raw = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     raw = raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    raw = _escape_md_links_and_brackets(raw)
     raw = _AT_MENTION_RE.sub("@\u200b", raw)
     return raw.strip()
 
 
 def _escape_cell(text: Any) -> str:
-    """Escape a Markdown table cell against HTML, comments, @mentions, and pipes."""
+    """Escape a Markdown table cell against HTML, comments, links/images, @mentions, and pipes."""
     return _escape_markdown(text).replace("|", "\\|")
 
 
@@ -177,6 +197,7 @@ def _escape_cell_fragment(text: str) -> str:
     # HTML comment closers (`-->`) and HTML tags strictly escaped.
     raw = _PROSE_ARROW_RE.sub(" \u2192 ", text)
     raw = raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    raw = _escape_md_links_and_brackets(raw)
     raw = _AT_MENTION_RE.sub("@\u200b", raw)
     return raw.replace("|", "\\|")
 
@@ -796,11 +817,62 @@ def _normalize_rule_diffs(
     return items
 
 
+def _extract_embedded_json_dict(text: str) -> dict[str, Any] | None:
+    """Parse a JSON object embedded inside a workspace CLI string output."""
+    if not text or "{" not in text:
+        return None
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            parsed, _end = decoder.raw_decode(text, idx)
+        except ValueError:
+            idx = text.find("{", idx + 1)
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+        idx = text.find("{", idx + 1)
+    return None
+
+
+def _unwrap_workspace_envelope(obj: Any) -> Any:
+    """Unwrap `--workspace`-wrapped CLI JSON (`{"command": ..., "output": ...}`),
+    including envelopes where `output` is a string containing an embedded JSON object."""
+    if isinstance(obj, Mapping) and "command" in obj and "output" in obj:
+        inner = obj.get("output")
+        if isinstance(inner, Mapping):
+            return inner
+        if isinstance(inner, str):
+            parsed = _extract_embedded_json_dict(inner)
+            if parsed is not None:
+                return parsed
+    return obj
+
+
+def _normalize_policy_block(raw: Any) -> dict[str, Any] | None:
+    """Normalize a merge policy evaluation block if present."""
+    if not isinstance(raw, Mapping):
+        return None
+    if "passed" not in raw and "enforced" not in raw and "violations" not in raw:
+        return None
+    violations = [str(v) for v in (raw.get("violations") or []) if str(v).strip()]
+    passed = bool(raw.get("passed", len(violations) == 0))
+    enforced = bool(raw.get("enforced", True))
+    return {
+        "enforced": enforced,
+        "passed": passed,
+        "violations": violations,
+    }
+
+
 def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize flat verdict dicts, `round --out` payloads, and `ablate --json` payloads."""
-    if not verdict_dict:
+    """Normalize flat verdict dicts, `round --out` payloads, `ablate --json`
+    payloads, workspace-wrapped envelopes, and bundle `verdict.json` payloads."""
+    verdict_dict = _unwrap_workspace_envelope(verdict_dict)
+    if not isinstance(verdict_dict, Mapping) or not verdict_dict:
         return {
             "ruling": "NOT RUN",
+            "safety": None,
             "without_rate": None,
             "with_rate": None,
             "lift": None,
@@ -809,8 +881,30 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
             "n_questions": None,
             "fixed_ids": [],
             "broke_ids": [],
+            "fixed_count": None,
+            "broke_count": None,
             "caveats": [],
         }
+
+    # 0. Bundle `verdict.json` payload: {"verdict": {"word": ...}, "ablation": {...}, ...}
+    if (
+        isinstance(verdict_dict.get("verdict"), Mapping)
+        and isinstance(verdict_dict.get("ablation"), Mapping)
+    ):
+        ab_norm = _normalize_verdict_dict(verdict_dict["ablation"])
+        v_obj = verdict_dict["verdict"]
+        rg = verdict_dict.get("round_gates") if isinstance(verdict_dict.get("round_gates"), Mapping) else {}
+        ruling = str(v_obj.get("word") or rg.get("verdict") or ab_norm["ruling"] or "NOT RUN")
+        safety_word = rg.get("safety") or v_obj.get("safety") or ab_norm.get("safety")
+        caveats = list(ab_norm.get("caveats") or [])
+        for w in verdict_dict.get("warnings") or []:
+            ws = str(w).strip()
+            if ws and ws not in caveats:
+                caveats.append(ws)
+        ab_norm["ruling"] = ruling
+        ab_norm["safety"] = str(safety_word) if safety_word else ab_norm.get("safety")
+        ab_norm["caveats"] = caveats
+        return ab_norm
 
     # 1. Native `round --out` payload: {"round": {...}, "gates": [...]}
     if isinstance(verdict_dict.get("round"), Mapping):
@@ -850,17 +944,38 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
         broke_ids = rd.get("broke_ids")
         if broke_ids is None:
             broke_ids = holdout_section.get("broke_ids")
+        fixed_ids_list = [str(x) for x in (fixed_ids or [])]
+        broke_ids_list = [str(x) for x in (broke_ids or [])]
+        fixed_cnt = rd.get("fixed")
+        if fixed_cnt is None:
+            fixed_cnt = holdout_section.get("fixed")
+        if fixed_cnt is None and fixed_ids_list:
+            fixed_cnt = len(fixed_ids_list)
+        broke_cnt = rd.get("broke")
+        if broke_cnt is None:
+            broke_cnt = holdout_section.get("broke")
+        if broke_cnt is None and broke_ids_list:
+            broke_cnt = len(broke_ids_list)
+
+        safety_word = rd.get("safety") or holdout_section.get("safety")
+        if not safety_word and (fixed_cnt is not None or broke_cnt is not None):
+            bc = int(broke_cnt or 0)
+            fc = int(fixed_cnt or 0)
+            safety_word = "SAFE" if bc == 0 else ("REGRESSION" if fc == 0 else "MIXED")
 
         return {
             "ruling": str(rd.get("verdict") or rd.get("ruling") or "NOT RUN"),
+            "safety": str(safety_word) if safety_word else None,
             "without_rate": acc.get("without"),
             "with_rate": acc.get("with"),
             "lift": acc.get("lift"),
             "ci_low": float(ci_low) if ci_low is not None else None,
             "ci_high": float(ci_high) if ci_high is not None else None,
             "n_questions": int(n_q) if n_q is not None else None,
-            "fixed_ids": [str(x) for x in (fixed_ids or [])],
-            "broke_ids": [str(x) for x in (broke_ids or [])],
+            "fixed_ids": fixed_ids_list,
+            "broke_ids": broke_ids_list,
+            "fixed_count": int(fixed_cnt) if fixed_cnt is not None else None,
+            "broke_count": int(broke_cnt) if broke_cnt is not None else None,
             "caveats": caveats,
         }
 
@@ -971,8 +1086,17 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
         if unpaired:
             caveats.append(f"{len(unpaired)} unpaired question(s) excluded")
 
+        fixed_cnt = len(fixed_ids) if fixed_ids else int(mc.get("c", 0))
+        broke_cnt = len(broke_ids) if broke_ids else int(mc.get("b", 0))
+        safety_word = (
+            str(verdict_dict.get("safety"))
+            if verdict_dict.get("safety")
+            else ("SAFE" if broke_cnt == 0 else ("REGRESSION" if fixed_cnt == 0 else "MIXED"))
+        )
+
         return {
             "ruling": str(ruling),
+            "safety": safety_word,
             "without_rate": without_rate,
             "with_rate": with_rate,
             "lift": lift,
@@ -981,6 +1105,8 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
             "n_questions": n_q,
             "fixed_ids": fixed_ids,
             "broke_ids": broke_ids,
+            "fixed_count": fixed_cnt,
+            "broke_count": broke_cnt,
             "caveats": caveats,
         }
 
@@ -995,13 +1121,18 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
     elif flat_without is not None and flat_with is not None:
         flat_lift = flat_with - flat_without
 
+    flat_fixed_ids = [str(x) for x in (verdict_dict.get("fixed_ids") or [])]
+    flat_broke_ids = [str(x) for x in (verdict_dict.get("broke_ids") or [])]
+    raw_v = verdict_dict.get("ruling") or verdict_dict.get("verdict") or verdict_dict.get("word")
+    if isinstance(raw_v, Mapping):
+        raw_v = raw_v.get("word") or raw_v.get("ruling")
+    flat_safety = verdict_dict.get("safety")
+    if isinstance(flat_safety, Mapping):
+        flat_safety = flat_safety.get("word")
+
     return {
-        "ruling": str(
-            verdict_dict.get("ruling")
-            or verdict_dict.get("verdict")
-            or verdict_dict.get("word")
-            or "NOT RUN"
-        ),
+        "ruling": str(raw_v or "NOT RUN"),
+        "safety": str(flat_safety) if flat_safety else None,
         "without_rate": flat_without,
         "with_rate": flat_with,
         "lift": flat_lift,
@@ -1028,8 +1159,18 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
             if verdict_dict.get("n_questions") is not None
             else None
         ),
-        "fixed_ids": [str(x) for x in (verdict_dict.get("fixed_ids") or [])],
-        "broke_ids": [str(x) for x in (verdict_dict.get("broke_ids") or [])],
+        "fixed_ids": flat_fixed_ids,
+        "broke_ids": flat_broke_ids,
+        "fixed_count": (
+            int(verdict_dict["fixed"])
+            if verdict_dict.get("fixed") is not None
+            else (len(flat_fixed_ids) if flat_fixed_ids else None)
+        ),
+        "broke_count": (
+            int(verdict_dict["broke"])
+            if verdict_dict.get("broke") is not None
+            else (len(flat_broke_ids) if flat_broke_ids else None)
+        ),
         "caveats": [str(x) for x in (verdict_dict.get("caveats") or [])],
     }
 
@@ -1090,11 +1231,15 @@ def _extract_gate_flagged(data: Any) -> int | None:
 
 
 def _extract_safety_from_report(report: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Pull lint, leakage, and holdout-read safety fields carried inside a round/ablate report."""
+    """Pull lint, leakage, and holdout-read safety fields carried inside a round,
+    ablate, workspace-wrapped, or bundle verdict.json report."""
+    report = _unwrap_workspace_envelope(report)
     if not report or not isinstance(report, Mapping):
         return {}
     out: dict[str, Any] = {}
     rd = report.get("round")
+    if not isinstance(rd, Mapping) and isinstance(report.get("round_gates"), Mapping):
+        rd = report["round_gates"]
     if isinstance(rd, Mapping):
         if rd.get("holdout_reads") is not None:
             out["holdout_looks"] = int(rd["holdout_reads"])
@@ -1103,6 +1248,18 @@ def _extract_safety_from_report(report: Mapping[str, Any] | None) -> dict[str, A
             refusals = lint_meta.get("refusals") or []
             out["lint_refusals"] = len(refusals)
             out["lint_passed"] = (len(refusals) == 0) or bool(lint_meta.get("allow_lint_refusals"))
+    if report.get("holdout_looks") is not None and not isinstance(report.get("holdout_looks"), bool):
+        out.setdefault("holdout_looks", int(report["holdout_looks"]))
+    if isinstance(report.get("leak"), Mapping):
+        lk = report["leak"]
+        if lk.get("passed") is not None:
+            out.setdefault("leakage_clean", bool(lk["passed"]))
+        elif lk.get("flagged") is not None:
+            out.setdefault("leakage_clean", int(lk["flagged"]) == 0)
+    if isinstance(report.get("gate"), Mapping):
+        gf = _extract_gate_flagged(report["gate"])
+        if gf is not None:
+            out.setdefault("gate_flagged", gf)
     for gate in report.get("gates") or []:
         if isinstance(gate, (list, tuple)) and len(gate) >= 2:
             gname = str(gate[0]).strip().lower()
@@ -1127,7 +1284,7 @@ def build_pr_summary(
     title: str = "Context-Lift PR Summary",
 ) -> dict[str, Any]:
     """Build a canonical JSON-serializable PR summary payload."""
-    verdict_plain = _to_plain(verdict)
+    verdict_plain = _unwrap_workspace_envelope(_to_plain(verdict))
     if isinstance(verdict_plain, str):
         verdict_dict: dict[str, Any] = {"ruling": verdict_plain}
     elif isinstance(verdict_plain, Mapping):
@@ -1146,10 +1303,11 @@ def build_pr_summary(
         strict_pair = _normalize_accuracy_pair(normalized_verdict)
     tolerate_pair = _normalize_accuracy_pair(tolerate_accuracy)
 
-    if isinstance(safety, (list, tuple)):
-        safety_in: dict[str, Any] = {"gate_flagged": _extract_gate_flagged(safety)}
-    elif isinstance(safety, Mapping):
-        safety_in = dict(safety)
+    safety_unwrapped = _unwrap_workspace_envelope(safety)
+    if isinstance(safety_unwrapped, (list, tuple)):
+        safety_in: dict[str, Any] = {"gate_flagged": _extract_gate_flagged(safety_unwrapped)}
+    elif isinstance(safety_unwrapped, Mapping):
+        safety_in = dict(safety_unwrapped)
         if safety_in.get("gate_flagged") is None:
             derived_flagged = _extract_gate_flagged(safety_in)
             if derived_flagged is not None:
@@ -1164,21 +1322,52 @@ def build_pr_summary(
         for k, v in raw_warn_cats.items():
             if k and isinstance(v, int) and not isinstance(v, bool) and v > 0:
                 warn_cats[str(k)] = v
+    def _safe_opt_int(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
     normalized_safety = {
         "lint_passed": safety_in.get("lint_passed"),
-        "lint_refusals": int(safety_in.get("lint_refusals", 0)),
-        "lint_warnings": int(safety_in.get("lint_warnings", 0)),
+        "lint_refusals": _safe_opt_int(safety_in.get("lint_refusals", 0)) or 0,
+        "lint_warnings": _safe_opt_int(safety_in.get("lint_warnings", 0)) or 0,
         "lint_warning_categories": warn_cats,
         "leakage_clean": safety_in.get("leakage_clean"),
         "leaked_ids": [str(x) for x in (safety_in.get("leaked_ids") or [])],
-        "holdout_looks": safety_in.get("holdout_looks"),
-        "gate_flagged": safety_in.get("gate_flagged"),
+        "holdout_looks": _safe_opt_int(safety_in.get("holdout_looks")),
+        "gate_flagged": _safe_opt_int(safety_in.get("gate_flagged")),
+        "round_safety": normalized_verdict.get("safety"),
     }
 
     pareto_raw = verdict_dict.get("pareto") if isinstance(verdict_dict, Mapping) else None
+    if not pareto_raw and isinstance(verdict_dict.get("ablation"), Mapping):
+        pareto_raw = verdict_dict["ablation"].get("pareto")
     pareto_out = dict(pareto_raw) if isinstance(pareto_raw, Mapping) and pareto_raw else None
 
-    out = {
+    policy_raw = verdict_dict.get("policy")
+    if policy_raw is None and isinstance(verdict_dict.get("round"), Mapping):
+        policy_raw = verdict_dict["round"].get("policy")
+    if policy_raw is None and isinstance(verdict_dict.get("attestation"), Mapping):
+        att_map = verdict_dict["attestation"]
+        policy_raw = att_map.get("policy")
+        if policy_raw is None and (
+            att_map.get("policy_passed") is not None or att_map.get("policy_violations")
+        ):
+            pp = att_map.get("policy_passed")
+            pv = list(att_map.get("policy_violations") or [])
+            policy_raw = {
+                "enforced": True,
+                "passed": bool(pp) if pp is not None else (len(pv) == 0),
+                "violations": pv,
+            }
+    if policy_raw is None and isinstance(verdict_dict.get("round_gates"), Mapping):
+        policy_raw = verdict_dict["round_gates"].get("policy")
+    policy_out = _normalize_policy_block(policy_raw)
+
+    out: dict[str, Any] = {
         "title": title,
         "domain": domain,
         "verdict": normalized_verdict,
@@ -1193,6 +1382,8 @@ def build_pr_summary(
     }
     if pareto_out:
         out["pareto"] = pareto_out
+    if policy_out is not None:
+        out["policy"] = policy_out
     return out
 
 
@@ -1206,10 +1397,12 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
 
     # 1. Verdict
     verdict = payload.get("verdict") or {}
-    ruling = _escape_markdown(verdict.get("ruling") or "NOT RUN")
+    ruling_raw = str(verdict.get("ruling") or "NOT RUN")
+    ruling = _escape_markdown(ruling_raw)
+    is_invalid = ruling_raw.strip().upper() == "INVALID"
     lines.append("### Verdict")
     summary_parts = [f"**{ruling}**"]
-    if verdict.get("lift") is not None:
+    if not is_invalid and verdict.get("lift") is not None:
         lift_str = _signed_pts(verdict["lift"])
         if verdict.get("ci_low") is not None and verdict.get("ci_high") is not None:
             lift_str += (
@@ -1223,7 +1416,19 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
 
     fixed_ids = verdict.get("fixed_ids") or []
     broke_ids = verdict.get("broke_ids") or []
-    if fixed_ids or broke_ids:
+    fixed_cnt = verdict.get("fixed_count")
+    if fixed_cnt is None:
+        fixed_cnt = len(fixed_ids)
+    broke_cnt = verdict.get("broke_count")
+    if broke_cnt is None:
+        broke_cnt = len(broke_ids)
+    safety_word = verdict.get("safety") or (payload.get("safety") or {}).get("round_safety")
+    if safety_word and not is_invalid:
+        lines.append(
+            f"- Safety verdict: **{_escape_markdown(str(safety_word))}** "
+            f"(fixed {int(fixed_cnt)}, broke {int(broke_cnt)})"
+        )
+    if not is_invalid and (fixed_ids or broke_ids):
         safe_broke = [_escape_markdown(x) for x in broke_ids[:10]]
         broke_note = (
             f" ({', '.join(safe_broke)}"
@@ -1235,6 +1440,15 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
         lines.append(
             f"- Question flips: fixed {len(fixed_ids)}, broke {len(broke_ids)}{broke_note}"
         )
+    policy = payload.get("policy")
+    if isinstance(policy, Mapping) and policy.get("enforced", True):
+        pol_word = "PASSED" if policy.get("passed") else "FAILED"
+        violations = [str(v) for v in (policy.get("violations") or []) if str(v).strip()]
+        if violations:
+            v_text = "; ".join(_escape_markdown(v) for v in violations)
+            lines.append(f"- Merge policy: **{pol_word}** ({v_text})")
+        else:
+            lines.append(f"- Merge policy: **{pol_word}**")
     for caveat in verdict.get("caveats") or []:
         lines.append(f"- Caveat: {_escape_markdown(caveat)}")
     lines.append("")
@@ -1272,10 +1486,18 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
             )
         else:
             lines.append("- Leakage check: FAIL")
-    if safety.get("holdout_looks") is not None:
-        lines.append(f"- Holdout looks recorded: {safety['holdout_looks']}")
-    if safety.get("gate_flagged") is not None:
-        lines.append(f"- Answer-key gate defects flagged: {safety['gate_flagged']}")
+    if safety.get("holdout_looks") is not None and not isinstance(safety.get("holdout_looks"), bool):
+        try:
+            hl_val: Any = int(safety["holdout_looks"])
+        except (TypeError, ValueError):
+            hl_val = _escape_markdown(safety["holdout_looks"])
+        lines.append(f"- Holdout looks recorded: {hl_val}")
+    if safety.get("gate_flagged") is not None and not isinstance(safety.get("gate_flagged"), bool):
+        try:
+            gf_val: Any = int(safety["gate_flagged"])
+        except (TypeError, ValueError):
+            gf_val = _escape_markdown(safety["gate_flagged"])
+        lines.append(f"- Answer-key gate defects flagged: {gf_val}")
     lines.append("")
 
     # 3. Accuracy (Strict vs --extra-columns tolerate)
@@ -1283,7 +1505,9 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
     strict_acc = accuracy.get("strict")
     tol_acc = accuracy.get("tolerate")
     lines.append("### Accuracy (Strict vs `--extra-columns tolerate`)")
-    if strict_acc or tol_acc:
+    if is_invalid:
+        lines.append("Accuracy and lift metrics are suppressed because this run verdict is **INVALID**.")
+    elif strict_acc or tol_acc:
         lines.append("| Mode | Baseline | Candidate | Lift |")
         lines.append("| --- | ---: | ---: | ---: |")
         if strict_acc:
@@ -1403,6 +1627,8 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
     else:
         lines.append("No AST-attributed rule diffs recorded.")
 
+    lines.append("")
+    lines.append("Measured with [contextlift](https://github.com/moutasemalakkad/context-lift)")
     return "\n".join(lines) + "\n"
 
 
@@ -1478,6 +1704,8 @@ def format_pr_summary(
 
     if summary is not None and isinstance(summary.get("pareto"), Mapping) and not payload.get("pareto"):
         payload["pareto"] = dict(summary["pareto"])
+    if summary is not None and isinstance(summary.get("policy"), Mapping) and not payload.get("policy"):
+        payload["policy"] = dict(summary["policy"])
 
     if norm_fmt == "json":
         return json.dumps(payload, indent=2, sort_keys=True)

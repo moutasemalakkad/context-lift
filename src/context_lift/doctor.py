@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """What a run needs before it spends anything, and what a refusal means.
 
 Two jobs, both answerable without a cloud call.
@@ -130,6 +130,9 @@ EXTRAS = {
     "lookml": ("lkml", "semantic --lookml"),
     "duckdb": ("duckdb", "any command that runs SQL against duckdb://"),
     "yaml": ("yaml", "spec repo YAML files and semantic --ossie"),
+    "postgres": ("psycopg", "any command that runs SQL against postgresql://"),
+    "snowflake": ("snowflake.connector", "any command that runs SQL against snowflake://"),
+    "databricks": ("databricks.sql", "any command that runs SQL against databricks://"),
 }
 
 # Only cloud extras require Google Application Default Credentials; local extras
@@ -187,10 +190,10 @@ def missing_extra_message(error: ModuleNotFoundError) -> str:
         head = [f"this command needs the [{extra}] extra, which is not "
                 f"installed (no module {module!r}).",
                 f"  it is used by: {purpose}"]
-        installs = [f"  uv tool install 'contextlift[{extra}]'    "
-                    "# if you installed the tool",
-                    f"  uv pip install -e '.[{extra}]'         "
-                    "# if you are in the clone"]
+        installs = [f'  pip install "contextlift[{extra}]"        '
+                    "# install optional extra",
+                    f"  uv tool install 'contextlift[{extra}]'    "
+                    "# or via uv tool"]
     else:
         # Ambiguous on purpose rather than guessed. Naming all of them costs
         # the reader one line; naming the wrong one costs them an afternoon.
@@ -200,10 +203,10 @@ def missing_extra_message(error: ModuleNotFoundError) -> str:
                 f"command: {names}.",
                 *(f"  [{e}] is used by: {p}" for e, p in found)]
         every = ",".join(e for e, _ in found)
-        installs = [f"  uv tool install 'contextlift[{every}]'    "
+        installs = [f'  pip install "contextlift[{every}]"        '
                     "# all of them, if unsure",
-                    f"  uv pip install -e '.[{every}]'         "
-                    "# if you are in the clone"]
+                    f"  uv tool install 'contextlift[{every}]'    "
+                    "# or via uv tool"]
 
     return "\n".join([*head, "", *installs, "",
                        "  contextlift doctor                       "
@@ -257,7 +260,7 @@ def preflight(
         results.append(Result(
             f"[{extra}] extra", installed,
             f"{module} imports; {why}" if installed
-            else f"{module} is missing. Run: uv pip install -e '.[{extra}]'  ({why})"))
+            else f'{module} is missing. Run: pip install "contextlift[{extra}]"  ({why})'))
 
     if any(extra in CLOUD_EXTRAS for extra in needs):
         account = have_credentials()

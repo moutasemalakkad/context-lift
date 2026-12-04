@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The Conversational Analytics API as a Runner: the agent under test.
 
 Two halves, split so the half that matters is testable with no network.
@@ -378,7 +378,7 @@ class CaApiRunner:
             except ImportError as exc:      # the extra is not installed
                 raise RuntimeError(
                     "the ca_api runner needs the [ca] extra: "
-                    "uv pip install -e '.[ca]'") from exc
+                    'pip install "contextlift[ca]"') from exc
             self._client = geminidataanalytics.DataChatServiceClient(
                 client_info=identity.client_info())
         return self._client

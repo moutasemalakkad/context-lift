@@ -110,7 +110,7 @@ def test_round_in_workspace_populates_arms_reports_next_bundle_history_climb_and
         "--predictions-control", str(ctrl),
         "--predictions-treatment", str(treat),
         "--target-lift", "100",
-        "--yes", "--budget", "1",
+        "--yes", "--budget", "1", "--positive-control",
     ])
     capsys.readouterr()
     assert rc == 0

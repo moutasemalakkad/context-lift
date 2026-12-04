@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
-"""Build the multi-page static Docs & Showcase Site in docs/site/.
+"""Build the multi-page static Docs & Showcase Site.
 
-    python3 scripts/build_site.py
     python3 scripts/build_site.py --out _site
 
 Pure stdlib only, zero external CDNs, strict HTML escaping. Compiles:
-  - docs/site/index.html (using frameless wordmark + verdicts SVGs and results.json)
-  - All 11 user-facing docs/**/*.md pages into docs/site/**/*.html
-  - docs/site/robots.txt, docs/site/sitemap.xml, docs/site/llms.txt
+  - index.html (using frameless wordmark + verdicts SVGs and results.json)
+  - All 9 user-facing docs/**/*.md pages into **/*.html
+  - robots.txt, sitemap.xml, llms.txt, plus live showcase HTML & assets
 """
 from __future__ import annotations
 
@@ -41,9 +40,8 @@ DOC_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "Guides",
         (
             ("guides/ci.md", "CI setup"),
-            ("guides/connect.md", "Warehouses and agents"),
+            ("guides/connect.md", "Warehouses, agents, and MCP"),
             ("guides/questions.md", "Building a gold set"),
-            ("guides/semantic-layers.md", "Semantic layers and MCP"),
             ("guides/extending.md", "Extending contextlift"),
         ),
     ),
@@ -52,7 +50,6 @@ DOC_SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             ("reference/cli.md", "CLI reference"),
             ("reference/formats.md", "File formats"),
-            ("results.md", "Empirical results"),
             ("security.md", "Security"),
         ),
     ),
@@ -268,6 +265,21 @@ def render_markdown(md_text: str, current_md: str) -> tuple[str, str]:
             blocks.append(f"<ol>{''.join(items)}</ol>")
             continue
 
+        # Static disclosure tags (<details>, <summary>...</summary>, </details>)
+        if stripped == "<details>":
+            blocks.append("<details>")
+            i += 1
+            continue
+        if stripped == "</details>":
+            blocks.append("</details>")
+            i += 1
+            continue
+        sm = re.match(r"^<summary>(.+)</summary>$", stripped)
+        if sm:
+            blocks.append(f"<summary>{_render_inline(sm.group(1), current_md)}</summary>")
+            i += 1
+            continue
+
         # Standalone image paragraph
         if re.match(r"^!\[[^\]]*\]\([^)]+\)$", stripped):
             blocks.append(f'<figure>{_render_inline(stripped, current_md)}</figure>')
@@ -280,6 +292,8 @@ def render_markdown(md_text: str, current_md: str) -> tuple[str, str]:
             s = lines[i].strip()
             if (
                 s.startswith(("```", "#"))
+                or s in ("<details>", "</details>")
+                or re.match(r"^<summary>.+</summary>$", s)
                 or re.match(r"^\s*[-*]\s+", lines[i])
                 or re.match(r"^\s*\d+\.\s+", lines[i])
                 or ("|" in s and i + 1 < n and _is_table_sep(lines[i + 1]))
@@ -414,6 +428,19 @@ SHARED_CSS = """
       display: block;
     }
     figure { margin: 20px 0; }
+    details {
+      margin: 20px 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 16px;
+      background: var(--surface);
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    details[open] summary { margin-bottom: 12px; }
     footer {
       max-width: 1120px;
       margin: 56px auto 0;
@@ -445,7 +472,7 @@ def _topbar_html(prefix: str, active_section: str = "") -> str:
       <a href="{prefix}how-it-works.html"{_cls("how-it-works")}>How it works</a>
       <a href="{prefix}guides/ci.html"{_cls("guides")}>Guides</a>
       <a href="{prefix}reference/cli.html"{_cls("reference")}>Reference</a>
-      <a href="{prefix}results.html"{_cls("results")}>Results</a>
+      <a href="{prefix}how-it-works.html#results">Results</a>
       <a href="{prefix}security.html"{_cls("security")}>Security</a>
       <a href="{prefix}verdict.html">Live Verdict</a>
       <a href="{prefix}steward_review.html">Steward Pack</a>
@@ -468,9 +495,15 @@ def _render_benchmark_rows(results: list[dict]) -> str:
         label = html.escape(str(r.get("label") or ""))
         source = html.escape(str(r.get("source") or "").split(" ")[0].split(":")[0])
         written_by = html.escape(str(r.get("written_by") or ""))
+        note_text = str(
+            r.get("boundary_note") or r.get("caveat") or r.get("direction_note") or ""
+        ).strip()
+        note_html = (
+            f"<div class='sub-meta'>{html.escape(note_text)}</div>" if note_text else ""
+        )
         rows.append(
             "<tr>"
-            f"<td><strong>{label}</strong><div class='sub-meta'>source: <code>{source}</code> · {written_by}</div></td>"
+            f"<td><strong>{label}</strong><div class='sub-meta'>source: <code>{source}</code> · {written_by}</div>{note_html}</td>"
             f"<td class='mono num'>{int(r.get('questions') or 0)}</td>"
             f"<td class='mono num'><strong>{_signed(float(r.get('lift_points') or 0.0))} pts</strong>"
             f"<div class='sub-meta'>{html.escape(ci_txt)}</div></td>"
@@ -612,7 +645,7 @@ def _render_index(results: list[dict]) -> str:
     <section id="benchmarks">
       <h2>Every published result</h2>
       <p class="sec-intro">
-        Generated straight from <code>docs/assets/results.json</code>. Intervals are per-question 95% paired Tango score intervals with exact McNemar p-values. See <a href="results.html">Empirical results</a> for the full breakdown and retraction record.
+        Generated straight from <code>docs/assets/results.json</code>. Intervals are per-question 95% paired Tango score intervals with exact McNemar p-values. See <a href="how-it-works.html#results">How it works: Results</a> for the full breakdown, boundary conditions, and retraction record.
       </p>
       <div class="table-wrap">
         <table>
@@ -663,8 +696,6 @@ def _render_doc_page(md_rel: str, nav_title: str, page_idx: int) -> str:
         active_top = "guides"
     elif md_rel.startswith("reference/"):
         active_top = "reference"
-    elif md_rel == "results.md":
-        active_top = "results"
     elif md_rel == "security.md":
         active_top = "security"
     else:
@@ -804,6 +835,23 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
     )
     shutil.copyfile(ROOT / "llms.txt", out_dir / "llms.txt")
+    if out_dir.resolve() != DEFAULT_OUT.resolve():
+        for demo_file in ("verdict.html", "steward_review.html"):
+            src = DEFAULT_OUT / demo_file
+            if src.is_file():
+                shutil.copyfile(src, out_dir / demo_file)
+        assets_out = out_dir / "assets"
+        assets_out.mkdir(parents=True, exist_ok=True)
+        for asset_name in (
+            "wordmark-dark.svg", "wordmark-light.svg",
+            "verdicts-dark.svg", "verdicts-light.svg",
+            "pr-summary.png", "verdict-bundle.png",
+            "steward-review.png", "social-card.png",
+            "demo.gif", "results.json",
+        ):
+            src = DOCS / "assets" / asset_name
+            if src.is_file():
+                shutil.copyfile(src, assets_out / asset_name)
     print(f"built static site in {out_dir} ({len(results)} benchmark rows, {len(ALL_PAGES)} doc pages)")
     return 0
 

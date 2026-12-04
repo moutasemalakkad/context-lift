@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Refuse a commit or working tree that carries a customer string.
 
 A customer's material number reached a committed test this way: a question was
@@ -35,17 +35,38 @@ EXAMPLE = """# One regex per line, case-insensitive. Lines starting with # are i
 """
 
 
+BUILTIN_SECRET_PATTERNS: tuple[re.Pattern, ...] = (
+    re.compile(r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{36,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),
+    re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
+    re.compile(r"\bdapi[a-f0-9]{32}\b"),
+    re.compile(r"Bearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+)
+
+
 def default_patterns_path(repo: pathlib.Path) -> pathlib.Path:
     """Default gitignored pattern file path under `repo`."""
     return pathlib.Path(repo) / "_personal" / "secret_patterns.txt"
 
 
-def load_patterns(patterns_path: pathlib.Path) -> list[re.Pattern]:
-    """Load compiled case-insensitive regex patterns from `patterns_path`."""
+def load_patterns(
+    patterns_path: pathlib.Path,
+    *,
+    include_builtin: bool = False,
+) -> list[re.Pattern]:
+    """Load compiled case-insensitive regex patterns from `patterns_path`.
+
+    When `include_builtin=True`, prepends `BUILTIN_SECRET_PATTERNS` so callers
+    always screen for common API tokens and private keys even when no local
+    customer pattern file exists.
+    """
+    found: list[re.Pattern] = list(BUILTIN_SECRET_PATTERNS) if include_builtin else []
     path = pathlib.Path(patterns_path)
     if not path.is_file():
-        return []
-    found: list[re.Pattern] = []
+        return found
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
@@ -100,7 +121,8 @@ def tree_hits(
         for number, line in enumerate(text.splitlines(), 1):
             for rule in rules:
                 if rule.search(line):
-                    found.append((rule.pattern, f"{name}:{number}: {line.strip()[:100]}"))
+                    snippet = _mask_and_truncate(rule, line, 100)
+                    found.append((rule.pattern, f"{name}:{number}: {snippet}"))
                     break
     return found
 
@@ -160,6 +182,19 @@ def text_to_scan(
     ).stdout
 
 
+def _mask_and_truncate(rule: re.Pattern, line: str, limit: int) -> str:
+    """Mask matched secret spans on the full line before truncating to `limit`."""
+    marker = "[REDACTED_SECRET]"
+    masked = rule.sub(marker, line.strip())
+    if len(masked) <= limit:
+        return masked
+    idx = masked.find(marker)
+    if idx != -1 and idx + len(marker) > limit:
+        head_len = max(0, limit - len(marker) - 3)
+        return masked[:head_len] + "..." + marker
+    return masked[:limit]
+
+
 def diff_hits(
     rules: list[re.Pattern],
     diff_text: str,
@@ -173,9 +208,23 @@ def diff_hits(
             continue  # only what this change ADDS
         for rule in rules:
             if rule.search(line):
-                hits.append((rule.pattern, line.strip()[:120]))
+                hits.append((rule.pattern, _mask_and_truncate(rule, line, 120)))
                 break
     return hits
+
+
+def _mask_secret_hit(pattern: str, line: str) -> str:
+    """Mask matched secret spans in a reported hit line while preserving path:lineno."""
+    try:
+        regex = re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        return line
+    # Preserve `path:lineno: ` prefix when scanning tracked trees.
+    m_prefix = re.match(r"^([^:\n]+:\d+:\s*)(.*)$", line)
+    if m_prefix:
+        prefix, body = m_prefix.group(1), m_prefix.group(2)
+        return prefix + regex.sub("[REDACTED_SECRET]", body)
+    return regex.sub("[REDACTED_SECRET]", line)
 
 
 def run_scan(
@@ -194,7 +243,13 @@ def run_scan(
     stream = sys.stdout if out is None else out
     root = pathlib.Path(repo)
     pat_path = pathlib.Path(patterns_path)
-    active_rules = load_patterns(pat_path) if rules is None else rules
+    using_builtin_only = False
+    if rules is not None:
+        active_rules = list(rules)
+    else:
+        custom_rules = load_patterns(pat_path, include_builtin=False)
+        active_rules = list(BUILTIN_SECRET_PATTERNS) + custom_rules
+        using_builtin_only = len(custom_rules) == 0
 
     if not active_rules:
         try:
@@ -222,12 +277,14 @@ def run_scan(
             else "history" if scan_all
             else f"{since}..HEAD" if since else "this change"
         )
-        print(f"scanned {where} against {len(active_rules)} pattern(s): clean", file=stream)
+        suffix = " (built-in secret defaults; add custom patterns in _personal/secret_patterns.txt)" if using_builtin_only else ""
+        print(f"scanned {where} against {len(active_rules)} pattern(s): clean{suffix}", file=stream)
         return 0
 
     print(f"REFUSING: {len(hits)} line(s) match a customer pattern\n", file=stream)
     for pattern, line in hits[:20]:
-        print(f"  /{pattern}/  {line}", file=stream)
+        masked_line = _mask_secret_hit(pattern, line)
+        print(f"  /{pattern}/  {masked_line}", file=stream)
     if len(hits) > 20:
         print(f"  ... and {len(hits) - 20} more", file=stream)
     print(

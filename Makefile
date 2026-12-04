@@ -1,9 +1,7 @@
 .PHONY: help install test test-integration scan check-wheel example example-routing example-kaggledbqa example-thelook example-thelook-seed example-beaver example-bird example-bird-enterprise clean
 
-# Force public PyPI. The default environment here routes pip/uv through a
-# private corp index (Airlock, us-python.pkg.dev) that 401s for this project
-# and can't see public packages like pytest. --no-project on run/test avoids
-# uv locking the optional cloud extras (bigquery/gemini) for the fast path.
+# Force public PyPI when a custom index is configured in the environment.
+# --no-project on run/test avoids uv locking optional cloud extras for the fast path.
 INDEX := https://pypi.org/simple/
 # Pin the interpreter. With another project's venv active, VIRTUAL_ENV wins and
 # every target runs against it: `make example` died with "No module named
@@ -132,11 +130,11 @@ classes-thelook:  ## what each class of context is worth, and what each costs (n
 		2>&1 | tee logs/classes-run.log
 
 check-board:  ## check the planning board against the code (needs CHECKLIST=path)
-	@test -n "$(CHECKLIST)" || { echo "usage: make check-board CHECKLIST=../kc_harness/docs/checklist.md"; exit 1; }
+	@test -n "$(CHECKLIST)" || { echo "usage: make check-board CHECKLIST=path/to/checklist.md"; exit 1; }
 	@CONTEXTLIFT_CHECKLIST="$(CHECKLIST)" uv run pytest -q tests/test_checklist_matches_the_code.py
 
-results-chart:  ## redraw the README's results chart from docs/assets/results.json
-	@uv run python scripts/make_results_chart.py
+results-chart:  ## redraw the README's brand wordmark and verdict SVGs from docs/assets/results.json
+	@uv run --no-project python scripts/make_brand_assets.py
 
 social-card:  ## re-render the 1280x640 link preview (needs Google Chrome)
 	@uv run --no-project python scripts/make_social_card.py --chrome "$(CHROME)"

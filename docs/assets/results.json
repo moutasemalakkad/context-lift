@@ -3,7 +3,7 @@
     "Every measured result this project is willing to put in the README.",
     "One rule: a row may only exist here if a COMMITTED file carries its",
     "numbers and a test pins that file. `source` names the file, `pinned_by`",
-    "names the test. scripts/make_results_chart.py renders this into the two",
+    "names the test. scripts/make_brand_assets.py renders this into the",
     "SVGs in this directory, and tests/test_results_chart.py fails if a row",
     "and its source ever disagree, or if the committed SVGs go stale.",
     "",

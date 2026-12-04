@@ -17,6 +17,7 @@ from context_lift.steward_review import (
     HUMAN_VERIFIED_COLUMN,
     STEWARD_HTML_CSP,
     compute_human_model_agreement,
+    compute_sql_sha256,
     import_steward_decisions,
     mask_preview_rows,
     parse_gate_pass_funnel,
@@ -180,10 +181,10 @@ def test_render_steward_review_html_security_ux_and_human_style(tmp_path):
     )
     html_text = out.read_text(encoding="utf-8")
 
-    # Strict CSP & offline guarantee (zero external URLs)
+    # Strict CSP & offline guarantee (zero external URLs beyond static footer repo link)
     assert f'content="{STEWARD_HTML_CSP}"' in html_text
     assert "http://" not in html_text
-    assert "https://" not in html_text
+    assert "https://" not in html_text.replace("https://github.com/moutasemalakkad/context-lift", "")
     assert "<noscript>" in html_text
 
     # XSS payloads strictly escaped everywhere
@@ -272,13 +273,30 @@ def test_steward_review_round_trip_compatible_with_review_finish_and_harvest(tmp
         "human_verified_by": "Sam Finance",
         "exported_at": "2026-12-02T16:00:00Z",
         "decisions": [
-            {"id": "c1", "decision": "approve", "business_note": ""},
+            {
+                "id": "c1",
+                "decision": "approve",
+                "business_note": "",
+                "sql_sha256": compute_sql_sha256(
+                    "SELECT SUM(sale_price) FROM sales.orders WHERE status = 'Complete'"
+                ),
+            },
             {
                 "id": "c2",
                 "decision": "wrong_definition",
                 "business_note": "Use shipping_country, not customer signup country.",
+                "sql_sha256": compute_sql_sha256(
+                    "SELECT country, SUM(sale_price) FROM sales.orders GROUP BY country"
+                ),
             },
-            {"id": "c3", "decision": "not_a_question", "business_note": ""},
+            {
+                "id": "c3",
+                "decision": "not_a_question",
+                "business_note": "",
+                "sql_sha256": compute_sql_sha256(
+                    "SELECT DISTINCT status FROM sales.orders"
+                ),
+            },
             {"id": "missing_id", "decision": "approve", "business_note": ""},
         ],
     }

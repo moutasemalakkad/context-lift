@@ -62,8 +62,8 @@ def _open_items() -> list[tuple[int, str]]:
 
 pytestmark = pytest.mark.skipif(
     not CHECKLIST or not pathlib.Path(CHECKLIST).is_file(),
-    reason=("needs CONTEXTLIFT_CHECKLIST pointing at the planning board "
-            "(kc_harness/docs/checklist.md), which lives outside this repo"))
+    reason=("needs CONTEXTLIFT_CHECKLIST pointing at an external planning board "
+            "(checklist.md), which lives outside this repo"))
 
 
 def _verbs() -> set[str]:
@@ -188,6 +188,6 @@ def test_that_check_would_actually_catch_something():
     for caught in ("`trueness ask`", "uv run trueness demo",
                    "src/trueness/drift.py", "~/.local/bin/trueness"):
         assert _DEAD_COMMAND.search(caught), f"would not catch {caught!r}"
-    for kept in ("rename the trueness repository to kc_harness",
+    for kept in ("rename the trueness repository to context-lift",
                  "/tmp/trueness-backup.git"):
         assert not _DEAD_COMMAND.search(kept), f"wrongly catches {kept!r}"

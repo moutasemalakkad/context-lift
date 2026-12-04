@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Packaged utility tools extracted from scripts/ for installed CLI access.
 
 Pure Python 3.10+ stdlib core (BigQuery client imported lazily only inside

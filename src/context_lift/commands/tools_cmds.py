@@ -1,6 +1,6 @@
-"""Packaged diagnostic and repository utility commands."""
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
+"""Packaged diagnostic and repository utility commands."""
 
 import argparse
 import contextlib
@@ -304,7 +304,13 @@ def _cmd_ingest_failures(args: argparse.Namespace) -> int:
     if getattr(args, "db", None):
         executor = _executor_for(args)
         dialect = parse_db_spec(args.db).kind
-    summary = ingest_failures(args.input, args.out, executor=executor, dialect=dialect)
+    summary = ingest_failures(
+        args.input,
+        args.out,
+        executor=executor,
+        dialect=dialect,
+        force=bool(getattr(args, "force", False)),
+    )
     if _emit_json(args, summary):
         return 0
     print(
@@ -313,18 +319,22 @@ def _cmd_ingest_failures(args: argparse.Namespace) -> int:
         + (f", db checked {summary.db_checked}, db failed {summary.db_failed}" if summary.db_checked else "")
         + ")"
     )
+    from ..workspace import redact_uri_secrets
+    safe_db_arg = redact_uri_secrets(args.db) if getattr(args, "db", None) else None
     print(f"next: contextlift review --sheet {summary.out_path} --html"
-          + (f" --db {args.db}" if getattr(args, "db", None) else ""))
+          + (f" --db {safe_db_arg}" if safe_db_arg else ""))
     return 0
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
     """Bootstrap contextlift.yaml, starter spec/, and initial candidates in a repo."""
     from ..init_cmd import run_init
+    from ..workspace import redact_uri_secrets
 
+    raw_db = getattr(args, "db", None)
     res = run_init(
         getattr(args, "dir", ".") or ".",
-        db=getattr(args, "db", None),
+        db=raw_db,
         dbt=getattr(args, "dbt", None),
         sql_dir=getattr(args, "sql_dir", None),
         force=bool(getattr(args, "force", False)),
@@ -335,7 +345,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print(f"  config : {res.config_path}")
     print(f"  spec   : {res.spec_dir}")
     if res.detected_db:
-        print(f"  db     : {res.detected_db}")
+        safe_db = redact_uri_secrets(res.detected_db)
+        print(f"  db     : {safe_db}")
+        if raw_db and safe_db != raw_db:
+            print("  note   : credentials stripped from --db URI; supply them via environment variables (PGPASSWORD, SNOWFLAKE_PASSWORD, DATABRICKS_TOKEN)")
     if res.schemas_written:
         print(f"  schema : introspected {res.schemas_written} table(s) into {res.spec_dir}/schema/")
     if res.detected_dbt:
@@ -358,6 +371,8 @@ def _cmd_compile(args: argparse.Namespace) -> int:
         args.target,
         out_path=args.out,
         attestation=getattr(args, "attestation", None),
+        sign_key=getattr(args, "sign_key", None),
+        require_signature=bool(getattr(args, "require_signature", False)),
     )
     if getattr(args, "json", False):
         print(json.dumps(meta, indent=2))
@@ -383,6 +398,8 @@ def _cmd_serve_mcp(args: argparse.Namespace) -> int:
         db=getattr(args, "db", None),
         attestation_path=getattr(args, "attestation", None),
         sign_key=getattr(args, "sign_key", None),
+        require_signature=bool(getattr(args, "require_signature", False)),
+        require_certified=bool(getattr(args, "require_certified", False)),
     )
     return server.serve_stdio()
 
@@ -394,17 +411,28 @@ def _cmd_suggest(args: argparse.Namespace) -> int:
 
     holdout_ids_path = getattr(args, "holdout_ids", None)
     if holdout_ids_path is None and getattr(args, "workspace", None):
-        cand_h = pathlib.Path(args.workspace) / "holdout_ids.txt"
-        if cand_h.is_file():
-            holdout_ids_path = str(cand_h)
+        ws_root = pathlib.Path(args.workspace)
+        for cand_h in (ws_root / "arms" / "holdout_ids.txt", ws_root / "holdout_ids.txt"):
+            if cand_h.is_file():
+                holdout_ids_path = str(cand_h)
+                break
+
+    holdout_golds_path = getattr(args, "holdout_golds", None)
+    if holdout_golds_path is None and getattr(args, "workspace", None):
+        ws_root = pathlib.Path(args.workspace)
+        for cand_hg in (ws_root / "arms" / "holdout.csv", ws_root / "holdout.csv"):
+            if cand_hg.is_file():
+                holdout_golds_path = str(cand_hg)
+                break
 
     holdout_golds = None
-    if getattr(args, "holdout_golds", None):
-        _require_file(args.holdout_golds, "holdout golds CSV (--holdout-golds)")
-        holdout_golds = [
-            (r["id"], r.get("question", ""), r.get("gold_sql", ""))
-            for r in csv.DictReader(open(args.holdout_golds, newline="", encoding="utf-8"))
-        ]
+    if holdout_golds_path:
+        _require_file(holdout_golds_path, "holdout golds CSV (--holdout-golds)")
+        with open(holdout_golds_path, newline="", encoding="utf-8") as _hf:
+            holdout_golds = [
+                (r["id"], r.get("question", ""), r.get("gold_sql", ""))
+                for r in csv.DictReader(_hf)
+            ]
 
     res = suggest_patches(
         args.report,

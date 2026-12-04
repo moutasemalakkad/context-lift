@@ -1,6 +1,6 @@
-"""Mining, review, split, rule drafting, schema, profile, and example curation commands."""
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
+"""Mining, review, split, rule drafting, schema, profile, and example curation commands."""
 
 import argparse
 import contextlib
@@ -183,7 +183,7 @@ def _cmd_log(args: argparse.Namespace) -> int:
                                  max_result_bytes=DEFAULT_MAX_RESULT_BYTES)
     except ImportError:
         print(f"the [bigquery] extra is not installed in this Python ({sys.executable}): "
-              "uv pip install -e '.[bigquery]'")
+              'pip install "contextlift[bigquery]"')
         return 2
     estimate = executor.estimate([sql])
     if estimate["failed"]:
@@ -346,7 +346,7 @@ def _cmd_mine(args: argparse.Namespace) -> int:
                                      thinking_budget=0, max_output_tokens=200)
             backend.prices = prices
         except ImportError:
-            print("--write-questions needs the [gemini] extra: uv pip install -e '.[gemini]'")
+            print('--write-questions needs the [gemini] extra: pip install "contextlift[gemini]"')
             return 2
         except CredentialsMissing as exc:
             print(exc)
@@ -468,7 +468,7 @@ def _harvest_review(args: argparse.Namespace) -> int:
             backend = gemini_backend(model=args.model, project=args.project)
         except ImportError:
             print("review --harvest needs the [gemini] extra: "
-                  "uv pip install -e '.[gemini]'")
+                  'pip install "contextlift[gemini]"')
             return 2
         except CredentialsMissing as exc:
             print(exc)
@@ -550,7 +550,7 @@ def _draft_review(args: argparse.Namespace) -> int:
             backend = gemini_backend(model=args.model, project=args.project,
                                      max_output_tokens=cap)
         except ImportError:
-            print("review --draft needs the [gemini] extra: uv pip install -e '.[gemini]'")
+            print('review --draft needs the [gemini] extra: pip install "contextlift[gemini]"')
             return 2
         except CredentialsMissing as exc:
             print(exc)
@@ -1018,6 +1018,8 @@ def _cmd_split(args: argparse.Namespace) -> int:
     print("      never looked at until the end; they are the number you report")
     # The filtered files themselves, every input column kept, so nobody
     # joins the id lists back onto questions.csv by hand.
+    from ..csv_safe import csv_safe_row
+
     for path, wanted in ((args.out_curate_csv, set(curate)),
                          (args.out_holdout_csv, set(holdout))):
         if not path:
@@ -1025,7 +1027,11 @@ def _cmd_split(args: argparse.Namespace) -> int:
         with open(path, "w", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=columns)
             writer.writeheader()
-            writer.writerows(row for row in rows if row["id"] in wanted)
+            writer.writerows(
+                csv_safe_row(row, skip_columns=("gold_sql", "pred_sql", "sql"))
+                for row in rows
+                if row["id"] in wanted
+            )
         print(f"  {'curate' if wanted == set(curate) else 'holdout':<8} rows"
               f" -> {path}")
     # what this reserved half can prove, before a dollar is spent. A cold run
@@ -1092,7 +1098,7 @@ def _cmd_draft_rules(args: argparse.Namespace) -> int:
             backend = gemini_backend(model=args.model, project=args.project,
                                      thinking_budget=0, max_output_tokens=OUTPUT_TOKEN_CAP)
         except ImportError:
-            print("draft-rules needs the [gemini] extra: uv pip install -e '.[gemini]'")
+            print('draft-rules needs the [gemini] extra: pip install "contextlift[gemini]"')
             return 2
         except CredentialsMissing as exc:
             print(exc)
@@ -1244,7 +1250,7 @@ def _cmd_rewrite_questions(args: argparse.Namespace) -> int:
                                      thinking_budget=0, max_output_tokens=per_call)
             backend.prices = prices
         except ImportError:
-            print("rewrite-questions needs the [gemini] extra: uv pip install -e '.[gemini]'")
+            print('rewrite-questions needs the [gemini] extra: pip install "contextlift[gemini]"')
             return 2
         except CredentialsMissing as problem:
             print(problem)
@@ -1272,10 +1278,15 @@ def _cmd_rewrite_questions(args: argparse.Namespace) -> int:
         still_owed += bool(owed)
         fixed += bool(before) and not owed
 
+    from ..csv_safe import csv_safe_row
+
     with open(args.out, "w", newline="") as handle:
         out = csv.DictWriter(handle, fieldnames=columns)
         out.writeheader()
-        out.writerows(rows)
+        out.writerows(
+            csv_safe_row(row, skip_columns=("gold_sql", "pred_sql", "sql"))
+            for row in rows
+        )
     print(f"questions -> {args.out}  ({len(rows)} rewritten; {retried} asked a second "
           f"time, {improved} improved by it; {fixed} row(s) that owed something now owe "
           f"nothing; {still_owed} still owe something, named per row in question_owes)")

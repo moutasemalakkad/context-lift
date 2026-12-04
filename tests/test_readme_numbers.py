@@ -325,16 +325,16 @@ def test_the_readme_retracts_the_corrupted_examples_result():
     docs/CASE_STUDY.md (never resurrecting the withdrawn figures as live),
     while docs/CASE_STUDY.md holds the complete postmortem."""
     readme = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
-    results_doc = " ".join((REPO / "docs" / "results.md").read_text(encoding="utf-8").split())
+    how_doc = " ".join((REPO / "docs" / "how-it-works.md").read_text(encoding="utf-8").split())
     case_study = " ".join((REPO / "docs" / "research" / "CASE_STUDY.md").read_text(encoding="utf-8").split())
 
     assert "WITHDRAWN" in readme
     assert "_cmd_classes" in readme
     assert "docs/evidence/classes-thelook-cost.txt" in readme
-    assert "docs/results.md" in readme
+    assert "docs/how-it-works.md#results" in readme
     assert "one schema, one model, one run" in readme
-    # The full postmortem details remain pinned in docs/results.md and docs/research/CASE_STUDY.md.
-    for name, doc_text in (("results.md", results_doc), ("research/CASE_STUDY.md", case_study)):
+    # The full postmortem details remain pinned in docs/how-it-works.md and docs/research/CASE_STUDY.md.
+    for name, doc_text in (("how-it-works.md", how_doc), ("research/CASE_STUDY.md", case_study)):
         for token in ("WITHDRAWN", "-27.0 points", "[-37.8, -16.2]", "_cmd_classes",
                       "_lookups()", "matchedQuery", "0/22", "PRED_ERROR",
                       "$0.0004", "$0.0002", "-24.3"):

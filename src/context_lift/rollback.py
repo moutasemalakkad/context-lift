@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Putting a catalog back the way it was, which the catalog cannot do itself.
 
 Knowledge Catalog has no aspect versions, no etag, no diff and no undo. An

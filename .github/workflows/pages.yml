@@ -37,7 +37,7 @@ jobs:
              docs/assets/verdicts-dark.svg docs/assets/verdicts-light.svg \
              docs/assets/pr-summary.png docs/assets/verdict-bundle.png \
              docs/assets/steward-review.png docs/assets/social-card.png \
-             docs/assets/demo.gif _site/assets/
+             docs/assets/demo.gif docs/assets/results.json _site/assets/
           cp docs/site/verdict.html docs/site/steward_review.html _site/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

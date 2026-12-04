@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Gold-set gate — audit the answer key before trusting any score.
 
 Every accuracy number is computed against the gold queries, so a broken gold

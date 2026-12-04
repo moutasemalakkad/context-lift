@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """What a round cost, per arm, from the warehouse's own job ledger.
 
 The second axis of value, and the one a buyer grasps first. An agent without

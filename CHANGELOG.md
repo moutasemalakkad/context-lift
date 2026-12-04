@@ -12,6 +12,67 @@ themselves rather than a story about them.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
+Hardening, verdict integrity, and lean-docs release on PyPI: <https://pypi.org/project/contextlift/0.3.1/>
+
+### Security and Integrity
+
+- **Fail-closed attestations and certification**: separated local SHA-256
+  integrity checks from signed HMAC certification (`attest.py`, `mcp_server.py`,
+  `compiler.py`), required real statistical passing verdicts and non-forced
+  holdout reads before certifying, and rejected unsigned or tampered bundles
+  under `--require-signature`.
+- **Untrusted config and subprocess isolation**: refused `runner.command`,
+  `clarifier_cmd`, and non-builtin `runner.backend` plugin imports from
+  `contextlift.yaml` unless `--trust-config` is passed, while allowing built-in
+  `openai:*` and `anthropic:*` runner specs; scrubbed sensitive environment
+  variables before spawning subprocess runners.
+- **SSRF and warehouse SQL guardrails**: hardened OpenAI-compatible and
+  Anthropic HTTP runners against redirect bypasses, non-canonical IPs,
+  CGNAT/IMDS ranges, and DNS resolution failures; expanded Postgres, Snowflake,
+  and Databricks read-only SQL denylists (blocking parenthesized, `xml.`, and
+  double-quoted Databricks file reads) and enforced `--db-role` scoping.
+- **MCP framing, secret redaction, and PII scrubbing**: capped stdio MCP frame
+  sizes at 10 MiB with fail-closed stream termination; unified URI credential
+  redaction (`password`, `sslpassword`, `private_key_file_pwd`, Databricks
+  tokens) across `attest.py` and `workspace.py`; redacted abbreviated secret
+  flags, `db_input_record`, and recorded `confirmations` in manifests; masked
+  `secret_scan` hits case-insensitively before truncating snippets; preserved
+  Luhn PAN redaction when followed by trailing CVV or expiry values.
+
+### Fixed
+
+- **Honest verdicts and merge policy enforcement**: sorted workspace rounds
+  strictly by recency (`started_at`, `run_id`) so newer `INVALID`, `OVERFIT`,
+  or `REAL LOSS` rounds are never shadowed by older passing rounds; suppressed
+  positive `"a real gain:"` prose on `INVALID` and `OVERFIT` verdicts in
+  `verdict.html`; enforced exit code 2 on post-run `INVALID` verdicts and
+  declarative `policy:` failures; restored the default `6.9` resolvable-lift
+  floor when neither `--target` nor `--target-lift` is supplied.
+- **Business Steward review and compiler fidelity**: enforced fail-closed
+  `sql_sha256` verification on steward approval imports and persisted full
+  hashes in `review.csv`; restricted Steward anti-join wording to actual
+  `LEFT JOIN ... ON` key columns; compiled metric exclusions into
+  `FILTER (WHERE NOT (...))` and preserved SCD-2 join expressions across
+  `snowflake-yaml` and `ossie`.
+- **Telemetry, PR summary, and OTLP unwrapping**: preserved per-question
+  `latency_ms` in reports; fixed McNemar `b`/`c` count mapping (`c` = fixed,
+  `b` = broke) in both `pr-summary` and `export-otel`; unwrapped string-encoded
+  workspace JSON envelopes and preserved `policy` blocks so `Merge policy:`
+  renders on both `round.json` and `verdict.json`.
+
+### Changed
+
+- **Lean docs, packaging, attribution, and CI gates**: trimmed 32 legacy and
+  generated files down to 9 focused user-facing docs and lean AI host guides,
+  keeping sdist under 1.5 MB with `Metadata-Version: 2.4`; fixed `server.json`
+  (`--with pyyaml>=6`), `Dockerfile`, `action.yml`, reusable
+  `contextlift-pr-gate.yml`, and Windows/macOS portability; standardized
+  2-line SPDX headers across `src/context_lift/`, added `Homepage` to `NOTICE`,
+  added subtle repository attribution links to generated artifacts, and added
+  cross-platform, stdlib-wheel, and package checks to CI and release workflows.
+
 ## [0.3.0] - 2026-12-04
 
 Context CI release on PyPI: <https://pypi.org/project/contextlift/0.3.0/>

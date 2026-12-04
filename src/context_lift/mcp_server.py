@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Zero-dependency JSON-RPC 2.0 stdio MCP server exposing a certified Arm.
 
 `contextlift serve-mcp --spec SPEC [--db DB] [--attestation FILE]` serves the
@@ -25,6 +25,7 @@ from .export import Spec, build_arms
 from .runners import Arm
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+MAX_CONTENT_LENGTH_BYTES = 10 * 1024 * 1024  # 10 MiB framing cap
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -102,30 +103,71 @@ class CertifiedContextMCPServer:
         db: str | None = None,
         attestation_path: str | pathlib.Path | None = None,
         sign_key: str | None = None,
+        require_signature: bool = False,
+        require_certified: bool = False,
     ):
         self.spec = spec
         _, arm = build_arms(spec)
         self.arm: Arm = arm
         self.db = db
+        self.sign_key = sign_key
+        self.require_signature = bool(require_signature)
+        self.require_certified = bool(require_certified)
         self.attestation: dict[str, Any] | None = None
         self.attestation_verified: bool | None = None
         self.attestation_errors: list[str] = []
         if attestation_path is not None:
             p = pathlib.Path(attestation_path)
-            if p.is_file():
+            if not p.is_file():
+                raise SystemExit(f"attestation file not found: {p}")
+            try:
                 self.attestation = json.loads(p.read_text(encoding="utf-8"))
-                ok, errs = verify_attestation(self.attestation, sign_key=sign_key)
-                self.attestation_verified = ok
-                self.attestation_errors = errs
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"could not read attestation file {p}: {exc}") from exc
+            ok, errs = verify_attestation(
+                self.attestation,
+                sign_key=sign_key,
+                require_signature=self.require_signature,
+            )
+            self.attestation_verified = ok
+            self.attestation_errors = errs
+        elif self.require_signature:
+            raise SystemExit("serve-mcp refused (--require-signature): no --attestation file provided")
+
+        if self.require_signature and not self.attestation_verified:
+            detail = "; ".join(self.attestation_errors) or "signature verification failed"
+            raise SystemExit(f"serve-mcp refused (--require-signature): {detail}")
+
+        if self.require_certified:
+            status = self.call_tool("get_attestation_status")
+            if not status.get("certified"):
+                raise SystemExit(
+                    f"serve-mcp refused (--require-certified): {status.get('certification_reason')}"
+                )
 
     def _tokens(self, text: str) -> set[str]:
         return {t for t in re.findall(r"[a-z0-9_]+", (text or "").lower()) if len(t) >= 2}
 
+    def _parse_limit(self, raw: Any, default: int, *, maximum: int = 100) -> int:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            raise ValueError("limit must be an integer")
+        try:
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid limit {raw!r}: expected integer") from exc
+        if val < 1:
+            raise ValueError("limit must be >= 1")
+        return min(val, maximum)
+
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        if arguments is not None and not isinstance(arguments, dict):
+            raise ValueError("tool arguments must be a JSON object")
         args = arguments or {}
         if name == "search_schema":
             q = str(args.get("query") or "").strip().lower()
-            limit = max(1, int(args.get("limit") or 10))
+            limit = self._parse_limit(args.get("limit"), 10)
             q_toks = self._tokens(q)
             scored: list[tuple[int, dict[str, Any]]] = []
             for tbl in sorted(set(self.arm.tables) | set(self.arm.field_descriptions)):
@@ -185,7 +227,7 @@ class CertifiedContextMCPServer:
 
         if name == "lookup_verified_example":
             q = str(args.get("question") or "").strip()
-            limit = max(1, int(args.get("limit") or 3))
+            limit = self._parse_limit(args.get("limit"), 3)
             q_toks = self._tokens(q)
             ranked: list[tuple[int, dict[str, str]]] = []
             for ex in self.arm.examples:
@@ -200,6 +242,7 @@ class CertifiedContextMCPServer:
             arm_matches, current_spec_sha, att_spec_sha, matched_arm_id = attestation_spec_match(
                 self.spec, self.arm.arm_id, self.attestation
             )
+            signed = isinstance(att.get("signature"), dict)
             certified, cert_reason = certification_status(
                 self.attestation,
                 arm_matches=arm_matches,
@@ -210,6 +253,8 @@ class CertifiedContextMCPServer:
                 "db_configured": bool(self.db),
                 "has_attestation": self.attestation is not None,
                 "attestation_verified": self.attestation_verified,
+                "local_integrity_ok": bool(self.attestation_verified),
+                "signed": signed,
                 "attestation_arm_matches": arm_matches,
                 "spec_sha256": current_spec_sha,
                 "attested_spec_sha256": att_spec_sha,
@@ -228,7 +273,19 @@ class CertifiedContextMCPServer:
         """Process one JSON-RPC 2.0 request and return the response dict (or None for notifications)."""
         method = msg.get("method")
         req_id = msg.get("id")
-        params = msg.get("params") or {}
+        raw_params = msg.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            if req_id is None:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+            }
 
         if method == "notifications/initialized":
             return None
@@ -256,7 +313,14 @@ class CertifiedContextMCPServer:
 
         if method == "tools/call":
             tname = str(params.get("name") or "")
-            targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            raw_targs = params.get("arguments")
+            if raw_targs is not None and not isinstance(raw_targs, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid arguments: expected JSON object"},
+                }
+            targs = raw_targs or {}
             try:
                 result_obj = self.call_tool(tname, targs)
                 return {
@@ -268,7 +332,7 @@ class CertifiedContextMCPServer:
                         "isError": False,
                     },
                 }
-            except KeyError as exc:
+            except (KeyError, ValueError) as exc:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -283,6 +347,14 @@ class CertifiedContextMCPServer:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
+    def _write_frame(self, writer: BinaryIO, resp: dict[str, Any], *, framed: bool) -> None:
+        encoded = json.dumps(resp).encode("utf-8")
+        if framed:
+            writer.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded)
+        else:
+            writer.write(encoded + b"\n")
+        writer.flush()
+
     def serve_stdio(
         self,
         in_stream: BinaryIO | None = None,
@@ -292,8 +364,22 @@ class CertifiedContextMCPServer:
         reader = in_stream or getattr(sys.stdin, "buffer", None) or sys.__stdin__.buffer
         writer = out_stream or getattr(sys.stdout, "buffer", None) or sys.__stdout__.buffer
         while True:
-            line = reader.readline()
+            line = reader.readline(MAX_CONTENT_LENGTH_BYTES + 1)
             if not line:
+                break
+            if len(line) > MAX_CONTENT_LENGTH_BYTES and not line.endswith(b"\n"):
+                self._write_frame(
+                    writer,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": f"line exceeds {MAX_CONTENT_LENGTH_BYTES} byte limit",
+                        },
+                    },
+                    framed=False,
+                )
                 break
             stripped = line.strip()
             if not stripped:
@@ -302,13 +388,66 @@ class CertifiedContextMCPServer:
             framed = False
             if stripped.lower().startswith(b"content-length:"):
                 framed = True
-                length = int(stripped.split(b":", 1)[1].strip())
+                raw_len = stripped.split(b":", 1)[1].strip()
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    self._write_frame(
+                        writer,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Invalid Content-Length header"},
+                        },
+                        framed=True,
+                    )
+                    # Framing is now desynchronized; close the stdio loop fail-closed.
+                    break
+                header_over_cap = False
                 while True:
-                    hdr = reader.readline()
+                    hdr = reader.readline(MAX_CONTENT_LENGTH_BYTES + 1)
                     if not hdr or hdr in (b"\r\n", b"\n"):
                         break
+                    if len(hdr) > MAX_CONTENT_LENGTH_BYTES and not hdr.endswith(b"\n"):
+                        header_over_cap = True
+                        break
+                if header_over_cap or length < 0 or length > MAX_CONTENT_LENGTH_BYTES:
+                    self._write_frame(
+                        writer,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": (
+                                    f"Content-Length {length} out of bounds "
+                                    f"(0..{MAX_CONTENT_LENGTH_BYTES} bytes)"
+                                ),
+                            },
+                        },
+                        framed=True,
+                    )
+                    # Terminate immediately instead of continuing into unconsumed body bytes
+                    # (prevents JSON-RPC request smuggling after an over-cap header).
+                    break
                 raw = reader.read(length)
+                if len(raw) < length:
+                    break
             else:
+                if len(stripped) > MAX_CONTENT_LENGTH_BYTES:
+                    self._write_frame(
+                        writer,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"message exceeds {MAX_CONTENT_LENGTH_BYTES} byte limit",
+                            },
+                        },
+                        framed=False,
+                    )
+                    break
                 raw = stripped
 
             try:
@@ -320,13 +459,15 @@ class CertifiedContextMCPServer:
                     "error": {"code": -32700, "message": f"Parse error: {exc}"},
                 }
             else:
-                resp = self.handle_request(msg) if isinstance(msg, dict) else None
+                if isinstance(msg, dict):
+                    resp = self.handle_request(msg)
+                else:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+                    }
 
             if resp is not None:
-                encoded = json.dumps(resp).encode("utf-8")
-                if framed:
-                    writer.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded)
-                else:
-                    writer.write(encoded + b"\n")
-                writer.flush()
+                self._write_frame(writer, resp, framed=framed)
         return 0

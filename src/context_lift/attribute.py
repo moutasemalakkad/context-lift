@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Attribute a paired-ablation flip to the context rule that caused it.
 
 `ablate` says the context broke 3 questions and fixed 1. The next question is

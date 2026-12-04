@@ -3,6 +3,23 @@
   description: Run zero-LLM context lint and Cross-Layer Conflict Radar across rules, schemas, dbt, Snowflake Semantic Views, Apache Ossie, and LookML.
   entry: contextlift lint
   language: python
+  additional_dependencies: ["pyyaml>=6"]
   pass_filenames: false
   files: \.(md|ya?ml|json|lkml|sql)$
   args: ["--spec", "spec/"]
+
+- id: contextlift-gate
+  name: Context-Lift Answer-Key Gate
+  description: Audit gold SQL files for 16 answer-key defect classes before evaluation.
+  entry: contextlift gate
+  language: python
+  additional_dependencies: ["duckdb>=1"]
+  pass_filenames: false
+  files: \.csv$
+
+- id: contextlift-scan
+  name: Context-Lift Secret & Customer-Value Scan
+  description: Refuse staged commits that introduce API tokens, private keys, or configured customer identifiers.
+  entry: contextlift scan
+  language: python
+  pass_filenames: false

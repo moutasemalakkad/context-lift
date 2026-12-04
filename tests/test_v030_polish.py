@@ -131,7 +131,12 @@ def test_bundle_pluralization_scoped_band2_holdout_breakdown_and_attestation_bad
     )
     write_attestation(att_doc, att_file)
 
-    verdict = collect(ws)
+    # Fail closed when signing key is omitted for a signed attestation.
+    verdict_no_key = collect(ws)
+    assert verdict_no_key["attestation"]["present"] is True
+    assert verdict_no_key["attestation"]["ok"] is False
+
+    verdict = collect(ws, sign_key="test-secret-key")
     assert verdict["attestation"]["present"] is True
     assert verdict["attestation"]["ok"] is True
     assert verdict["attestation"]["signed"] is True
@@ -176,7 +181,7 @@ def test_bundle_pluralization_scoped_band2_holdout_breakdown_and_attestation_bad
     assert "answers remain sealed" in band1
     assert "36 reserved questions" in band1
     assert "Attestation" in band1
-    assert "VERIFIED" in band1
+    assert "CERTIFIED" in band1
     assert "signed" in band1
     assert "latency -120 ms" in band1
     assert "McNemar" not in band1
@@ -390,7 +395,8 @@ def test_pr_summary_mixed_action_warning_categories_clean_arrows_and_pareto(
     assert "cost delta: -0.0025 USD" in md
 
 
-def test_v030_marketplace_discovery_docs_links_and_writing_style():
+def test_v030_marketplace_discovery_docs_links_and_writing_style(tmp_path):
+    import importlib.util
     import yaml
 
     repo = pathlib.Path(__file__).resolve().parent.parent
@@ -401,10 +407,13 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
         assert parsed, f"{yml_rel} is empty"
     server = json.loads((repo / "server.json").read_text(encoding="utf-8"))
     assert server["name"] == "io.github.moutasemalakkad/contextlift"
-    assert len(server["tools"]) == 6
+    assert "tools" not in server
+    assert len(server["description"]) <= 100
+    assert "cryptographic" not in server["description"].lower()
 
     # Verify all relative Markdown links, <a href>, <img src>, and <source srcset> in README.md exist
     readme = (repo / "README.md").read_text(encoding="utf-8")
+    assert "<!-- mcp-name: io.github.moutasemalakkad/contextlift -->" in readme
     rel_links = re.findall(r"\]\((?!https?://|#|mailto:)([^)#]+)", readme)
     rel_hrefs = re.findall(r'href="(?!https?://|#|mailto:)([^"#]+)"', readme)
     rel_imgs = re.findall(r'(?:src|srcset)="(?!https?://)([^"]+)"', readme)
@@ -412,18 +421,16 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
         target = repo / rel
         assert target.exists(), f"README.md broken relative path: {rel}"
 
-    # Verify all 11 new user-facing docs exist and every relative link inside them resolves
+    # Verify all 9 lean user-facing docs exist and every relative link inside them resolves
     new_docs = (
         "docs/quickstart.md",
         "docs/how-it-works.md",
         "docs/guides/ci.md",
         "docs/guides/connect.md",
         "docs/guides/questions.md",
-        "docs/guides/semantic-layers.md",
         "docs/guides/extending.md",
         "docs/reference/cli.md",
         "docs/reference/formats.md",
-        "docs/results.md",
         "docs/security.md",
     )
     for doc_rel in new_docs:
@@ -445,27 +452,11 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
     missing_doc_verbs = sorted(known_verbs - doc_verbs)
     assert not missing_doc_verbs, f"docs/reference/cli.md omitted CLI verbs: {missing_doc_verbs}"
 
-    # Verify GitHub Pages multi-page static site, brand SVGs, and GEO files exist
+    # Verify committed showcase files, brand SVGs, and llms.txt exist (and dead files stay gone)
     for rel in (
         "llms.txt",
-        "llms-full.txt",
-        "docs/site/index.html",
-        "docs/site/robots.txt",
-        "docs/site/sitemap.xml",
-        "docs/site/llms.txt",
         "docs/site/verdict.html",
         "docs/site/steward_review.html",
-        "docs/site/quickstart.html",
-        "docs/site/how-it-works.html",
-        "docs/site/guides/ci.html",
-        "docs/site/guides/connect.html",
-        "docs/site/guides/questions.html",
-        "docs/site/guides/semantic-layers.html",
-        "docs/site/guides/extending.html",
-        "docs/site/reference/cli.html",
-        "docs/site/reference/formats.html",
-        "docs/site/results.html",
-        "docs/site/security.html",
         "docs/assets/wordmark-dark.svg",
         "docs/assets/wordmark-light.svg",
         "docs/assets/verdicts-dark.svg",
@@ -476,18 +467,44 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
         "docs/assets/social-card.png",
         "docs/assets/demo.gif",
     ):
-        assert (repo / rel).is_file(), f"missing v0.3.0 asset: {rel}"
+        assert (repo / rel).is_file(), f"missing asset: {rel}"
 
-    # Enforce human writing style (zero emojis, zero em-dashes, zero en-dashes) on new docs/assets
+    # Generated HTML/XML site pages are built by CI (`build_site.py --out ...`), not committed
+    assert not (repo / "docs" / "site" / "index.html").exists()
+    assert not (repo / "llms-full.txt").exists()
+
+    site_spec = importlib.util.spec_from_file_location("build_site", repo / "scripts" / "build_site.py")
+    build_site_mod = importlib.util.module_from_spec(site_spec)
+    site_spec.loader.exec_module(build_site_mod)
+    out_site = tmp_path / "_site"
+    assert build_site_mod.main(["--out", str(out_site)]) == 0
+    for built_rel in (
+        "index.html",
+        "robots.txt",
+        "sitemap.xml",
+        "llms.txt",
+        "verdict.html",
+        "steward_review.html",
+        "quickstart.html",
+        "how-it-works.html",
+        "guides/ci.html",
+        "guides/connect.html",
+        "guides/questions.html",
+        "guides/extending.html",
+        "reference/cli.html",
+        "reference/formats.html",
+        "security.html",
+    ):
+        assert (out_site / built_rel).is_file(), f"build_site.py did not emit {built_rel}"
+
+    # Enforce human writing style (zero emojis, zero em-dashes, zero en-dashes) on docs & built index
     for rel in (
         "README.md",
         *new_docs,
         "llms.txt",
-        "llms-full.txt",
         "action.yml",
         ".pre-commit-hooks.yaml",
         "server.json",
-        "docs/site/index.html",
         "docs/assets/wordmark-dark.svg",
         "docs/assets/wordmark-light.svg",
         "docs/assets/verdicts-dark.svg",
@@ -498,6 +515,8 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
         assert "\u2013" not in txt, f"en-dash found in {rel}"
         for ch in txt:
             assert ord(ch) < 0x1F300, f"emoji {ch!r} found in {rel}"
+    built_index = (out_site / "index.html").read_text(encoding="utf-8")
+    assert "\u2014" not in built_index and "\u2013" not in built_index
 
     # Poster README visible line count (outside collapsed <details>) stays crisp (<= 130 lines)
     visible_readme = re.sub(r"<details>.*?</details>", "", readme, flags=re.S)

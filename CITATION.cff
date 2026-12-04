@@ -19,7 +19,8 @@ authors:
     email: moutasemalakkad@gmail.com
 repository-code: "https://github.com/moutasemalakkad/context-lift"
 license: Apache-2.0
-version: 0.3.0
+version: 0.3.1
+date-released: 2026-12-04
 keywords:
   - text-to-SQL
   - evaluation

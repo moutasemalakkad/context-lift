@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Whether a gold set can resolve anything, before a round is paid for.
 
 The gap this fills. A round reports NOT PROVEN honestly and never says

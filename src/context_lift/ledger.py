@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """How many times each held-out question has been scored.
 
 THE GUARD THIS FEEDS, AND WHY IT NEVER FIRED. `gates.holdout_reads(n)` exists

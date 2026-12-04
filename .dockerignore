@@ -1,10 +1,18 @@
-# Never build customer data into an image. `_personal/` is gitignored and
-# holds one customer's query logs, gold sets and answer keys.
+# Never build customer data, local secrets, build artifacts, or local DBs into an image.
 _personal/
+.env
+.env.*
+.contextlift/
+.contextlift-ci/
 .venv/
 .git/
+dist/
+docs/
+examples/
 logs/
 work/
+*.sqlite
+*.duckdb
 **/__pycache__/
 *.pyc
 .pytest_cache/

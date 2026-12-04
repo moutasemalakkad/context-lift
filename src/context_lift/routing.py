@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Routing accuracy: did the system pick the right table for the question?
 
 In a warehouse with many tables, a text-to-SQL pipeline usually has a first

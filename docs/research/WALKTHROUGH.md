@@ -380,7 +380,7 @@ caught this table being wrong twice, and both mistakes are worth knowing:
 
 That second mistake is the argument for the `app=context-lift` job label on
 every query this tool runs. With the label, the first query would have been
-right. See [ATTRIBUTION.md](ATTRIBUTION.md).
+right.
 
 That gap is normal and it is why the estimate cannot be the only guard: a
 dry run prices the scan BigQuery can predict, and a real scan can come in

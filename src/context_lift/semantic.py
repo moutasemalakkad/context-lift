@@ -1,3 +1,5 @@
+# Copyright 2026 Moutasem Akkad
+# SPDX-License-Identifier: Apache-2.0
 """Read a semantic layer: the business rules someone already wrote down.
 
 A query log tells you what people ask. A semantic layer tells you what the
@@ -936,9 +938,12 @@ def _ingest_dbt_yaml_doc(
     for node in (doc.get("models") or []):
         if not isinstance(node, dict):
             continue
-        tbl = str(node.get("name") or "").strip()
-        if not tbl:
+        raw_tbl = str(node.get("name") or "").strip()
+        if not raw_tbl:
             continue
+        cfg_node = node.get("config") if isinstance(node.get("config"), dict) else {}
+        schema_name = str(node.get("schema") or cfg_node.get("schema") or "").strip()
+        tbl = f"{schema_name}.{raw_tbl}" if (schema_name and "." not in raw_tbl) else raw_tbl
         tbl_desc = str(node.get("description") or "").strip()
         if tbl_desc:
             model.instructions.append(f"{tbl}: {tbl_desc}")
@@ -1150,11 +1155,71 @@ def _read_dbt_manifest(path: pathlib.Path) -> SemanticModel:
     return model
 
 
+_DBT_SKIP_YAML_NAMES = frozenset({
+    "dbt_project.yml",
+    "dbt_project.yaml",
+    "packages.yml",
+    "packages.yaml",
+    "dependencies.yml",
+    "dependencies.yaml",
+    "profiles.yml",
+    "profiles.yaml",
+    "contextlift.yml",
+    "contextlift.yaml",
+    ".pre-commit-config.yaml",
+    ".pre-commit-hooks.yaml",
+})
+_DBT_SKIP_DIR_PARTS = frozenset({
+    "target", "dbt_packages", ".git", ".github", ".venv", "venv", "node_modules", "spec",
+})
+
+
+def _merge_semantic_models(base: SemanticModel, extra: SemanticModel) -> None:
+    """Fold non-duplicate entries from `extra` (such as target/manifest.json) into `base`."""
+    seen_metrics = {m.name.strip().lower() for m in base.metrics}
+    for m in extra.metrics:
+        if m.name.strip().lower() not in seen_metrics:
+            base.metrics.append(m)
+            seen_metrics.add(m.name.strip().lower())
+
+    seen_dims = {(d.source_table.lower(), d.name.lower()) for d in base.dimensions}
+    for d in extra.dimensions:
+        key = (d.source_table.lower(), d.name.lower())
+        if key not in seen_dims:
+            base.dimensions.append(d)
+            seen_dims.add(key)
+
+    seen_joins = {(j.left.lower(), j.right.lower(), j.on.lower()) for j in base.joins}
+    for j in extra.joins:
+        key = (j.left.lower(), j.right.lower(), j.on.lower())
+        if key not in seen_joins:
+            base.joins.append(j)
+            seen_joins.add(key)
+
+    for col_key, vals in extra.accepted_values.items():
+        if col_key not in base.accepted_values:
+            base.accepted_values[col_key] = list(vals)
+
+    seen_vq = {(q.lower(), s.lower()) for q, s in base.verified_queries}
+    for q, s in extra.verified_queries:
+        if (q.lower(), s.lower()) not in seen_vq:
+            base.verified_queries.append((q, s))
+            seen_vq.add((q.lower(), s.lower()))
+
+    seen_inst = set(base.instructions)
+    for inst in extra.instructions:
+        if inst not in seen_inst:
+            base.instructions.append(inst)
+            seen_inst.add(inst)
+
+
 def read_dbt(path: str | pathlib.Path) -> SemanticModel:
     """Read dbt metadata from a project directory, schema/MetricFlow YAML file, or manifest.json.
 
     `manifest.json` uses pure stdlib JSON. YAML files lazy-import PyYAML via
-    `export.safe_load_yaml` so the core stays `dependencies = []`.
+    `export.safe_load_yaml` so the core stays `dependencies = []`. When a dbt
+    project directory contains both YAML files and `target/manifest.json`, both
+    are read and merged cleanly.
     """
     target = pathlib.Path(path)
     if not target.exists():
@@ -1167,24 +1232,30 @@ def read_dbt(path: str | pathlib.Path) -> SemanticModel:
     model = SemanticModel(source=f"dbt: {target.name}")
     measure_sql: dict[str, tuple[str, str]] = {}
     primary_entities: dict[str, tuple[str, str]] = {}
+    manifest_path: pathlib.Path | None = None
 
     if target.is_file():
         yaml_files = [target]
         sql_test_files: list[pathlib.Path] = []
     else:
-        # If target/manifest.json exists and no YAML files are present, read manifest directly.
-        yaml_files = sorted(
-            p for p in target.rglob("*")
-            if p.is_file()
-            and p.suffix.lower() in (".yml", ".yaml")
-            and p.name != "dbt_project.yml"
-            and "target" not in p.parts
-            and "dbt_packages" not in p.parts
-        )
+        rel_yaml_files = []
+        for p in sorted(target.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in (".yml", ".yaml"):
+                continue
+            if p.name.lower() in _DBT_SKIP_YAML_NAMES:
+                continue
+            rel_parts = {part.lower() for part in p.relative_to(target).parts[:-1]}
+            if rel_parts & _DBT_SKIP_DIR_PARTS:
+                continue
+            rel_yaml_files.append(p)
+        yaml_files = rel_yaml_files
         tests_dir = target / "tests"
         sql_test_files = sorted(tests_dir.rglob("*.sql")) if tests_dir.is_dir() else []
-        if not yaml_files and (target / "target" / "manifest.json").is_file():
-            return _read_dbt_manifest(target / "target" / "manifest.json")
+        cand_manifest = target / "target" / "manifest.json"
+        if cand_manifest.is_file():
+            manifest_path = cand_manifest
+        if not yaml_files and manifest_path is not None:
+            return _read_dbt_manifest(manifest_path)
 
     parsed_docs: list[dict] = []
     for ypath in yaml_files:
@@ -1213,6 +1284,14 @@ def read_dbt(path: str | pathlib.Path) -> SemanticModel:
         raw_sql = spath.read_text(encoding="utf-8").strip()
         if raw_sql:
             model.verified_queries.append((f"dbt singular test: {spath.stem}", raw_sql))
+
+    # Merge target/manifest.json alongside YAML definitions when both exist.
+    if manifest_path is not None:
+        try:
+            manifest_model = _read_dbt_manifest(manifest_path)
+            _merge_semantic_models(model, manifest_model)
+        except Exception as exc:  # noqa: BLE001
+            model.unreadable.append((str(manifest_path), str(exc)))
 
     return model
 
@@ -1349,6 +1428,7 @@ def read_snowflake_semantic(path: str | pathlib.Path) -> SemanticModel:
             continue
         left = table_of.get(str(rel.get("left_table") or ""), str(rel.get("left_table") or ""))
         right = table_of.get(str(rel.get("right_table") or ""), str(rel.get("right_table") or ""))
+        explicit_expr = str(rel.get("expr") or rel.get("on") or rel.get("join_sql") or "").strip()
         pairs = []
         for col_pair in (rel.get("relationship_columns") or []):
             if isinstance(col_pair, dict):
@@ -1359,7 +1439,7 @@ def read_snowflake_semantic(path: str | pathlib.Path) -> SemanticModel:
         model.joins.append(JoinPath(
             left=left,
             right=right,
-            on=" AND ".join(pairs),
+            on=explicit_expr or " AND ".join(pairs),
             relationship=str(rel.get("relationship_type") or rel.get("name") or ""),
         ))
 

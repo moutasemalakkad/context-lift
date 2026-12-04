@@ -56,7 +56,7 @@ def test_an_exact_nested_path_still_resolves_to_one_extra():
 def test_the_message_says_what_to_type():
     text = missing_extra_message(ModuleNotFoundError("x", name="lkml"))
     assert "uv tool install 'contextlift[lookml]'" in text
-    assert "uv pip install -e '.[lookml]'" in text
+    assert 'pip install "contextlift[lookml]"' in text
     assert "contextlift doctor" in text
     assert "Traceback" not in text
 

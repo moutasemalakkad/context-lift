@@ -45,11 +45,11 @@ issue template asks for the command and its output for that reason.
 **A number needs a committed source.** If your change makes the tool print a
 figure, a test has to recompute that figure from a committed file. Three
 numbers once reached this project's README with nothing behind them, and the
-fix was not better proofreading — it was `docs/assets/results.json`, where
+fix was not better proofreading: it was `docs/assets/results.json`, where
 every row names the file it came from and the test that pins it.
 
 **Tests are thin and deliberate, not per-commit.** Write one when a wrong
-result would be silent — a parser, a metric, anything that shapes data — or to
+result would be silent (a parser, a metric, anything that shapes data) or to
 pin a bug you just hit. For the rest, a visible end-to-end run is the
 verification. `make test` stays fast and cloud-free.
 
@@ -61,7 +61,7 @@ that overstates its own results cannot be used to check anyone else's.
 
 - A number with no run behind it.
 - A guard that cannot be enforced. If the tool cannot check it, do not name it
-  like a rule — write it down as a convention instead.
+  like a rule; write it down as a convention instead.
 - A new dependency for something the standard library does.
 - An abstraction with one implementation.
 - LLM attribution in a commit or a pull request. No `Co-Authored-By` naming an
@@ -69,9 +69,9 @@ that overstates its own results cannot be used to check anyone else's.
 
 ## Adding a warehouse or an agent
 
-Both are structural protocols — you satisfy them by having the right method,
-with no import and no base class. See `docs/AUTHORING.md` for what a new one
-must do and, more importantly, what it must not.
+Both are structural protocols: you satisfy them by having the right method,
+with no import and no base class. See [docs/guides/extending.md](docs/guides/extending.md)
+for what a new one must do and, more importantly, what it must not.
 
 ## Style
 

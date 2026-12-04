@@ -350,17 +350,17 @@ spend, and says so.
 ## Running it without a person's credential
 
 A framework that runs only from one laptop, with one human's login, cannot be
-handed to anybody. It also cannot survive a corp policy: on 2026-09-12 a
-Google corp account was refused by the Conversational Analytics API with
-`access_denied: Account restricted`, raised while *minting the token*, so no
-project or permission change reached it. Five routes were tried:
+handed to anybody. It also cannot survive strict enterprise policies: on
+2026-09-12 a managed Workspace account was refused by the Conversational
+Analytics API with `access_denied: Account restricted`, raised while *minting
+the token*, so no project or permission change reached it. Five routes were tried:
 
 ```
   the account directly              Account restricted
   a second project                  Account restricted  (account, not project)
-  service-account impersonation     Account restricted  (the corp identity is
+  service-account impersonation     Account restricted  (the user identity is
                                     still what asks for the token)
-  a gcert refresh                   Account restricted  (OAuth, not LOAS)
+  re-authenticating OAuth           Account restricted  (token scope restriction)
   a downloaded service-account key  org policy: enforced: true
 ```
 

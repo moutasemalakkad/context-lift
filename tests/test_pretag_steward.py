@@ -31,6 +31,7 @@ from context_lift.review import draft, finish, harvest, prepare
 from context_lift.steward_review import (
     HUMAN_VERIFIED_COLUMN,
     STEWARD_HTML_CSP,
+    compute_sql_sha256,
     import_steward_decisions,
     mask_preview_rows,
     render_steward_review_html,
@@ -548,9 +549,9 @@ def test_r2_01_csv_formula_escaping_on_gold_sql_and_steward_fields_roundtrips_cl
         "schema_version": "1",
         "human_verified_by": evil_reviewer,
         "decisions": [
-            {"id": "c1", "decision": "approve", "business_note": ""},
-            {"id": "c2", "decision": "wrong_definition", "business_note": evil_note},
-            {"id": "c3", "decision": "approve", "business_note": ""},
+            {"id": "c1", "decision": "approve", "business_note": "", "sql_sha256": compute_sql_sha256(evil_sql)},
+            {"id": "c2", "decision": "wrong_definition", "business_note": evil_note, "sql_sha256": compute_sql_sha256(plus_sql)},
+            {"id": "c3", "decision": "approve", "business_note": "", "sql_sha256": compute_sql_sha256(dash_comment_sql)},
         ],
     }), encoding="utf-8")
     import_steward_decisions(sheet, decisions)

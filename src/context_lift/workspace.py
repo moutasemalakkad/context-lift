@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Record every CLI run into a workspace directory, so a run has an identity.
 
 Without a workspace, a command writes only the files named on its flags and
@@ -26,12 +26,14 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import traceback
 from collections import Counter
+from typing import Any, Sequence
 
 from . import __version__
 from .io_atomic import FileLock, atomic_write_json, locked_json_update
@@ -179,6 +181,16 @@ def hash_result_rows(rows: list[dict] | None) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+_SHA256_HEX_RE_CHARS = frozenset("0123456789abcdef")
+
+
+def _sql_cache_key(sql: str) -> str:
+    """Return a SHA-256 hex key for `sql` without double-hashing an existing digest."""
+    if len(sql) == 64 and all(ch in _SHA256_HEX_RE_CHARS for ch in sql):
+        return sql
+    return hashlib.sha256(sql.encode("utf-8")).hexdigest()
+
+
 def serialize_gold_cache(
     db: str | None,
     cache: dict,
@@ -189,7 +201,8 @@ def serialize_gold_cache(
     """Serialize a gold cache to JSON-ready dict.
 
     When `hash_only=True`, writes only canonical row digests, row counts, and
-    column names so no raw PII rows are persisted to disk.
+    column names keyed by `sha256(sql)` so neither raw PII rows nor raw SQL
+    literals are persisted to disk.
     """
     if not hash_only:
         return {
@@ -205,11 +218,13 @@ def serialize_gold_cache(
                 for sql, r in cache.items()
             },
         }
-    entries: dict[str, dict] = dict(prior_hashes or {})
+    entries: dict[str, dict] = {
+        _sql_cache_key(k): v for k, v in (prior_hashes or {}).items()
+    }
     for sql, r in cache.items():
         rows = r.rows or []
         cols = sorted({str(k) for row in rows if isinstance(row, dict) for k in row})
-        entries[sql] = {
+        entries[_sql_cache_key(sql)] = {
             "rows_sha256": hash_result_rows(rows),
             "row_count": len(rows),
             "columns": cols,
@@ -252,14 +267,15 @@ def write_gold_cache(
                 if not isinstance(entry, dict):
                     continue
                 if hash_only:
+                    hashed_key = _sql_cache_key(sql)
                     if "rows_sha256" in entry:
-                        merged_golds[sql] = entry
+                        merged_golds[hashed_key] = entry
                     elif "rows" in entry:
                         rows = entry.get("rows") or []
                         cols = sorted(
                             {str(k) for row in rows if isinstance(row, dict) for k in row}
                         )
-                        merged_golds[sql] = {
+                        merged_golds[hashed_key] = {
                             "rows_sha256": hash_result_rows(rows),
                             "row_count": len(rows),
                             "columns": cols,
@@ -378,26 +394,88 @@ def _resolve_db_spec(db_spec: str) -> tuple[str, str | None]:
     if parsed.kind == "bigquery":
         return "bigquery", None
     raw_path = parsed.spec
-    if parsed.kind == "duckdb" and raw_path.startswith("duckdb://"):
-        raw_path = raw_path[len("duckdb://"):]
-        while raw_path.startswith("//"):
-            raw_path = raw_path[1:]
+    if parsed.kind == "duckdb":
+        from .backends_db import normalize_duckdb_path
+        raw_path = normalize_duckdb_path(raw_path)
     if not raw_path or raw_path == ":memory:":
         return parsed.kind, None
     return parsed.kind, raw_path
 
 
+_SECRET_OPTION_KEYS = frozenset({"sign_key", "approval_token", "api_key"})
+_SECRET_CLI_FLAGS = frozenset({"--sign-key", "--approval-token", "--api-key"})
+_URI_USERPASS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*):([^@\s/]+)@")
+_URI_TOKEN_RE = re.compile(r"(databricks://)([^@\s/:]+)@")
+_URI_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:password|passwd|pwd|sslpassword|private_key_file_pwd|token|access_token|secret|api_key|key)=)([^&#\s]+)",
+    re.IGNORECASE,
+)
+
+
+def redact_uri_secrets(value: str) -> str:
+    """Scrub embedded password/token credentials from database or endpoint URIs."""
+    if not isinstance(value, str) or "://" not in value:
+        return value
+    out = _URI_USERPASS_RE.sub(r"\1:[REDACTED]@", value)
+    out = _URI_TOKEN_RE.sub(r"\1[REDACTED]@", out)
+    out = _URI_QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
+    return out
+
+
+_redact_uri_secrets = redact_uri_secrets
+
+
+def _is_secret_cli_flag(flag: str) -> bool:
+    """Match exact secret CLI flags and unambiguous `--` prefix abbreviations (len >= 5)."""
+    if flag in _SECRET_CLI_FLAGS:
+        return True
+    if flag.startswith("--") and len(flag) >= 5:
+        return any(known.startswith(flag) for known in _SECRET_CLI_FLAGS)
+    return False
+
+
+def _sanitize_argv(argv: Sequence[str]) -> list[str]:
+    """Redact secret flag values and embedded URI credentials before recording argv."""
+    out: list[str] = []
+    redact_next = False
+    for tok in argv:
+        if redact_next:
+            out.append("[REDACTED]")
+            redact_next = False
+            continue
+        if _is_secret_cli_flag(tok):
+            out.append(tok)
+            redact_next = True
+            continue
+        if "=" in tok:
+            flag_part = tok.split("=", 1)[0]
+            if _is_secret_cli_flag(flag_part):
+                out.append(f"{flag_part}=[REDACTED]")
+                continue
+        out.append(_redact_uri_secrets(tok))
+    return out
+
+
+def _sanitize_option_value(key: str, value: Any) -> Any:
+    if key in _SECRET_OPTION_KEYS:
+        return "[REDACTED]" if value else value
+    if isinstance(value, str):
+        return _redact_uri_secrets(value)
+    return value
+
+
 def db_input_record(db_spec: str) -> dict:
     """Build an `inputs['db']` manifest record resolving URIs via `parse_db_spec`."""
     kind, local_path = _resolve_db_spec(db_spec)
+    safe_spec = redact_uri_secrets(db_spec)
     if kind == "bigquery":
-        return {"path": db_spec, "sha256": None, "kind": "bigquery"}
+        return {"path": safe_spec, "sha256": None, "kind": "bigquery"}
     if local_path:
         try:
             resolved = pathlib.Path(local_path)
             if resolved.is_file():
                 return {
-                    "path": db_spec,
+                    "path": safe_spec,
                     "sha256": sha256_of_file(resolved),
                     "bytes": resolved.stat().st_size,
                     "copy": None,
@@ -405,7 +483,7 @@ def db_input_record(db_spec: str) -> dict:
                 }
         except OSError:
             pass
-    return {"path": db_spec, "sha256": None, "bytes": None, "copy": None, "kind": kind}
+    return {"path": safe_spec, "sha256": None, "bytes": None, "copy": None, "kind": kind}
 
 
 def _file_record(path: str, copy_dir: pathlib.Path | None,
@@ -828,13 +906,17 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
                        for p in paths]
             inputs[key] = records if isinstance(value, list) else records[0]
         else:
-            options[key] = value
+            options[key] = _sanitize_option_value(key, value)
+
+    # Also scrub URI credentials in recorded db input metadata
+    if isinstance(inputs.get("db"), dict) and isinstance(inputs["db"].get("path"), str):
+        inputs["db"]["path"] = _redact_uri_secrets(inputs["db"]["path"])
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "run_id": run_id,
         "command": args.command,
-        "argv": list(argv),
+        "argv": _sanitize_argv(argv),
         "cwd": os.getcwd(),
         "contextlift_version": __version__,
         "python": platform.python_version(),
@@ -900,7 +982,15 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
         manifest["telemetry"] = telemetry
     confirmations = getattr(args, "confirmations", None)
     if confirmations:
-        manifest["confirmations"] = list(confirmations)
+        sanitized_confirmations = []
+        for entry in confirmations:
+            if isinstance(entry, dict) and isinstance(entry.get("argv"), (list, tuple)):
+                copied = dict(entry)
+                copied["argv"] = _sanitize_argv(entry["argv"])
+                sanitized_confirmations.append(copied)
+            else:
+                sanitized_confirmations.append(entry)
+        manifest["confirmations"] = sanitized_confirmations
     write_manifest(run_dir, manifest)
     rebuild_index(workspace)
     print(f"recorded -> {run_dir}", file=sys.stderr)

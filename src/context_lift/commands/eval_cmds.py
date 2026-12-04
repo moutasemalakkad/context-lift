@@ -1,6 +1,6 @@
-"""Evaluation, scoring, ablation, round, classes, bisect, climb, lint, and triage commands."""
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
+"""Evaluation, scoring, ablation, round, classes, bisect, climb, lint, and triage commands."""
 
 import argparse
 import contextlib
@@ -408,6 +408,8 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         columns = original_columns + (
             [c for c in ("gate_defects", "gate_reason") if c not in original_columns]
             if with_reason else [])
+        from ..csv_safe import csv_safe_row
+
         with open(path, "w", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=columns)
             writer.writeheader()
@@ -419,7 +421,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
                     row = {**row,
                            "gate_defects": "+".join(finding.defects) if finding else "",
                            "gate_reason": finding.detail if finding else ""}
-                writer.writerow(row)
+                writer.writerow(csv_safe_row(row, skip_columns=("gold_sql", "pred_sql", "sql")))
     if args.clean_out:
         print(f"clean golds -> {args.clean_out} "
               f"({len(golds) - len(flagged_ids)} of {len(golds)})")
@@ -505,10 +507,15 @@ def _cmd_audit_golds(args: argparse.Namespace) -> int:
             rows = list(csv.DictReader(handle))
             columns = list(rows[0].keys()) if rows else []
         kept = [r for r in rows if r["id"] not in flagged]
+        from ..csv_safe import csv_safe_row
+
         with open(args.out, "w", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=columns)
             writer.writeheader()
-            writer.writerows(kept)
+            writer.writerows(
+                csv_safe_row(r, skip_columns=("gold_sql", "pred_sql", "sql"))
+                for r in kept
+            )
         print(f"\nwrote {args.out}: {len(kept)} golds, {len(flagged)} left out")
         print("  Re-run `split` on this file: the halves change when the key does")
     return 0
@@ -568,15 +575,17 @@ def _cmd_semantic(args: argparse.Namespace) -> int:
         pathlib.Path(args.context_out).write_text(model.to_context())
         print(f"\n  wrote {args.context_out} — the with-context arm of an ablation")
     if args.candidates_out:
+        from ..csv_safe import csv_safe_cell
+
         with open(args.candidates_out, "w", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(["id", "question", "from_metric", "gold_sql"])
             idx = 0
             for question, sql in model.verified_queries:
-                writer.writerow([f"v{idx:03d}", question, "verified_query", sql])
+                writer.writerow([f"v{idx:03d}", csv_safe_cell(question), "verified_query", sql])
                 idx += 1
             for index, (question, metric) in enumerate(model.to_candidates()):
-                writer.writerow([f"s{index:03d}", question, metric, ""])
+                writer.writerow([f"s{index:03d}", csv_safe_cell(question), csv_safe_cell(metric), ""])
         print(f"  wrote {args.candidates_out} — questions for a human to review")
     return 0
 
@@ -661,10 +670,15 @@ def _record_round_workspace_artifacts(
         return new_run_id(runs_dir, cmd, now=clock)
 
     def _write_csv(dest: pathlib.Path, fieldnames: list[str], rows_data: list[dict]) -> pathlib.Path:
+        from ..csv_safe import csv_safe_row
+
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
         writer.writeheader()
-        writer.writerows(rows_data)
+        writer.writerows(
+            csv_safe_row(r, skip_columns=("gold_sql", "pred_sql", "sql"))
+            for r in rows_data
+        )
         atomic_write_text(dest, buf.getvalue(), mode=0o600)
         return dest
 
@@ -942,6 +956,11 @@ def _record_round_workspace_artifacts(
         base_loaded = [load_report(p) for p in holdout_report_paths["control"]]
         cand_loaded = [load_report(p) for p in holdout_report_paths["treatment"]]
         holdout_ablation = ablate(pool(base_loaded), pool(cand_loaded))
+        if result.verdict.word == "INVALID" or any(not g.passed for g in (result.gates or [])):
+            holdout_ablation = dataclasses.replace(
+                holdout_ablation,
+                gates=tuple(g.as_tuple() for g in (result.gates or [])),
+            )
         ab_path = reports_dir / f"round_{tag}_holdout_ablate.json"
         atomic_write_text(ab_path, _to_json(holdout_ablation), mode=0o600)
         ab_id = _next_id("ablate")
@@ -977,6 +996,27 @@ def _cmd_round(args: argparse.Namespace) -> int:
     from ..power import DEFAULT_TARGET_POINTS
     from ..round import Gold, free_gates, run
     from ..runners.ca_api import CaApiRunner
+
+    # Validate project config and merge policy upfront before any paid calls.
+    from ..attest import validate_policy_config
+    from ..config import discover_config_search_dirs, load_project_config
+
+    cfg_search_dirs = discover_config_search_dirs(
+        workspace=getattr(args, "workspace", None),
+        spec=getattr(args, "spec", None),
+    )
+    try:
+        proj_cfg = load_project_config(search_dirs=cfg_search_dirs or None)
+    except ValueError as exc:
+        print(f"invalid contextlift.yaml: {exc}", file=sys.stderr)
+        return 2
+    policy_cfg = proj_cfg.get("policy") if isinstance(proj_cfg, dict) else None
+    if policy_cfg is not None:
+        try:
+            validate_policy_config(policy_cfg)
+        except ValueError as exc:
+            print(f"invalid merge policy in contextlift.yaml: {exc}", file=sys.stderr)
+            return 2
 
     # Project access is an intent guard, so it is set before any gate or
     # executor is constructed. An API key must not change this decision.
@@ -1311,20 +1351,31 @@ def _cmd_round(args: argparse.Namespace) -> int:
             ledger_recorded = True
 
     from ..round import BudgetExceeded
+    explicit_keys = getattr(args, "_explicit_keys", set()) or set()
+    if args.target_lift is not None and ("target_lift" in explicit_keys or args.target is None):
+        effective_target_lift = args.target_lift
+    elif args.target is not None:
+        effective_target_lift = args.target
+    else:
+        effective_target_lift = DEFAULT_TARGET_POINTS
+    effective_target_pp = (
+        args.target
+        if args.target is not None
+        else (args.target_lift if args.target_lift is not None else 10.0)
+    )
+    round_executor = _executor_for(args, args.row_cap or None)
     try:
         result = run(golds, control, treatment, runner.answer,
-                     _executor_for(args, args.row_cap or None), k=args.k,
+                     round_executor, k=args.k,
                      holdout_reads_so_far=reads_before,
                      holdout_fraction=args.holdout_share, seed=args.seed,
-                     target_pp=args.target, allow_sql=args.allow_sql,
+                     target_pp=effective_target_pp, allow_sql=args.allow_sql,
                      progress=progress, checkpoint=args.checkpoint,
                      split=chosen_split,
                      extra_columns=args.extra_columns,
                      external_context=args.external_context,
                      gold_cache=gold_cache,
-                     target_lift=(args.target_lift
-                                  if args.target_lift is not None
-                                  else DEFAULT_TARGET_POINTS),
+                     target_lift=effective_target_lift,
                      force_holdout=force_holdout,
                      budget_usd=(None if offline_csv else args.budget),
                      usd_per_call=(None if offline_csv else per_call_usd),
@@ -1332,7 +1383,8 @@ def _cmd_round(args: argparse.Namespace) -> int:
                      control_before=control_before,
                      allow_answer_key=bool(getattr(args, "positive_control", False)),
                      lint_report=lint_report,
-                     allow_lint_refusals=allow_lint)
+                     allow_lint_refusals=allow_lint,
+                     holdout_tracked=bool(ledger_path is not None))
     except BudgetExceeded as exc:
         print(f"round stopped: {exc}")
         return 2
@@ -1501,6 +1553,10 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 "with_correct": ablation.with_context.k,
             }
 
+        round_pareto = (
+            (result.holdout.pareto if result.holdout is not None else None)
+            or (result.curate.pareto if result.curate is not None else None)
+        )
         pathlib.Path(args.out).write_text(json.dumps({
             "round": {
                 "verdict": result.verdict.word,
@@ -1527,6 +1583,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
                                      result.holdout.n_questions or result.holdout.n_paired),
                 "holdout": _split_rates(result.holdout),
                 "curate": _split_rates(result.curate),
+                "pareto": round_pareto,
                 "lookups_curate": len(result.lookups.get("curate") or []),
                 "lookups_holdout": len(result.lookups.get("holdout") or []),
                 "k_repeats": result.k_repeats,
@@ -1543,7 +1600,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 "gap_ci_high_pp": None if result.gap() is None else result.gap()[2],
                 "resolution": result.verdict.resolution,
                 "questions_needed": result.verdict.questions_needed,
-                "target_pp": args.target,
+                "target_pp": effective_target_pp,
                 "model_alias": _round_model_label(args, runner),
                 "arm_control_hash": result.control_arm_id,
                 "arm_treatment_hash": result.treatment_arm_id,
@@ -1558,6 +1615,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 "lint": {"allow_lint_refusals": result.allow_lint_refusals,
                          "refusals": result.lint_refusals},
             },
+            "pareto": round_pareto,
             "gates": [list(g.as_tuple()) for g in result.gates],
         }, indent=1))
         print(f"\n  wrote {args.out}")
@@ -1578,101 +1636,118 @@ def _cmd_round(args: argparse.Namespace) -> int:
             }
 
     # Emit signed/hash-chained attestation.json, evaluate declarative merge
-    # policy from contextlift.yaml, and emit optional OTLP JSON export.
+    # policy from contextlift.yaml (fail-closed; never swallowed), and emit
+    # optional OTLP JSON export (isolated best-effort telemetry).
     policy_failed = False
-    try:
-        from ..attest import build_attestation, build_otel_export, write_attestation
-        from ..ablate import safety as compute_safety
-        from ..config import load_project_config
-        from ..io_atomic import atomic_write_json
+    from ..attest import build_attestation, build_otel_export, write_attestation
+    from ..ablate import safety as compute_safety
+    from ..io_atomic import atomic_write_json
 
-        proj_cfg = load_project_config()
-        policy_cfg = proj_cfg.get("policy") if isinstance(proj_cfg, dict) else None
-        att_out = getattr(args, "attestation_out", None)
-        otel_out = getattr(args, "otel_out", None)
-        ws_att = (
-            pathlib.Path(args.workspace) / "attestation.json"
-            if getattr(args, "workspace", None)
+    att_out = getattr(args, "attestation_out", None)
+    otel_out = getattr(args, "otel_out", None)
+    ws_att = (
+        pathlib.Path(args.workspace) / "attestation.json"
+        if getattr(args, "workspace", None)
+        else None
+    )
+    should_emit_att = bool(att_out or ws_att or otel_out or policy_cfg)
+    if should_emit_att:
+        prev_sha = None
+        if ws_att is not None and ws_att.is_file():
+            try:
+                prev_sha = json.loads(ws_att.read_text(encoding="utf-8")).get("content_sha256")
+            except (OSError, ValueError):
+                prev_sha = None
+        primary_ab = result.holdout if result.holdout is not None else result.curate
+        h_safety = (
+            compute_safety(primary_ab, half="reserved" if result.holdout is not None else "working")
+            if primary_ab is not None
             else None
         )
-        should_emit_att = bool(att_out or ws_att or otel_out or policy_cfg)
-        if should_emit_att:
-            prev_sha = None
-            if ws_att is not None and ws_att.is_file():
-                try:
-                    prev_sha = json.loads(ws_att.read_text(encoding="utf-8")).get("content_sha256")
-                except (OSError, ValueError):
-                    prev_sha = None
-            primary_ab = result.holdout if result.holdout is not None else result.curate
-            h_safety = (
-                compute_safety(primary_ab, half="reserved" if result.holdout is not None else "working")
-                if primary_ab is not None
-                else None
+        h_ci = (
+            primary_ab.lift_interval()
+            if primary_ab is not None and primary_ab.n_defended > 0
+            else None
+        )
+        leak_gate_ok = all(g.passed for g in result.gates if g.name == "leak")
+        att_doc = build_attestation(
+            verdict=result.verdict.word,
+            safety=h_safety.word if h_safety is not None else "UNKNOWN",
+            control_arm_id=result.control_arm_id,
+            treatment_arm_id=result.treatment_arm_id,
+            holdout_n=(
+                (result.holdout.n_questions or result.holdout.n_paired)
+                if result.holdout is not None
+                else 0
+            ),
+            working_n=(
+                (result.curate.n_questions or result.curate.n_paired)
+                if result.curate is not None
+                else 0
+            ),
+            holdout_reads=(
+                (reads_before + 1)
+                if result.holdout_scored_ids
+                else (reads_before if result.holdout is not None else 0)
+            ),
+            holdout_forced=bool(force_holdout),
+            lift_points=(primary_ab.lift * 100.0) if primary_ab is not None else None,
+            lift_ci_points=(
+                [h_ci[0] * 100.0, h_ci[1] * 100.0] if h_ci is not None else None
+            ),
+            mcnemar_p=result.verdict.p_value,
+            fixed=h_safety.fixed if h_safety is not None else 0,
+            broke=h_safety.broke if h_safety is not None else 0,
+            gate_defects=len(gold_error_ids),
+            leak_clean=leak_gate_ok,
+            lint_clean=not result.lint_refusals,
+            spec_path=getattr(args, "spec", None),
+            golds_path=getattr(args, "golds", None),
+            holdout_ids=result.holdout_ids,
+            runner_id=str(getattr(runner, "name", "") or ""),
+            model_id=_round_model_label(args, runner),
+            db_spec=getattr(args, "db", None),
+            warehouse_dialect=(parse_db_spec(args.db).kind if getattr(args, "db", None) else ""),
+            db_role=getattr(args, "db_role", None),
+            db_role_enforced=bool(getattr(round_executor, "db_role_enforced", False)),
+            policy=policy_cfg,
+            prev_attestation_sha256=prev_sha,
+            sign_key=getattr(args, "sign_key", None),
+        )
+        if ws_att is not None:
+            write_attestation(att_doc, ws_att)
+        if att_out:
+            write_attestation(att_doc, att_out)
+            print(f"  attestation -> {att_out} (sha256={att_doc['content_sha256'][:12]})")
+        if not att_doc.get("signature") and (att_out or ws_att is not None):
+            print(
+                "  UNSIGNED: set CONTEXTLIFT_SIGN_KEY before round so serve-mcp/compile can certify",
+                file=sys.stderr,
             )
-            h_ci = (
-                primary_ab.lift_interval()
-                if primary_ab is not None and primary_ab.n_defended > 0
-                else None
-            )
-            leak_gate_ok = all(g.passed for g in result.gates if g.name == "leak")
-            att_doc = build_attestation(
-                verdict=result.verdict.word,
-                safety=h_safety.word if h_safety is not None else "UNKNOWN",
-                control_arm_id=result.control_arm_id,
-                treatment_arm_id=result.treatment_arm_id,
-                holdout_n=(
-                    (result.holdout.n_questions or result.holdout.n_paired)
-                    if result.holdout is not None
-                    else 0
-                ),
-                working_n=(
-                    (result.curate.n_questions or result.curate.n_paired)
-                    if result.curate is not None
-                    else 0
-                ),
-                lift_points=(primary_ab.lift * 100.0) if primary_ab is not None else None,
-                lift_ci_points=(
-                    [h_ci[0] * 100.0, h_ci[1] * 100.0] if h_ci is not None else None
-                ),
-                mcnemar_p=result.verdict.p_value,
-                fixed=h_safety.fixed if h_safety is not None else 0,
-                broke=h_safety.broke if h_safety is not None else 0,
-                gate_defects=len(gold_error_ids),
-                leak_clean=leak_gate_ok,
-                lint_clean=not result.lint_refusals,
-                spec_path=getattr(args, "spec", None),
-                golds_path=getattr(args, "golds", None),
-                holdout_ids=result.holdout_ids,
-                runner_id=str(getattr(runner, "name", "") or ""),
-                model_id=_round_model_label(args, runner),
-                db_spec=getattr(args, "db", None),
-                warehouse_dialect=(parse_db_spec(args.db).kind if getattr(args, "db", None) else ""),
-                db_role=getattr(args, "db_role", None),
-                policy=policy_cfg,
-                prev_attestation_sha256=prev_sha,
-                sign_key=getattr(args, "sign_key", None),
-            )
-            if ws_att is not None:
-                write_attestation(att_doc, ws_att)
-            if att_out:
-                write_attestation(att_doc, att_out)
-                print(f"  attestation -> {att_out} (sha256={att_doc['content_sha256'][:12]})")
-            if otel_out:
+        if otel_out:
+            try:
                 atomic_write_json(otel_out, build_otel_export(att_doc), indent=2)
                 print(f"  otel export -> {otel_out}")
-            pol = att_doc.get("policy") or {}
-            if pol.get("enforced") and not pol.get("passed"):
-                policy_failed = True
-                print("\nmerge policy FAILED:")
-                for v in pol.get("violations") or []:
-                    print(f"  - {v}")
-    except Exception:  # noqa: BLE001 - never lose a scored round on optional telemetry
-        pass
+            except Exception as exc:  # noqa: BLE001 - optional telemetry export only
+                print(f"  warning: otel export failed: {exc}", file=sys.stderr)
+        pol = att_doc.get("policy") or {}
+        if args.out and pol.get("enforced"):
+            try:
+                round_out_path = pathlib.Path(args.out)
+                if round_out_path.is_file():
+                    round_payload = json.loads(round_out_path.read_text(encoding="utf-8"))
+                    if isinstance(round_payload, dict):
+                        round_payload["policy"] = pol
+                        round_out_path.write_text(json.dumps(round_payload, indent=1), encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+        if pol.get("enforced") and not pol.get("passed"):
+            policy_failed = True
+            print("\nmerge policy FAILED:")
+            for v in pol.get("violations") or []:
+                print(f"  - {v}")
 
-    if result.verdict.word == "INVALID" and (
-        result.calls == 0
-        or any(g.name == "resolvable lift" and not g.passed for g in result.gates)
-    ):
+    if result.verdict.word == "INVALID":
         return 2
     if policy_failed:
         return 1
@@ -2372,7 +2447,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             print("--backend command needs --command 'PROGRAM' (JSON on stdin, SQL on stdout)")
             return 2
         from ..backends import command_backend
-        backend = command_backend(args.runner_command, timeout=args.timeout)
+        backend = command_backend(
+            args.runner_command,
+            timeout=args.timeout,
+            pass_env=getattr(args, "pass_env", None),
+        )
     else:
         # Imported lazily: generation against a real model needs the extra,
         # the offline echo path never does.
@@ -2383,7 +2462,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             )
         except ImportError:
             print(f"the [gemini] extra is not installed in this Python "
-                  f"({sys.executable}): uv pip install -e '.[gemini]'")
+                  f'({sys.executable}): pip install "contextlift[gemini]"')
             return 2
 
     # Cost before spending: the real prompts are counted, then priced.
@@ -2514,6 +2593,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         if routed:
             # the runner said which table it picked: a routing CSV beside the
             # predictions, so score-routing grades the router on its own
+            from ..csv_safe import csv_safe_row
             from ..mine import tables_named
             sidecar = str(pathlib.Path(out).with_suffix("")) + "_routing.csv"
             with open(sidecar, "w", newline="") as handle:
@@ -2521,7 +2601,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 writer.writerow(["id", "question", "gold_table", "pred_table"])
                 for qid, question, gold_sql, _ in generated:
                     named = tables_named(gold_sql) if gold_sql else []
-                    writer.writerow([qid, question, named[0] if named else "", routed.get(qid, "")])
+                    writer.writerow(csv_safe_row([qid, question, named[0] if named else "", routed.get(qid, "")]))
             print(f"routing -> {sidecar}  (score-routing --predictions {sidecar} --catalog CATALOG)")
         empty = sum(1 for r in generated if not r[3])
         print(f"wrote {len(generated)} predictions -> {out}"
@@ -2681,39 +2761,51 @@ def _cmd_lint(args: argparse.Namespace) -> int:
                         for row in csv.DictReader(open(args.golds, newline=""))]
 
     db_role = getattr(args, "db_role", None)
-    executor = _executor_for(args, None) if getattr(args, "db", None) else None
-    if layers:
-        report = lint_cross_layer(
-            layers,
-            spec=spec,
-            gold_sql=gold_sql,
-            db=getattr(args, "db", None),
-            db_role=db_role,
-            executor=executor,
-        )
-    elif executor is not None:
-        report = lint_with_db(
-            spec,
-            executor=executor,
-            gold_sql=gold_sql,
-            db=args.db,
-            db_role=db_role,
-        )
-    else:
-        report = lint(spec, gold_sql)
+    db_arg = getattr(args, "db", None)
+    try:
+        if db_arg:
+            from ..lint import _verify_lint_db_accessible
+            _verify_lint_db_accessible(db_arg, None)
+        executor = _executor_for(args, None) if db_arg else None
+        if layers:
+            report = lint_cross_layer(
+                layers,
+                spec=spec,
+                gold_sql=gold_sql,
+                db=db_arg,
+                db_role=db_role,
+                executor=executor,
+            )
+        elif executor is not None:
+            report = lint_with_db(
+                spec,
+                executor=executor,
+                gold_sql=gold_sql,
+                db=db_arg,
+                db_role=db_role,
+            )
+        else:
+            report = lint(spec, gold_sql)
+    except (FileNotFoundError, RuntimeError) as exc:
+        from ..workspace import redact_uri_secrets
+        print(f"lint refused: {redact_uri_secrets(str(exc))}", file=sys.stderr)
+        return 2
+
+    from ..workspace import redact_uri_secrets
 
     if getattr(args, "json", False):
         print(json.dumps({
             "passed": report.passed,
             "rules_seen": report.rules_seen,
             "columns_seen": report.columns_seen,
-            "skipped": report.skipped,
+            "skipped": [redact_uri_secrets(s) for s in report.skipped],
             "findings": [{"check": f.check, "severity": f.severity,
-                          "where": f.where, "detail": f.detail,
-                          "basis": f.basis} for f in report.findings],
+                          "where": redact_uri_secrets(f.where),
+                          "detail": redact_uri_secrets(f.detail),
+                          "basis": redact_uri_secrets(f.basis)} for f in report.findings],
         }, indent=2))
     else:
-        print(report.summary())
+        print(redact_uri_secrets(report.summary()))
     return 0 if report.passed else 1
 
 

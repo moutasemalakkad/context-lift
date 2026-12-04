@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Curate a leak-checked bank of worked examples, the strongest context lever.
 
 Retrieved worked examples (a similar question with its correct SQL) are what

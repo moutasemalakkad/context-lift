@@ -81,7 +81,7 @@ def test_a_missing_extra_prints_the_command_that_installs_it():
     extra = next(r for r in results if r.name == "[ca] extra")
 
     assert not extra.ok
-    assert "uv pip install -e '.[ca]'" in extra.detail
+    assert 'pip install "contextlift[ca]"' in extra.detail
 
 
 def test_credentials_are_only_checked_when_something_needs_the_cloud():

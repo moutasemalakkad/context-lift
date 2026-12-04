@@ -2,9 +2,9 @@
 
 Run `contextlift` automatically on pull requests to catch broken rules at `$0`, prove accuracy lift on real SQL before merging, post one idempotent PR comment, and seal every verdict with an HMAC-SHA256 integrity attestation.
 
-## GitHub Action (lint + gate + PR summary)
+## End-to-end dbt + GitHub Actions example
 
-Drop this workflow into `.github/workflows/context.yml`. On every pull request touching your context files, it lints cross-layer definitions, posts or updates one summary comment, and fails the check on hard refusals or merge-policy violations:
+Drop this workflow into `.github/workflows/context-ci.yml`. On every PR touching `spec/`, `dbt/`, or `golds.csv`, it runs the Cross-Layer Conflict Radar, gates the answer key, executes a paired offline or live round, enforces `policy:` from `contextlift.yaml`, signs `attestation.json`, and updates one PR comment (`<!-- contextlift-pr-summary -->`):
 
 ```yaml
 name: Context CI
@@ -24,27 +24,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: moutasemalakkad/context-lift@v0.3.0
+      - uses: moutasemalakkad/context-lift@v0.3.1
         with:
           spec-dir: spec/
           dbt-dir: dbt/
-          db-path: warehouse.duckdb
-          db-role: contextlift_ro
+          db-path: duckdb://analytics_extract.duckdb
           golds-csv: golds.csv
+          predictions-control: arms/baseline.csv
+          predictions-treatment: arms/candidate.csv
+          attestation-out: .contextlift/attestation.json
+          otel-out: .contextlift/otel.json
+          sign-key: ${{ secrets.CONTEXTLIFT_SIGN_KEY }}
           fail-on-refusal: "true"
 ```
 
-### Reusable workflow for full PR gates
+Swap `predictions-control`/`predictions-treatment` for `runner: openai:gpt-4.1`, `budget: "5"`, and `target-lift: "20"` (with `OPENAI_API_KEY` in `env:`) to run a live model round directly in CI. On fork PRs where `GITHUB_TOKEN` lacks write permission, the action logs a clean warning and still returns the real gate exit code.
 
-This repository also ships a reusable workflow at `.github/workflows/contextlift-pr-gate.yml` that you can call with `workflow_call` across multiple domain repos:
+### Reusable workflow (`workflow_call`)
+
+Call `.github/workflows/contextlift-pr-gate.yml` across multiple domain repositories (installs `contextlift[duckdb,yaml]` from PyPI and supports file paths as well as `duckdb://`, `postgresql://`, `snowflake://`, `databricks://`, and `bq://` URIs):
 
 ```yaml
 jobs:
   gate:
-    uses: moutasemalakkad/context-lift/.github/workflows/contextlift-pr-gate.yml@v0.3.0
+    uses: moutasemalakkad/context-lift/.github/workflows/contextlift-pr-gate.yml@v0.3.1
     with:
       spec-dir: spec/
       dbt-dir: dbt/
+      db-path: duckdb://analytics_extract.duckdb
       domain: finance
     secrets: inherit
 ```
@@ -55,35 +62,34 @@ jobs:
 |:--|:--|
 | `spec-dir`, `domain` | Path to `spec/` and optional domain scope (`spec/domains/<name>`). |
 | `dbt-dir`, `snowflake-semantic`, `ossie-dir`, `lookml-dir` | Semantic layer sources compared by the Cross-Layer Conflict Radar. |
-| `db-path`, `db-role` | Warehouse path/URI and read-only role for live enum checks, `gate`, and `round`. |
-| `golds-csv` | Gold set CSV for `lint --golds`, `gate`, and offline `round`. |
-| `predictions-control`, `predictions-treatment` | Offline baseline and candidate CSVs to run `round` inside CI at `$0`. |
-| `attestation-out`, `otel-out` | Paths for `attestation.json` and OpenTelemetry OTLP JSON export. |
-| `post-comment`, `fail-on-refusal` | Toggle idempotent PR commenting (`<!-- contextlift-pr-summary -->`) and exit-code gating. |
+| `db-path`, `db-role` | Warehouse path or URI and read-only role (Postgres/Snowflake) for live enum checks, `gate`, and `round`. |
+| `golds-csv` | Gold set CSV for `lint --golds`, `gate` (non-zero gate exits fail CI), and `round`. |
+| `predictions-control`, `predictions-treatment` | Offline baseline and candidate CSVs for `$0` CI rounds. |
+| `runner`, `budget`, `target-lift` | Optional live LLM runner, USD ceiling, and resolvable-lift target. |
+| `sign-key`, `attestation-out`, `otel-out` | HMAC-SHA256 signing key and paths for `attestation.json` and OTLP JSON export. |
+| `post-comment`, `fail-on-refusal` | Toggle idempotent paginated PR commenting and exit-code gating. |
 
-## Pre-commit hooks (local developer loop)
+## Pre-commit hooks
 
-Catch broken enum literals, conflicting definitions, and customer secrets before `git commit`. Add to `.pre-commit-config.yaml`:
+Catch broken enum literals, conflicting definitions, defective golds, and leaked secrets before `git commit`. Add to `.pre-commit-config.yaml`:
 
 ```yaml
 repos:
   - repo: https://github.com/moutasemalakkad/context-lift
-    rev: v0.3.0
+    rev: v0.3.1
     hooks:
       - id: contextlift-lint
         args: ["--spec", "spec/", "--dbt", "dbt/"]
+      - id: contextlift-gate
+        args: ["--db", "warehouse.duckdb", "--golds", "golds.csv", "--timeout", "60"]
       - id: contextlift-scan
 ```
 
-Three hook IDs are published in `.pre-commit-hooks.yaml`:
-
-- `contextlift-lint`: free offline static lint and Cross-Layer Conflict Radar.
-- `contextlift-gate`: validates `golds.csv` against a local database.
-- `contextlift-scan`: scans staged files against customer secret patterns.
+`.pre-commit-hooks.yaml` bundles `pyyaml>=6` for `contextlift-lint`, `duckdb>=1` for `contextlift-gate`, and zero extra dependencies for `contextlift-scan`.
 
 ## Declarative merge policy in `contextlift.yaml`
 
-Add a `policy:` block to `contextlift.yaml`. Every `contextlift round` evaluates the policy automatically, writes the result into `attestation.json`, and exits non-zero when any rule is violated:
+Place a `policy:` block in `contextlift.yaml` (at repo root, `--workspace`, or beside `--spec`). `round` validates policy keys and types upfront (failing closed with exit code `2` on unknown keys or non-numeric thresholds), records the verdict in `attestation.json`, and exits non-zero on violation:
 
 ```yaml
 db: duckdb://warehouse.duckdb
@@ -102,41 +108,19 @@ policy:
     - REAL GAIN
 ```
 
-## Generating PR comments manually
-
-Combine saved JSON outputs from `round` (or `ablate`), `lint`, `attribute`, and `gate` into one Markdown or JSON summary:
+## Signed attestations, PR summaries, and OpenTelemetry
 
 ```sh
-contextlift lint --spec spec/ --dbt dbt/ --json > lint.json
-contextlift pr-summary --report round.json --lint lint.json --format markdown --out pr_summary.md
-```
-
-`pr-summary` also accepts `--tolerate-report FILE` (strict vs projection-tolerant comparison), `--attribution FILE` (AST rule blame), `--cost FILE`, and `--safety FILE`.
-
-## Signed integrity attestations and hash chains
-
-Every `round --attestation-out` (or workspace round) writes a deterministic `attestation.json` binding `content_sha256`, `prev_attestation_sha256`, `arms.treatment_arm_id`, `hashes.spec_sha256`, `metrics`, `policy`, and (in GitHub Actions) `seal_metadata` (`signer` and `ci_run_url`).
-
-Sign with a symmetric CI secret (`CONTEXTLIFT_SIGN_KEY` or `--sign-key`) and verify before deployment:
-
-```sh
+# 1. Produce a signed attestation (HMAC-SHA256)
 export CONTEXTLIFT_SIGN_KEY="$CI_ATTESTATION_HMAC_KEY"
 contextlift round --out round.json --attestation-out .contextlift/attestation.json
 
-contextlift verify-attestation .contextlift/attestation.json \
-  --require-signature \
-  --prev previous_attestation.json
+# 2. Verify signature and chain before deploying or serving over MCP
+contextlift verify-attestation .contextlift/attestation.json --require-signature --prev previous_attestation.json
+
+# 3. Render one Markdown/JSON PR comment and export OTLP metrics
+contextlift pr-summary --report round.json --lint lint.json --format markdown --out pr_summary.md
+contextlift export-otel --input .contextlift/attestation.json --out otel_metrics.json --service-name finance-context-ci
 ```
 
-`attestation.json` is an HMAC-SHA256 integrity seal (tamper detection and audit chaining), not asymmetric PKI. See [Security](../security.md) for the exact trust boundary.
-
-## OpenTelemetry export (`export-otel`)
-
-Export any `attestation.json` or `round.json` into zero-SDK OpenTelemetry OTLP JSON for Datadog, Braintrust, MLflow, or Langfuse:
-
-```sh
-contextlift export-otel \
-  --input .contextlift/attestation.json \
-  --out otel_metrics.json \
-  --service-name finance-context-ci
-```
+`export-otel` also accepts `round.json` and `ablate.json` directly, emitting OTLP error status (`code=2`) on `INVALID`, `REAL LOSS`, `OVERFIT`, regressions, or policy failures. `attestation.json` is an HMAC-SHA256 integrity seal, not asymmetric PKI; see [Security](../security.md).

@@ -1,3 +1,5 @@
+# Copyright 2026 Moutasem Akkad
+# SPDX-License-Identifier: Apache-2.0
 """Paired comparison of eval runs under different context conditions.
 
 `ablate` answers "what is the context worth?" — the question a data team asks
@@ -90,7 +92,10 @@ class Verdict:
 def verdict(holdout: AblationReport,
             curate: AblationReport | None = None,
             gates: "list[tuple[str, bool, str]] | None" = None,
-            target_pp: float = DEFAULT_TARGET_PP) -> Verdict:
+            target_pp: float = DEFAULT_TARGET_PP,
+            *,
+            holdout_reads_count: int | None = None,
+            holdout_tracked: bool = True) -> Verdict:
     """The verdict word, in the one order that cannot print a flattering lie.
 
     The order matters more than any single test, because a real customer page
@@ -136,10 +141,16 @@ def verdict(holdout: AblationReport,
                      and holdout.lift != 0.0)
     if holdout_moved:
         word = "REAL GAIN" if holdout.lift > 0 else "REAL LOSS"
+        if not holdout_tracked:
+            read_note = ", holdout ledger: untracked (pass --workspace)"
+        elif holdout_reads_count is not None and holdout_reads_count > 1:
+            read_note = f", and they were read {holdout_reads_count} times (forced; no longer a fresh holdout)"
+        else:
+            read_note = ", and they were read once"
         return Verdict(
             word=word, p_value=holdout_test.p_value,
             reason=(f"the held-out questions moved {holdout.lift * 100:+.1f} points "
-                    f"(p = {holdout_test.p_value:.4f}), and they were read once"))
+                    f"(p = {holdout_test.p_value:.4f}){read_note}"))
 
     if curate is not None:
         curate_test = curate.clustered or curate.mcnemar
@@ -208,6 +219,15 @@ def verdict(holdout: AblationReport,
     # the set could not support. A set too small to have seen anything is
     # UNDERPOWERED whatever it saw.
     if needed and n < needed:
+        if holdout.lift < 0:
+            fixed_n = holdout.defended.c
+            broke_n = holdout.defended.b
+            return Verdict(
+                word="UNDERPOWERED", p_value=holdout_test.p_value,
+                reason=(f"moved {holdout.lift * 100:+.1f} pts ({fixed_n} fixed, {broke_n} broke); "
+                        f"too few questions ({n}; about {needed} needed for a {target_pp:.0f}-point "
+                        "threshold) to prove a statistical loss, do not ship without fixing regressions"),
+                questions_needed=needed, resolution=resolution)
         return Verdict(
             word="UNDERPOWERED", p_value=holdout_test.p_value,
             reason=(f"{n} held-out questions cannot show a {target_pp:.0f}-point "
@@ -1190,6 +1210,12 @@ def _arm_pareto(report: EvalReport, adjusted: bool) -> dict:
     turns_vals = [int(getattr(r, "turns", 0) or 0) for r in scored]
     tc_vals = [len(getattr(r, "tool_calls", ()) or ()) for r in scored]
     clarifications = sum(1 for r in scored if getattr(r, "clarification_asked", False))
+    lat_vals = [
+        float(getattr(r, "latency_ms"))
+        for r in scored
+        if getattr(r, "latency_ms", None) is not None
+    ]
+    avg_latency_ms = round(sum(lat_vals) / len(lat_vals), 1) if lat_vals else None
 
     costs: list[float] = []
     for r in scored:
@@ -1216,6 +1242,7 @@ def _arm_pareto(report: EvalReport, adjusted: bool) -> dict:
         "generative_accuracy": (gen_correct / len(generative)) if generative else 0.0,
         "avg_turns": (sum(turns_vals) / n) if n else 0.0,
         "avg_tool_calls": (sum(tc_vals) / n) if n else 0.0,
+        "avg_latency_ms": avg_latency_ms,
         "clarifications": clarifications,
         "total_cost_usd": total_cost,
         "cost_per_correct_usd": cost_per_correct,
@@ -1227,7 +1254,7 @@ def _pareto_summary(
     with_context: EvalReport,
     adjusted: bool,
 ) -> dict | None:
-    """Paired Pareto summary across accuracy, refusal, lookup/generative, trajectory, and cost."""
+    """Paired Pareto summary across accuracy, refusal, lookup/generative, trajectory, latency, and cost."""
     w0 = _arm_pareto(without_context, adjusted)
     w1 = _arm_pareto(with_context, adjusted)
     has_signal = any((
@@ -1236,15 +1263,36 @@ def _pareto_summary(
         w0["total_cost_usd"] is not None, w1["total_cost_usd"] is not None,
         w0["avg_turns"] > 0, w1["avg_turns"] > 0,
         w0["avg_tool_calls"] > 0, w1["avg_tool_calls"] > 0,
+        w0["avg_latency_ms"] is not None, w1["avg_latency_ms"] is not None,
         w0["clarifications"], w1["clarifications"],
     ))
     if not has_signal:
         return None
+    refusal_delta = round(w1["refusal_rate"] - w0["refusal_rate"], 6)
+    latency_delta_ms = (
+        round(w1["avg_latency_ms"] - w0["avg_latency_ms"], 1)
+        if w0["avg_latency_ms"] is not None and w1["avg_latency_ms"] is not None
+        else None
+    )
+    turns_delta = (
+        round(w1["avg_turns"] - w0["avg_turns"], 4)
+        if (w0["avg_turns"] > 0 or w1["avg_turns"] > 0)
+        else None
+    )
+    cost_delta_usd = (
+        round(w1["total_cost_usd"] - w0["total_cost_usd"], 6)
+        if w0["total_cost_usd"] is not None and w1["total_cost_usd"] is not None
+        else None
+    )
     return {
         "without": w0,
         "with": w1,
         "accuracy_lift": round(w1["accuracy"] - w0["accuracy"], 6),
-        "refusal_rate_delta": round(w1["refusal_rate"] - w0["refusal_rate"], 6),
+        "refusal_rate_delta": refusal_delta,
+        "refusal_delta": refusal_delta,
+        "latency_delta_ms": latency_delta_ms,
+        "turns_delta": turns_delta,
+        "cost_delta_usd": cost_delta_usd,
     }
 
 

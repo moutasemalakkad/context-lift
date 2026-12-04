@@ -97,7 +97,7 @@ def test_round_saves_a_score_report_that_triage_reads_offline(tmp_path, capsys):
         "round", "--db", db, "--spec", str(spec), "--golds", golds,
         "--predictions-control", control, "--predictions-treatment", treatment,
         "--curate-ids", str(curate), "--holdout-ids", str(holdout),
-        "--target-lift", "100", "--yes", "--budget", "0",
+        "--target-lift", "100", "--yes", "--budget", "0", "--positive-control",
         "--extra-columns", "tolerate", "--gold-cache", str(cache),
         "--save-report", str(report),
     ])

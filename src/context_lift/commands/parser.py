@@ -1,6 +1,6 @@
-"""Top-level argument parser construction and CLI entrypoint."""
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
+"""Top-level argument parser construction and CLI entrypoint."""
 
 import argparse
 import contextlib
@@ -196,6 +196,9 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         help="record this run (argv, input hashes, output copies, stdout) "
              "under DIR/runs/ and rebuild DIR/index.json; also read from "
              "$CONTEXTLIFT_WORKSPACE. The database is hashed, not copied.")
+    parser.add_argument(
+        "--trust-config", action="store_true", default=False,
+        help=argparse.SUPPRESS)
     # `metavar` matters as much as the hiding does. Without it argparse prints
     # every choice in the usage line as one braced list, so the usage read
     # `{demo,next,eval-room,sentinel,doctor,index,...}` wrapped over two lines
@@ -220,6 +223,12 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
             "--workspace",
             default=argparse.SUPPRESS,
             metavar="DIR",
+            help=argparse.SUPPRESS,
+        )
+        p.add_argument(
+            "--trust-config",
+            action="store_true",
+            default=argparse.SUPPRESS,
             help=argparse.SUPPRESS,
         )
         return p
@@ -313,9 +322,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                           help="the billing project a run would use, checked against "
                                "CONTEXTLIFT_FORBIDDEN_PROJECTS")
     doctor_p.add_argument("--needs", nargs="+", default=[], metavar="EXTRA",
-                          help="the optional extras this run will use (bigquery, gemini, "
-                               "catalog, ca, lookml); each is checked for import, and a "
-                               "credential is checked when any is named")
+                          help="the optional extras this run will use (duckdb, yaml, postgres, "
+                               "snowflake, databricks, bigquery, gemini, catalog, ca, lookml); "
+                               "each is checked for import, and cloud credentials are checked "
+                               "when a cloud extra is named")
     doctor_p.add_argument("--explain", default=None, metavar="MESSAGE",
                           help="paste a permission-denied message; prints the role that "
                                "grants each permission it names, and where to grant it")
@@ -342,6 +352,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     bundle_p.add_argument("--no-rows", action="store_true",
                           help="leave the row previews (the first rows of both result sets "
                                "per wrong answer) out of verdict.html and verdict.json")
+    bundle_p.add_argument("--sign-key", default=None,
+                          help="HMAC signing key to verify attestation.json (defaults to $CONTEXTLIFT_SIGN_KEY)")
     bundle_p.set_defaults(func=_cmd_bundle)
 
     write_p = sub.add_parser(
@@ -1306,7 +1318,7 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     round_p.add_argument("--seed", default=SPLIT_SEED,
                          help="the split seed; hashing means adding questions "
                               "never moves an existing one across the line")
-    round_p.add_argument("--target", type=float, default=10.0, metavar="POINTS",
+    round_p.add_argument("--target", type=float, default=None, metavar="POINTS",
                          help="the lift this round wants to be able to see; "
                               "below it the verdict reads UNDERPOWERED and prints "
                               "how many questions would resolve it")
@@ -1426,6 +1438,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                          help="with --runner command: maximum clarification turns answered from arm context (default: 1)")
     round_p.add_argument("--clarifier-cmd", default=None, metavar="PROGRAM",
                          help="with --max-turns > 1: optional external program answering agent clarification prompts (never receives gold_sql)")
+    round_p.add_argument("--pass-env", action="append", default=None, metavar="VAR[,VAR...]",
+                         help="with --runner command: environment variable names to forward to the child process")
     round_p.add_argument("--runner-version", default=None, metavar="TEXT",
                          help="agent version label recorded on workspace arms")
     round_p.add_argument("--dialect", default=None, help="SQL dialect for prompt runners")
@@ -1915,6 +1929,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                                  '{"id","question","rep","schema","context"}; stdout is the SQL, '
                                  'or {"sql","table"} with the routed table; non-zero exit or '
                                  "--timeout is an empty answer")
+    generate_p.add_argument("--pass-env", action="append", default=None, metavar="VAR[,VAR...]",
+                            help="with --backend command: environment variable names to forward to the child process")
     generate_p.add_argument("--runner-version", default=None, metavar="TEXT",
                             help="with --backend command: the agent's version, recorded in the "
                                  "run manifest so the arm can be named later")
@@ -2207,6 +2223,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                           help="output review.csv ready for `contextlift review --html`")
     ingest_p.add_argument("--db", default=None, help=DB_HELP)
     ingest_p.add_argument("--db-role", default=None, metavar="ROLE")
+    ingest_p.add_argument("--force", action="store_true",
+                          help="overwrite existing review.csv rows instead of preserving prior steward decisions")
     ingest_p.set_defaults(func=_cmd_ingest_failures)
 
     init_p = sub.add_parser(
@@ -2237,6 +2255,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                            help="write compiled output here (default: stdout)")
     compile_p.add_argument("--attestation", default=None, metavar="FILE",
                            help="optional attestation.json whose arm_id and verdict are stamped into the header")
+    compile_p.add_argument("--sign-key", default=None, metavar="SECRET",
+                           help="optional HMAC-SHA256 signing key to verify --attestation (or set CONTEXTLIFT_SIGN_KEY)")
+    compile_p.add_argument("--require-signature", action="store_true",
+                           help="fail closed unless --attestation carries a verified HMAC-SHA256 signature")
     compile_p.add_argument("--domain", default=None, metavar="NAME")
     compile_p.set_defaults(func=_cmd_compile)
 
@@ -2250,6 +2272,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     mcp_p.add_argument("--attestation", default=None, metavar="FILE",
                        help="optional signed attestation.json exposed by get_attestation_status")
     mcp_p.add_argument("--sign-key", default=None, metavar="SECRET")
+    mcp_p.add_argument("--require-signature", action="store_true",
+                       help="refuse to start unless --attestation carries a verified HMAC-SHA256 signature")
+    mcp_p.add_argument("--require-certified", action="store_true",
+                       help="refuse to start unless attestation is signed, matches spec, is REAL GAIN, and passes policy")
     mcp_p.add_argument("--domain", default=None, metavar="NAME")
     mcp_p.set_defaults(func=_cmd_serve_mcp)
 
@@ -2316,11 +2342,21 @@ def _config_has_dest(config: dict, dest: str) -> bool:
     return False
 
 
+def _config_search_dirs(given: list[str]) -> list[pathlib.Path]:
+    """Candidate directories to search for contextlift.yaml ([--workspace, --spec, CWD])."""
+    from ..config import discover_config_search_dirs
+
+    return discover_config_search_dirs(argv=given)
+
+
 def _parse_with_project_config(parser: argparse.ArgumentParser, given: list[str]) -> argparse.Namespace:
     """Parse `given` with optional `contextlift.yaml` defaults; CLI flags always win."""
     from ..config import apply_config_defaults, load_project_config
 
-    config = load_project_config()
+    wants_help = any(t in ("-h", "--help", "--version") for t in given)
+    config: dict = {}
+    if not wants_help:
+        config = load_project_config(search_dirs=_config_search_dirs(given))
     choices = parser._subparsers._group_actions[0].choices
     subcommand = None
     skip_next = False
@@ -2351,31 +2387,46 @@ def _parse_with_project_config(parser: argparse.ArgumentParser, given: list[str]
         for action in relaxed:
             action.required = True
 
-    if config:
-        explicit_keys: set[str] = {"command"}
-        if os.environ.get("CONTEXTLIFT_WORKSPACE"):
-            explicit_keys.add("workspace")
-        opt_map: dict[str, str] = {}
-        for act in parser._actions:
+    explicit_keys: set[str] = {"command"}
+    if os.environ.get("CONTEXTLIFT_WORKSPACE"):
+        explicit_keys.add("workspace")
+    opt_map: dict[str, str] = {}
+    for act in parser._actions:
+        for opt in act.option_strings:
+            opt_map[opt] = act.dest
+    chosen_sub = choices.get(getattr(args, "command", None) or "")
+    if chosen_sub is not None:
+        for act in chosen_sub._actions:
             for opt in act.option_strings:
                 opt_map[opt] = act.dest
-        chosen_sub = choices.get(getattr(args, "command", None) or "")
+    for token in given:
+        if not token.startswith("-"):
+            continue
+        flag = token.split("=", 1)[0]
+        if flag in opt_map:
+            explicit_keys.add(opt_map[flag])
+    # Explicit --runner on the CLI selects the runner backend and must
+    # prevent contextlift.yaml's runner.backend from populating --backend
+    # and silently overriding --runner.
+    if "runner" in explicit_keys:
+        explicit_keys.add("backend")
+    if "backend" in explicit_keys:
+        explicit_keys.add("runner")
+    args._explicit_keys = explicit_keys
+
+    if config:
+        choices_map: dict[str, set] = {}
         if chosen_sub is not None:
             for act in chosen_sub._actions:
-                for opt in act.option_strings:
-                    opt_map[opt] = act.dest
-        for token in given:
-            if not token.startswith("-"):
-                continue
-            flag = token.split("=", 1)[0]
-            if flag in opt_map:
-                explicit_keys.add(opt_map[flag])
-        # Explicit --runner on the CLI selects the runner backend and must
-        # prevent contextlift.yaml's runner.backend from populating --backend
-        # and silently overriding --runner.
-        if "runner" in explicit_keys:
-            explicit_keys.add("backend")
-        apply_config_defaults(args, config, explicit_keys=explicit_keys)
+                if act.choices is not None:
+                    choices_map[act.dest] = set(act.choices)
+        apply_config_defaults(
+            args,
+            config,
+            explicit_keys=explicit_keys,
+            trust_config=bool(getattr(args, "trust_config", False)),
+            choices_map=choices_map,
+        )
         for action in relaxed:
             if getattr(args, action.dest, None) is None:
                 opt_label = "/".join(action.option_strings) or action.dest
@@ -2480,7 +2531,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
     parser = _build_parser()
-    args = _parse_with_project_config(parser, given)
+    try:
+        args = _parse_with_project_config(parser, given)
+    except ValueError as exc:
+        print(f"invalid contextlift.yaml: {exc}", file=sys.stderr)
+        return 2
     args._raw_argv = list(given)
     # The command name, onto every BigQuery job this process runs as a
     # label. Taken from the handler rather than from argv because a handler

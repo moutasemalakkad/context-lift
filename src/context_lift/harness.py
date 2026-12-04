@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """End-to-end scoring: tie executor + comparator + judge + metrics together.
 
 `evaluate` is the one call a user makes. For each prediction it runs the gold
@@ -108,6 +108,7 @@ class QuestionResult:
     warehouse_cost_usd: float | None = None
     matched_example: str | None = None
     refused: bool = False
+    latency_ms: float | None = None
 
 
 ROWS_PREVIEW_CAP = 5
@@ -174,6 +175,8 @@ class EvalReport:
                 entry["matched_example"] = r.matched_example
             if r.refused or r.verdict == REFUSED:
                 entry["refused"] = True
+            if r.latency_ms is not None:
+                entry["latency_ms"] = r.latency_ms
             rows.append(entry)
         return {
             "n_total": self.n_total,
@@ -598,6 +601,8 @@ def evaluate(
         wh_cost = getattr(pred_exec, "cost_usd", None) if pred_exec is not None else None
         raw_tc = meta.get("tool_calls") or ()
         tc_tuple = tuple(raw_tc) if isinstance(raw_tc, (list, tuple)) else ()
+        raw_lat = meta.get("latency_ms")
+        lat_val = float(raw_lat) if raw_lat is not None else None
         scored = dataclasses.replace(
             scored,
             answer=prediction[3],
@@ -608,6 +613,7 @@ def evaluate(
             warehouse_cost_usd=wh_cost if wh_cost is not None else meta.get("warehouse_cost_usd"),
             matched_example=meta.get("matched_example"),
             refused=bool(scored.refused or scored.verdict == REFUSED or meta.get("refused", False)),
+            latency_ms=lat_val,
         )
         with save_lock:
             slots[index] = scored

@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """LLM backends for the judge and the generator: each is a Callable[[str], str].
 
 The judge and generator depend only on "give a prompt, get text back", so a
@@ -439,6 +439,7 @@ def _parse_command(command: str | Sequence[str]) -> list[str]:
 def command_backend(
     command: str | Sequence[str],
     timeout: float | None = None,
+    pass_env: Sequence[str] | None = None,
 ) -> Callable[[str], str]:
     """Any program as the generator: the agent under test, in any language.
 
@@ -462,6 +463,7 @@ def command_backend(
     not three samples, and a caller checks that with one question first.
     """
     import subprocess
+    from .runners.command import safe_subprocess_env
 
     argv = _parse_command(command)
     usage = _new_usage()
@@ -479,6 +481,7 @@ def command_backend(
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                env=safe_subprocess_env(pass_env),
             )
         except subprocess.TimeoutExpired:
             with lock:

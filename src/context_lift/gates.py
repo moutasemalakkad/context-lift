@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The checks a round has to pass before its numbers mean anything.
 
 A score is a number a round tries to move. A gate is pass or fail. The
@@ -140,7 +140,7 @@ def template_twins(scored: list[tuple[str, str]],
                 f"question, so answering it is substitution: {named}{more}")
 
 
-def holdout_reads(reads: int, forced: bool = False) -> Gate:
+def holdout_reads(reads: int, forced: bool = False, tracked: bool = True) -> Gate:
     """The held-out questions are read by one arm pair, once, per round.
 
     Read them twice and they are no longer held out: the second read is chosen
@@ -149,7 +149,15 @@ def holdout_reads(reads: int, forced: bool = False) -> Gate:
 
     `forced` is `--force`. It passes, and it says so, so nobody later reads the
     page as an untouched holdout.
+    `tracked=False` indicates no ledger or workspace was supplied, so read
+    history cannot be asserted as "read once".
     """
+    if not tracked:
+        return Gate(
+            "holdout reads",
+            True,
+            "holdout ledger: untracked (pass --workspace or --holdout-ledger to track reads)",
+        )
     if reads == 1:
         return Gate("holdout reads", True, "read once, by one arm pair")
     if reads == 0:

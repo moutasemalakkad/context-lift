@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Subprocess runner for external, multi-turn, and MCP SQL agents.
 
 An external agent (in any language, single-turn or multi-turn MCP tool loop)
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shlex
 import subprocess
@@ -38,6 +39,53 @@ from collections.abc import Sequence
 from typing import Any
 
 from . import REFUSED, Arm, CostSheet, Prediction
+
+# Safe minimal environment allowlist for child command runners so ambient API
+# keys, signing secrets, cloud credentials, and CI tokens never leak by default.
+_SAFE_ENV_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "PWD",
+    "SHELL",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "PYTHONHOME",
+    "PYTHONIOENCODING",
+    "PYTHONUTF8",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+})
+
+
+def safe_subprocess_env(pass_env: Sequence[str] | None = None) -> dict[str, str]:
+    """Return a minimal safe environment dict, forwarding only allowlisted + `pass_env` keys."""
+    allowed = set(_SAFE_ENV_KEYS)
+    if pass_env:
+        for entry in pass_env:
+            for item in str(entry).split(","):
+                name = item.strip()
+                if name:
+                    allowed.add(name)
+    out: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in allowed or k.startswith("LC_"):
+            out[k] = v
+    return out
 
 _FENCE = re.compile(r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)```", re.DOTALL)
 
@@ -292,9 +340,10 @@ class CommandRunner:
         name: str = "command",
         max_turns: int = 1,
         clarifier_cmd: str | Sequence[str] | None = None,
+        pass_env: Sequence[str] | None = None,
     ):
         if isinstance(command, str):
-            argv = shlex.split(command)
+            argv = shlex.split(command, posix=(os.name != "nt"))
         else:
             argv = [str(part) for part in command]
         if not argv:
@@ -302,7 +351,7 @@ class CommandRunner:
         if clarifier_cmd is None:
             clarifier_argv: list[str] | None = None
         elif isinstance(clarifier_cmd, str):
-            clarifier_argv = shlex.split(clarifier_cmd)
+            clarifier_argv = shlex.split(clarifier_cmd, posix=(os.name != "nt"))
         else:
             clarifier_argv = [str(part) for part in clarifier_cmd]
         self.argv = argv
@@ -311,6 +360,7 @@ class CommandRunner:
         self.name = name
         self.max_turns = max(1, int(max_turns))
         self.clarifier_argv = clarifier_argv
+        self.pass_env: tuple[str, ...] = tuple(str(x) for x in (pass_env or ()))
         self.retries = 0
         self.usage: dict[str, Any] = {
             "calls": 0,
@@ -354,7 +404,9 @@ class CommandRunner:
                     input=clar_payload,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     timeout=self.timeout,
+                    env=safe_subprocess_env(self.pass_env),
                 )
                 if done.returncode == 0 and (done.stdout or "").strip():
                     return done.stdout.strip()
@@ -371,7 +423,9 @@ class CommandRunner:
                 input=json.dumps(payload_dict),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=self.timeout,
+                env=safe_subprocess_env(self.pass_env),
             )
         except subprocess.TimeoutExpired:
             self.usage["timeouts"] += 1

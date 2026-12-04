@@ -1,6 +1,6 @@
-"""Workspace navigation, bundle, history, doctor, demo, index, and artifact commands."""
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
+"""Workspace navigation, bundle, history, doctor, demo, index, and artifact commands."""
 
 import argparse
 import contextlib
@@ -220,7 +220,8 @@ def _cmd_bundle(args: argparse.Namespace) -> int:
     from ..bundle import bundle_inventory, write_bundle
     html_path, json_path = write_bundle(args.workspace, args.out,
                                         args.baseline, args.candidate,
-                                        include_rows=not args.no_rows)
+                                        include_rows=not args.no_rows,
+                                        sign_key=getattr(args, "sign_key", None))
     print(f"verdict -> {html_path}  (data: {json_path})")
     # counted from the file just written, so the sentence and the file agree
     held = bundle_inventory(json.loads(json_path.read_text()))

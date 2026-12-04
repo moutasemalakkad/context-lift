@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """The human review between mined candidates and golds, as a stage.
 
 `mine` writes candidates and a person turns them into golds. That step is the
@@ -234,8 +234,18 @@ def _sanitize_review_sheet(sheet: pathlib.Path, columns: list[str]) -> None:
             )
 
 
+def _stored_sql_hash_matches(stored: str, raw_sql: str) -> bool:
+    """Match either a full 64-char SHA-256 steward digest or a legacy 12-char stamp."""
+    cleaned = (stored or "").strip().lower()
+    if not cleaned:
+        return True
+    full = hashlib.sha256((raw_sql or "").strip().encode("utf-8")).hexdigest()
+    return cleaned == full or (len(cleaned) == 12 and full.startswith(cleaned))
+
+
 def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict:
-    """Golds from the kept rows. Refuses while any row is undecided.
+    """Golds from the kept rows. Refuses while any row is undecided or when
+    steward-approved gold SQL no longer matches its recorded sql_sha256.
 
     The counts say who accepted each gold: `model_reviewed` rows carry a
     `model-reviewed:<model>` source, every other kept row counts as
@@ -259,15 +269,36 @@ def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict
     kept = [r for r in rows if (r.get("keep") or "").strip().lower() in YES]
     rejected = Counter((r.get("reason") or "(no reason given)").strip()
                        for r in rows if (r.get("keep") or "").strip().lower() in NO)
-    from .csv_safe import strip_csv_guard
+    from .csv_safe import csv_safe_cell, strip_csv_guard
+
+    # Fail closed if gold_sql was modified after a steward decision bound a
+    # human_verified_by approval or full 64-char sql_sha256 to a reviewed row.
+    tampered_steward: list[str] = []
+    for row in rows:
+        src = strip_csv_guard(row.get("source") or "").strip()
+        stored_hash = strip_csv_guard(row.get("sql_sha256") or "").strip()
+        if src != PERSON_SOURCE or not stored_hash:
+            continue
+        raw_sql = strip_csv_guard(row.get("gold_sql", ""))
+        if not _stored_sql_hash_matches(stored_hash, raw_sql):
+            verifier = strip_csv_guard(row.get("human_verified_by") or "").strip()
+            if verifier or len(stored_hash) == 64:
+                tampered_steward.append(strip_csv_guard(row.get("id") or ""))
+    if tampered_steward:
+        raise ReviewNotFinished(
+            f"review refused: gold_sql changed after steward approval for "
+            f"{', '.join(tampered_steward)}; re-review required before finishing. Nothing written."
+        )
 
     # A row whose SQL was edited in the sheet is no longer the SQL the gate
     # read. One estate rewrote a project name to fix a cross-project gold,
     # which is a fair edit, but the file then carries a gold nothing checked.
     edited_sql = [row["id"] for row in kept
                   if (row.get("sql_sha256") or "").strip()
-                  and (row.get("sql_sha256") or "").strip()
-                  != sql_stamp(strip_csv_guard(row.get("gold_sql", "")))]
+                  and not _stored_sql_hash_matches(
+                      row.get("sql_sha256") or "",
+                      strip_csv_guard(row.get("gold_sql", "")),
+                  )]
     # How many golds the gate passed and a person still threw out. On one
     # estate that was 9 of 25: the gate's pass count is not the key size.
     clean = [row for row in rows if (row.get("gate_status") or "ok").strip() in ("", "ok")]
@@ -293,9 +324,13 @@ def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict
                 source = "mined_rewritten"
             if source.startswith(MODEL_SOURCE_PREFIX):
                 reviewer_models[source[len(MODEL_SOURCE_PREFIX):]] += 1
-            writer.writerow([strip_csv_guard(row["id"]), wording or question,
-                             raw_sql,
-                             strip_csv_guard(row.get("table", "")), source])
+            writer.writerow([
+                csv_safe_cell(strip_csv_guard(row["id"])),
+                csv_safe_cell(wording or question),
+                raw_sql,
+                csv_safe_cell(strip_csv_guard(row.get("table", ""))),
+                csv_safe_cell(source),
+            ])
     model_reviewed = sum(reviewer_models.values())
     return {"kept": len(kept), "rejected": dict(rejected), "total": len(rows),
             "model_reviewed": model_reviewed,

@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Declarative project configuration (`contextlift.yaml`).
 
 Optional zero-dependency configuration loader supporting warehouse (`db`),
@@ -15,8 +15,10 @@ pure-stdlib YAML subset parser when PyYAML is absent so core stays
 from __future__ import annotations
 
 import argparse
+import difflib
 import pathlib
 import re
+import sys
 from typing import Any
 
 CONFIG_FILENAMES = ("contextlift.yaml", "contextlift.yml")
@@ -44,7 +46,52 @@ KNOWN_KEYS = frozenset({
     "timeout",
     "row_cap",
     "policy",
+    "clarifier_cmd",
 })
+
+
+def discover_config_search_dirs(
+    *,
+    workspace: str | pathlib.Path | None = None,
+    spec: str | pathlib.Path | None = None,
+    argv: list[str] | tuple[str, ...] | None = None,
+) -> list[pathlib.Path]:
+    """Unified `contextlift.yaml` discovery order: `[--workspace, --spec, CWD]`.
+
+    Shared by CLI argument parsing and subcommands (e.g. `round`) so config
+    precedence is identical everywhere.
+    """
+    roots: list[str | pathlib.Path] = []
+    if workspace:
+        roots.append(workspace)
+    if spec:
+        roots.append(spec)
+    if argv:
+        ws_vals: list[str] = []
+        spec_vals: list[str] = []
+        tokens = list(argv)
+        for idx, tok in enumerate(tokens):
+            if tok == "--workspace" and idx + 1 < len(tokens):
+                ws_vals.append(tokens[idx + 1])
+            elif tok.startswith("--workspace="):
+                ws_vals.append(tok.split("=", 1)[1])
+            elif tok == "--spec" and idx + 1 < len(tokens):
+                spec_vals.append(tokens[idx + 1])
+            elif tok.startswith("--spec="):
+                spec_vals.append(tok.split("=", 1)[1])
+        roots.extend(ws_vals)
+        roots.extend(spec_vals)
+
+    dirs: list[pathlib.Path] = []
+    for raw in roots:
+        p = pathlib.Path(raw).resolve()
+        for cand in (p, p.parent):
+            if cand.is_dir() and cand not in dirs:
+                dirs.append(cand)
+    cwd = pathlib.Path.cwd().resolve()
+    if cwd.is_dir() and cwd not in dirs:
+        dirs.append(cwd)
+    return dirs
 
 _INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9_]*)$")
 _FLOAT_RE = re.compile(r"^[+-]?(?:[0-9][0-9_]*\.[0-9_]*(?:[eE][+-]?[0-9]+)?|[0-9][0-9_]*[eE][+-]?[0-9]+)$")
@@ -409,6 +456,23 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
     if "policy" in out and out["policy"] is not None:
         if not isinstance(out["policy"], dict):
             raise ValueError(f"config 'policy' must be a mapping, got {type(out['policy']).__name__}")
+        from .attest import validate_policy_config
+
+        validate_policy_config(out["policy"])
+
+    unknown_keys = sorted(k for k in out if k not in KNOWN_KEYS)
+    if unknown_keys:
+        hints = []
+        for uk in unknown_keys:
+            close = difflib.get_close_matches(uk, sorted(KNOWN_KEYS), n=1, cutoff=0.6)
+            if close:
+                hints.append(f"{uk!r} (did you mean {close[0]!r}?)")
+            else:
+                hints.append(repr(uk))
+        print(
+            f"warning: unknown top-level key(s) in contextlift.yaml: {', '.join(hints)}",
+            file=sys.stderr,
+        )
 
     return out
 
@@ -417,16 +481,25 @@ def load_project_config(
     path: str | pathlib.Path | None = None,
     *,
     start_dir: str | pathlib.Path | None = None,
+    search_dirs: list[str | pathlib.Path] | tuple[str | pathlib.Path, ...] | None = None,
     use_pyyaml: bool | None = None,
 ) -> dict[str, Any]:
     """Load and normalize `contextlift.yaml`.
 
-    If `path` is None, searches upward from `start_dir` (default CWD) via
-    `find_project_config()` and returns `{}` when no config file exists.
-    If `path` is explicitly provided and missing, raises FileNotFoundError.
+    If `path` is None, searches `search_dirs` (when provided) and then upward
+    from `start_dir` (default CWD) via `find_project_config()`, returning `{}`
+    when no config file exists. If `path` is explicitly provided and missing,
+    raises FileNotFoundError.
     """
     if path is None:
-        found = find_project_config(start_dir)
+        found: pathlib.Path | None = None
+        if search_dirs:
+            for candidate_dir in search_dirs:
+                found = find_project_config(candidate_dir)
+                if found is not None:
+                    break
+        if found is None:
+            found = find_project_config(start_dir)
         if found is None:
             return {}
         target = found
@@ -457,16 +530,38 @@ _TOP_LEVEL_TO_ARG = {
     "reps": "reps",
     "timeout": "timeout",
     "row_cap": "row_cap",
+    "clarifier_cmd": "clarifier_cmd",
 }
 _RUNNER_TO_ARG = {
-    "backend": ("backend",),
+    "backend": ("backend", "runner"),
+    "runner": ("runner", "backend"),
     "model": ("model",),
     "command": ("runner_command", "command"),
     "runner_command": ("runner_command", "command"),
+    "clarifier_cmd": ("clarifier_cmd",),
     "runner_version": ("runner_version",),
     "project": ("project",),
     "location": ("location",),
 }
+
+_UNTRUSTED_EXEC_DESTS = frozenset({"runner_command", "clarifier_cmd", "command"})
+_SAFE_CONFIG_BACKENDS = frozenset({
+    "ca-api", "ca_api", "echo", "gemini", "openai", "anthropic", "csv",
+})
+
+
+def _is_safe_config_backend(value: Any) -> bool:
+    """Return True only for built-in non-arbitrary-code runner backends."""
+    if not isinstance(value, str):
+        return False
+    norm = value.strip()
+    low = norm.lower()
+    if low in _SAFE_CONFIG_BACKENDS:
+        return True
+    if low.startswith(("openai:", "anthropic:")):
+        _, _, model = norm.partition(":")
+        return bool(model.strip())
+    return False
 
 
 def apply_config_defaults(
@@ -474,6 +569,8 @@ def apply_config_defaults(
     config: dict[str, Any],
     *,
     explicit_keys: set[str] | None = None,
+    trust_config: bool = False,
+    choices_map: dict[str, set[Any]] | None = None,
 ) -> argparse.Namespace | dict[str, Any]:
     """Apply `config` defaults to `args` without overriding explicit CLI flags.
 
@@ -482,6 +579,10 @@ def apply_config_defaults(
     and every other mapped key receives the config value. When `explicit_keys`
     is omitted, config values fill only attributes whose current value is None
     or missing.
+
+    Security: executing `runner.command` / `runner.runner_command` /
+    `clarifier_cmd` from a repository's `contextlift.yaml` is refused unless
+    `trust_config=True` (`--trust-config` on the CLI).
     """
     if not config:
         return args
@@ -501,31 +602,50 @@ def apply_config_defaults(
         for r_key, candidates in _RUNNER_TO_ARG.items():
             if r_key in runner and runner[r_key] is not None:
                 val = runner[r_key]
-                chosen = candidates[0]
                 if not is_dict:
-                    for cand in candidates:
-                        if hasattr(args, cand):
-                            chosen = cand
-                            break
+                    avail = [cand for cand in candidates if hasattr(args, cand)]
                 else:
-                    for cand in candidates:
-                        if cand in args:
-                            chosen = cand
+                    avail = [cand for cand in candidates if cand in args]
+                chosen = avail[0] if avail else candidates[0]
+                if choices_map and chosen in choices_map and val not in choices_map[chosen]:
+                    for alt in avail[1:]:
+                        if alt not in choices_map or val in choices_map[alt]:
+                            chosen = alt
                             break
                 flat[chosen] = val
 
     for arg_name, value in flat.items():
-        if explicit_keys is not None:
-            if arg_name in explicit_keys:
-                continue
-            if is_dict:
-                args[arg_name] = value
-            elif hasattr(args, arg_name):
-                setattr(args, arg_name, value)
+        if explicit_keys is not None and arg_name in explicit_keys:
+            continue
+        target_accepts = (
+            (is_dict and (explicit_keys is not None or args.get(arg_name) is None))
+            or (
+                not is_dict
+                and hasattr(args, arg_name)
+                and (explicit_keys is not None or getattr(args, arg_name) is None)
+            )
+        )
+        if not target_accepts:
+            continue
+        if arg_name in _UNTRUSTED_EXEC_DESTS and not trust_config:
+            raise SystemExit(
+                f"refusing to load {arg_name!r} ({value!r}) from untrusted contextlift.yaml; "
+                "pass --trust-config to execute runner commands from contextlift.yaml, "
+                "or pass --command / --clarifier-cmd explicitly on the command line"
+            )
+        if arg_name in ("backend", "runner") and not trust_config and not _is_safe_config_backend(value):
+            raise SystemExit(
+                f"refusing to load untrusted runner {arg_name!r} ({value!r}) from contextlift.yaml; "
+                "custom plugins (MODULE:ATTR) and 'command' require --trust-config or explicit CLI --runner / --backend"
+            )
+        if choices_map and arg_name in choices_map and value not in choices_map[arg_name]:
+            allowed = ", ".join(sorted(str(c) for c in choices_map[arg_name]))
+            raise SystemExit(
+                f"contextlift.yaml sets {arg_name!r} to {value!r}, which is not allowed here "
+                f"(valid choices: {allowed})"
+            )
+        if is_dict:
+            args[arg_name] = value
         else:
-            if is_dict:
-                if args.get(arg_name) is None:
-                    args[arg_name] = value
-            elif hasattr(args, arg_name) and getattr(args, arg_name) is None:
-                setattr(args, arg_name, value)
+            setattr(args, arg_name, value)
     return args

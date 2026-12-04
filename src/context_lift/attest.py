@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Signed verdict attestations, declarative merge policy gates, and OTel JSON export.
 
 Turns a contextlift evaluation round into a tamper-evident control artifact
@@ -23,17 +23,19 @@ from .io_atomic import atomic_write_json
 
 ATTESTATION_SCHEMA_VERSION = "1.0"
 
-_CREDENTIAL_IN_URI_RE = re.compile(r"://([^:/@\s]+):([^@\s]+)@")
-
-
 def _redact_db_uri(db: str | None) -> str:
     if not db:
         return ""
-    return _CREDENTIAL_IN_URI_RE.sub(r"://\1:***@", str(db))
+    from .workspace import redact_uri_secrets
+
+    return redact_uri_secrets(str(db))
+
+
+_IGNORED_HASH_FILENAMES = frozenset({".DS_Store", "Thumbs.db"})
 
 
 def sha256_path(path: str | pathlib.Path | None) -> str | None:
-    """Deterministic SHA-256 of a file or directory tree (sorted relative paths)."""
+    """Deterministic SHA-256 of a file or directory tree (sorted POSIX relative paths)."""
     if not path:
         return None
     p = pathlib.Path(path)
@@ -43,7 +45,11 @@ def sha256_path(path: str | pathlib.Path | None) -> str | None:
     if p.is_file():
         h.update(p.read_bytes())
         return h.hexdigest()
-    for child in sorted(f for f in p.rglob("*") if f.is_file()):
+    files = [
+        f for f in p.rglob("*")
+        if f.is_file() and f.name not in _IGNORED_HASH_FILENAMES
+    ]
+    for child in sorted(files, key=lambda f: f.relative_to(p).as_posix()):
         rel = child.relative_to(p).as_posix()
         h.update(rel.encode("utf-8") + b"\x00")
         h.update(child.read_bytes() + b"\x00")
@@ -62,6 +68,51 @@ def _unsigned_payload(attestation: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+VALID_POLICY_KEYS = frozenset({
+    "min_lift",
+    "max_regressions",
+    "max_holdout_reads",
+    "require_holdout",
+    "require_lint_clean",
+    "require_leak_clean",
+    "allowed_verdicts",
+})
+
+
+def validate_policy_config(policy: Any) -> dict[str, Any]:
+    """Validate declarative merge policy keys and value types upfront (fail closed)."""
+    if policy is None:
+        return {}
+    if not isinstance(policy, dict):
+        raise ValueError(f"policy must be a YAML mapping, got {type(policy).__name__}")
+    unknown = sorted(set(policy.keys()) - VALID_POLICY_KEYS)
+    if unknown:
+        raise ValueError(
+            f"unknown policy key(s): {', '.join(unknown)} "
+            f"(valid keys: {', '.join(sorted(VALID_POLICY_KEYS))})"
+        )
+    if "min_lift" in policy and policy["min_lift"] is not None:
+        val = policy["min_lift"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"policy.min_lift must be a number, got {val!r}")
+    if "max_regressions" in policy and policy["max_regressions"] is not None:
+        val = policy["max_regressions"]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"policy.max_regressions must be a non-negative integer, got {val!r}")
+    if "max_holdout_reads" in policy and policy["max_holdout_reads"] is not None:
+        val = policy["max_holdout_reads"]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(f"policy.max_holdout_reads must be a positive integer, got {val!r}")
+    for bkey in ("require_holdout", "require_lint_clean", "require_leak_clean"):
+        if bkey in policy and policy[bkey] is not None and not isinstance(policy[bkey], bool):
+            raise ValueError(f"policy.{bkey} must be a boolean, got {policy[bkey]!r}")
+    if "allowed_verdicts" in policy and policy["allowed_verdicts"] is not None:
+        av = policy["allowed_verdicts"]
+        if not isinstance(av, list) or not all(isinstance(x, str) and x.strip() for x in av):
+            raise ValueError(f"policy.allowed_verdicts must be a list of verdict strings, got {av!r}")
+    return dict(policy)
+
+
 def evaluate_policy(metrics: dict[str, Any], policy: dict[str, Any] | None) -> dict[str, Any]:
     """Evaluate declarative merge policy rules against measured round metrics.
 
@@ -73,19 +124,39 @@ def evaluate_policy(metrics: dict[str, Any], policy: dict[str, Any] | None) -> d
       - require_leak_clean: bool (zero leaked holdout answers)
       - allowed_verdicts: list[str] (optional explicit verdict allowlist)
     """
+    verdict_word = str(metrics.get("verdict") or "")
     if not policy or not isinstance(policy, dict):
+        if verdict_word.upper() == "INVALID":
+            return {
+                "enforced": True,
+                "passed": False,
+                "violations": ["verdict is INVALID (evaluation failed validity gates)"],
+                "policy": {},
+            }
         return {"enforced": False, "passed": True, "violations": [], "policy": {}}
 
     violations: list[str] = []
     holdout_n = int(metrics.get("holdout_n") or 0)
+    holdout_reads = int(metrics.get("holdout_reads") or 0)
+    holdout_forced = bool(metrics.get("holdout_forced", False))
+    max_holdout_reads = (
+        int(policy["max_holdout_reads"])
+        if "max_holdout_reads" in policy and policy["max_holdout_reads"] is not None
+        else 1
+    )
     lift_pts = metrics.get("lift_points")
     broke = int(metrics.get("broke") or 0)
     lint_clean = bool(metrics.get("lint_clean", True))
     leak_clean = bool(metrics.get("leak_clean", True))
-    verdict_word = str(metrics.get("verdict") or "")
 
-    if policy.get("require_holdout") and holdout_n <= 0:
-        violations.append("require_holdout: round has 0 scored held-out questions")
+    if policy.get("require_holdout"):
+        if holdout_n <= 0:
+            violations.append("require_holdout: round has 0 scored held-out questions")
+        elif holdout_reads > max_holdout_reads or (holdout_forced and max_holdout_reads <= 1):
+            reads_disp = max(holdout_reads, 2 if holdout_forced else holdout_reads)
+            violations.append(
+                f"require_holdout: holdout read {reads_disp} times (exceeds max_holdout_reads={max_holdout_reads})"
+            )
     if policy.get("require_lint_clean") and not lint_clean:
         violations.append("require_lint_clean: context lint recorded hard refusal(s)")
     if policy.get("require_leak_clean") and not leak_clean:
@@ -107,13 +178,21 @@ def evaluate_policy(metrics: dict[str, Any], policy: dict[str, Any] | None) -> d
                 f"max_regressions: context broke {broke} question(s), exceeding policy maximum {max_reg}"
             )
 
+    verdict_upper = verdict_word.strip().upper()
+    if verdict_upper == "INVALID":
+        violations.append("verdict is INVALID: round failed a pre-flight or post-run validity gate")
+
     allowed = policy.get("allowed_verdicts")
     if isinstance(allowed, list) and allowed:
         norm_allowed = {str(v).strip().upper() for v in allowed}
-        if verdict_word.upper() not in norm_allowed:
+        if verdict_upper not in norm_allowed:
             violations.append(
                 f"allowed_verdicts: verdict {verdict_word!r} not in {sorted(norm_allowed)}"
             )
+    elif verdict_upper in ("OVERFIT", "REAL LOSS"):
+        violations.append(
+            f"verdict is {verdict_upper}: refused by default unless explicitly permitted in allowed_verdicts"
+        )
 
     return {
         "enforced": True,
@@ -131,6 +210,8 @@ def build_attestation(
     treatment_arm_id: str,
     holdout_n: int,
     working_n: int = 0,
+    holdout_reads: int | None = None,
+    holdout_forced: bool = False,
     lift_points: float | None = None,
     lift_ci_points: list[float] | tuple[float, float] | None = None,
     mcnemar_p: float | None = None,
@@ -147,6 +228,7 @@ def build_attestation(
     db_spec: str | None = None,
     warehouse_dialect: str = "",
     db_role: str | None = None,
+    db_role_enforced: bool | None = None,
     policy: dict[str, Any] | None = None,
     prev_attestation_sha256: str | None = None,
     sign_key: str | None = None,
@@ -183,6 +265,12 @@ def build_attestation(
         "safety": safety,
         "holdout_n": int(holdout_n),
         "working_n": int(working_n),
+        "holdout_reads": (
+            int(holdout_reads)
+            if holdout_reads is not None
+            else (1 if int(holdout_n) > 0 else 0)
+        ),
+        "holdout_forced": bool(holdout_forced),
         "lift_points": round(float(lift_points), 4) if lift_points is not None else None,
         "lift_ci_points": (
             [round(float(lift_ci_points[0]), 4), round(float(lift_ci_points[1]), 4)]
@@ -220,6 +308,14 @@ def build_attestation(
             "dialect": str(warehouse_dialect or ""),
             "db": _redact_db_uri(db_spec),
             "db_role": db_role,
+            "db_role_enforced": (
+                bool(db_role_enforced)
+                if db_role_enforced is not None
+                else (
+                    bool(db_role)
+                    and str(warehouse_dialect or "").strip().lower() in ("postgres", "snowflake")
+                )
+            ),
         },
         "metrics": metrics,
         "policy": policy_eval,
@@ -253,23 +349,42 @@ def certification_status(
     *,
     arm_matches: bool | None,
     integrity_ok: bool | None,
+    require_signature: bool = True,
 ) -> tuple[bool, str]:
-    """Separate statistical certification from hash/HMAC integrity.
+    """Separate statistical certification from local unkeyed SHA-256 integrity.
 
-    An attestation is statistically certified only when it is present, passes
-    integrity verification, matches the loaded spec/arm, recorded a `REAL GAIN`
-    verdict, and passed any configured merge policy.
+    An attestation is certified only when:
+      1. It is present and passes hash/HMAC verification (`integrity_ok is True`),
+      2. When `require_signature` is True (the default), it carries a verified
+         HMAC-SHA256 signature (unkeyed local SHA-256 alone cannot certify),
+      3. The loaded spec/arm matches the attested arm and spec hash (`arm_matches is True`),
+      4. The measured verdict is `REAL GAIN`, and
+      5. Any configured merge policy passed (`policy.passed` is not False).
     """
     if not attestation:
         return False, "no attestation provided"
     if integrity_ok is not True:
         return False, "HMAC integrity check failed"
+    sig_block = attestation.get("signature")
+    has_sig = isinstance(sig_block, dict)
+    if has_sig and sig_block.get("algorithm") != "hmac-sha256":
+        return False, f"unsupported signature algorithm: {sig_block.get('algorithm')!r}"
+    if require_signature and not has_sig:
+        return (
+            False,
+            "attestation is unsigned (local SHA-256 integrity only; sign with CONTEXTLIFT_SIGN_KEY to certify)",
+        )
     if arm_matches is not True:
         return False, "spec modified since attestation"
     metrics = attestation.get("metrics") or {}
     verdict = str(metrics.get("verdict") or "UNKNOWN").strip()
     if verdict.upper() != "REAL GAIN":
         return False, f"verdict is {verdict} (requires REAL GAIN)"
+    h_reads = int(metrics.get("holdout_reads") or 0)
+    h_forced = bool(metrics.get("holdout_forced", False))
+    if h_reads > 1 or h_forced:
+        reads_disp = max(h_reads, 2 if h_forced else h_reads)
+        return False, f"holdout read {reads_disp} times (forced)"
     policy = attestation.get("policy") or {}
     if policy.get("passed") is False:
         return False, "merge policy failed"
@@ -359,7 +474,7 @@ def verify_attestation(
         errors.append("missing content_sha256 field")
     else:
         expected_sha = hashlib.sha256(_canonical_json(_unsigned_payload(data))).hexdigest()
-        if not hmac.compare_digest(claimed_sha, expected_sha):
+        if not hmac.compare_digest(claimed_sha.encode("utf-8"), expected_sha.encode("utf-8")):
             errors.append(
                 f"tampered attestation: content_sha256 {claimed_sha[:12]} != recomputed {expected_sha[:12]}"
             )
@@ -371,7 +486,9 @@ def verify_attestation(
             prev_data = dict(prev_attestation)
         expected_prev = str(prev_data.get("content_sha256") or "")
         actual_prev = str(data.get("prev_attestation_sha256") or "")
-        if not expected_prev or not hmac.compare_digest(actual_prev, expected_prev):
+        if not expected_prev or not hmac.compare_digest(
+            actual_prev.encode("utf-8"), expected_prev.encode("utf-8")
+        ):
             errors.append(
                 f"hash-chain mismatch: prev_attestation_sha256 {actual_prev[:12]!r} "
                 f"!= expected {expected_prev[:12]!r}"
@@ -379,22 +496,101 @@ def verify_attestation(
 
     sig_block = data.get("signature")
     resolved_key = sign_key if sign_key is not None else (os.environ.get("CONTEXTLIFT_SIGN_KEY") or None)
-    if require_signature and not isinstance(sig_block, dict):
-        errors.append("attestation is unsigned (--require-signature set)")
-    elif isinstance(sig_block, dict):
+    if resolved_key == "":
+        resolved_key = None
+
+    if require_signature and resolved_key is None:
+        errors.append("cannot satisfy --require-signature without --sign-key or CONTEXTLIFT_SIGN_KEY")
+
+    if not isinstance(sig_block, dict):
+        if require_signature:
+            errors.append("attestation is unsigned (--require-signature set)")
+        elif resolved_key is not None:
+            errors.append("attestation is unsigned but a signing key is configured")
+    else:
         if sig_block.get("algorithm") != "hmac-sha256":
             errors.append(f"unsupported signature algorithm: {sig_block.get('algorithm')!r}")
-        elif resolved_key is not None:
+        elif resolved_key is None:
+            errors.append(
+                "attestation is signed but no --sign-key or CONTEXTLIFT_SIGN_KEY was provided"
+            )
+        else:
             claimed_sig = str(sig_block.get("hmac_sha256") or "")
             expected_sig = hmac.new(
                 resolved_key.encode("utf-8"),
-                claimed_sha.encode("ascii"),
+                claimed_sha.encode("utf-8"),
                 hashlib.sha256,
             ).hexdigest()
-            if not hmac.compare_digest(claimed_sig, expected_sig):
+            if not hmac.compare_digest(claimed_sig.encode("utf-8"), expected_sig.encode("utf-8")):
                 errors.append("invalid HMAC-SHA256 signature")
 
     return (not errors), errors
+
+
+def _unwrap_otel_source(source: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap --workspace JSON envelopes (`{"command": ..., "output": ...}`),
+    including envelopes where `output` is a string containing embedded JSON."""
+    if isinstance(source, dict) and "command" in source and "output" in source:
+        inner = source.get("output")
+        if isinstance(inner, dict):
+            return dict(inner)
+        if isinstance(inner, str) and "{" in inner:
+            decoder = json.JSONDecoder()
+            idx = inner.find("{")
+            while idx != -1:
+                try:
+                    parsed, _end = decoder.raw_decode(inner, idx)
+                except ValueError:
+                    idx = inner.find("{", idx + 1)
+                    continue
+                if isinstance(parsed, dict):
+                    return parsed
+                idx = inner.find("{", idx + 1)
+    return dict(source)
+
+
+def _derive_ablate_verdict_and_safety(
+    ab: dict[str, Any],
+    *,
+    lift_pts: float | None,
+    mcnemar_p: float | None,
+    fixed: int,
+    broke: int,
+    n_questions: int,
+) -> tuple[str, str]:
+    """Derive canonical verdict + safety words for raw `ablate --json` payloads."""
+    from .ablate import DEFAULT_TARGET_PP, questions_for_target
+
+    gates = ab.get("gates") or []
+    failed_gates = [
+        g for g in gates if isinstance(g, (list, tuple)) and len(g) >= 2 and not bool(g[1])
+    ]
+    if failed_gates:
+        verdict = "INVALID"
+    elif (
+        fixed + broke > 0
+        and mcnemar_p is not None
+        and float(mcnemar_p) < 0.05
+        and lift_pts is not None
+        and float(lift_pts) != 0.0
+    ):
+        verdict = "REAL GAIN" if float(lift_pts) > 0 else "REAL LOSS"
+    else:
+        needed = questions_for_target(DEFAULT_TARGET_PP)
+        if needed and n_questions < needed:
+            verdict = "UNDERPOWERED"
+        elif fixed + broke == 0:
+            verdict = "NO CHANGE"
+        else:
+            verdict = "NOT PROVEN"
+
+    if broke == 0:
+        safety = "SAFE"
+    elif fixed == 0:
+        safety = "REGRESSION"
+    else:
+        safety = "MIXED"
+    return verdict, safety
 
 
 def build_otel_export(
@@ -402,29 +598,146 @@ def build_otel_export(
     *,
     service_name: str = "contextlift",
 ) -> dict[str, Any]:
-    """Convert an attestation or round/ablate JSON payload into OTLP-compatible JSON.
+    """Convert an attestation, round.json, ablate.json, workspace JSON, or
+    bundle verdict.json payload into OTLP-compatible JSON.
 
     Emits standard `resourceMetrics` and `resourceSpans` dicts with zero external
     OpenTelemetry SDK dependencies so Datadog, Braintrust, MLflow, or Langfuse
     pipelines can ingest contextlift verdicts directly.
     """
+    source = _unwrap_otel_source(source)
     now_ns = str(int(dt.datetime.now(dt.timezone.utc).timestamp() * 1e9))
-    metrics_block = source.get("metrics") if isinstance(source.get("metrics"), dict) else source
+    round_block = source.get("round") if isinstance(source.get("round"), dict) else {}
+    ablation_block = source.get("ablation") if isinstance(source.get("ablation"), dict) else {}
+    round_gates_block = source.get("round_gates") if isinstance(source.get("round_gates"), dict) else {}
+    metrics_block = (
+        source.get("metrics")
+        if isinstance(source.get("metrics"), dict)
+        else (round_block or ablation_block or source)
+    )
     arms = source.get("arms") if isinstance(source.get("arms"), dict) else {}
     runner = source.get("runner") if isinstance(source.get("runner"), dict) else {}
     warehouse = source.get("warehouse") if isinstance(source.get("warehouse"), dict) else {}
+    policy_block = source.get("policy") if isinstance(source.get("policy"), dict) else {}
 
-    verdict = str(metrics_block.get("verdict") or source.get("verdict") or "UNKNOWN")
-    safety = str(metrics_block.get("safety") or source.get("safety") or "UNKNOWN")
     lift_pts = metrics_block.get("lift_points")
+    if lift_pts is None:
+        lift_pts = metrics_block.get("lift_pp")
+    if lift_pts is None and isinstance(metrics_block.get("lift"), (int, float)):
+        lift_pts = float(metrics_block["lift"]) * 100.0
     if lift_pts is None and isinstance(source.get("holdout"), dict):
-        lift_pts = source["holdout"].get("lift_points")
+        lift_pts = source["holdout"].get("lift_points") or source["holdout"].get("lift_pp")
+
     mcnemar_p = metrics_block.get("mcnemar_p")
+    if mcnemar_p is None:
+        mcnemar_p = metrics_block.get("p_value")
+    if mcnemar_p is None and isinstance(metrics_block.get("clustered"), dict):
+        mcnemar_p = metrics_block["clustered"].get("p_value")
+    if mcnemar_p is None and isinstance(metrics_block.get("mcnemar"), dict):
+        mcnemar_p = metrics_block["mcnemar"].get("p_value")
+    if mcnemar_p is None and isinstance(source.get("verdict"), dict):
+        mcnemar_p = source["verdict"].get("p_defended")
     if mcnemar_p is None and isinstance(source.get("holdout"), dict):
-        mcnemar_p = source["holdout"].get("mcnemar_p")
-    fixed = int(metrics_block.get("fixed") or (source.get("holdout") or {}).get("fixed") or 0)
-    broke = int(metrics_block.get("broke") or (source.get("holdout") or {}).get("broke") or 0)
-    holdout_n = int(metrics_block.get("holdout_n") or (source.get("holdout") or {}).get("n") or 0)
+        mcnemar_p = source["holdout"].get("mcnemar_p") or source["holdout"].get("p_value")
+
+    per_q = metrics_block.get("per_question")
+    fixed_val = metrics_block.get("fixed")
+    if fixed_val is None and isinstance(metrics_block.get("fixed_ids"), list):
+        fixed_val = len(metrics_block["fixed_ids"])
+    if fixed_val is None and isinstance(per_q, list) and per_q:
+        fixed_val = sum(1 for e in per_q if isinstance(e, dict) and e.get("status") == "fixed")
+    if fixed_val is None and isinstance(metrics_block.get("mcnemar"), dict) and "c" in metrics_block["mcnemar"]:
+        fixed_val = metrics_block["mcnemar"]["c"]
+    if fixed_val is None and isinstance(source.get("holdout"), dict):
+        fixed_val = source["holdout"].get("fixed")
+    fixed = int(fixed_val or 0)
+
+    broke_val = metrics_block.get("broke")
+    if broke_val is None and isinstance(metrics_block.get("broke_ids"), list):
+        broke_val = len(metrics_block["broke_ids"])
+    if broke_val is None and isinstance(per_q, list) and per_q:
+        broke_val = sum(1 for e in per_q if isinstance(e, dict) and e.get("status") == "broke")
+    if broke_val is None and isinstance(metrics_block.get("mcnemar"), dict) and "b" in metrics_block["mcnemar"]:
+        broke_val = metrics_block["mcnemar"]["b"]
+    if broke_val is None and isinstance(source.get("holdout"), dict):
+        broke_val = source["holdout"].get("broke")
+    broke = int(broke_val or 0)
+
+    holdout_n_val = metrics_block.get("holdout_n")
+    if holdout_n_val is None:
+        holdout_n_val = metrics_block.get("n_scored_holdout")
+    if holdout_n_val is None:
+        holdout_n_val = (
+            metrics_block.get("n_holdout")
+            or metrics_block.get("n_questions")
+            or metrics_block.get("n_paired")
+        )
+    if holdout_n_val is None and isinstance(per_q, list) and per_q:
+        holdout_n_val = len(per_q)
+    if holdout_n_val is None and isinstance(source.get("holdout"), dict):
+        holdout_n_val = source["holdout"].get("n") or source["holdout"].get("n_scored")
+    holdout_n = int(holdout_n_val or 0)
+
+    raw_verdict = (
+        metrics_block.get("verdict")
+        or metrics_block.get("ruling")
+        or source.get("verdict")
+        or source.get("ruling")
+        or round_gates_block.get("verdict")
+    )
+    if isinstance(raw_verdict, dict):
+        raw_verdict = raw_verdict.get("word") or raw_verdict.get("ruling")
+
+    raw_safety = (
+        metrics_block.get("safety")
+        or source.get("safety")
+        or round_gates_block.get("safety")
+    )
+    if isinstance(raw_safety, dict):
+        raw_safety = raw_safety.get("word")
+
+    is_ablate_like = (
+        "without_context" in metrics_block
+        or "with_context" in metrics_block
+        or "mcnemar" in metrics_block
+    )
+    if not raw_verdict and is_ablate_like:
+        derived_verdict, derived_safety = _derive_ablate_verdict_and_safety(
+            metrics_block,
+            lift_pts=float(lift_pts) if lift_pts is not None else None,
+            mcnemar_p=float(mcnemar_p) if mcnemar_p is not None else None,
+            fixed=fixed,
+            broke=broke,
+            n_questions=holdout_n,
+        )
+        verdict = derived_verdict
+        safety = str(raw_safety or derived_safety)
+    else:
+        verdict = str(raw_verdict or "UNKNOWN")
+        if raw_safety:
+            safety = str(raw_safety)
+        elif is_ablate_like:
+            safety = "SAFE" if broke == 0 else ("REGRESSION" if fixed == 0 else "MIXED")
+        else:
+            safety = "UNKNOWN"
+
+    baseline_obj = source.get("baseline") if isinstance(source.get("baseline"), dict) else {}
+    candidate_obj = source.get("candidate") if isinstance(source.get("candidate"), dict) else {}
+    ctrl_arm = (
+        arms.get("control_arm_id")
+        or round_block.get("arm_control_hash")
+        or source.get("control_arm_id")
+        or baseline_obj.get("arm_id")
+        or ""
+    )
+    treat_arm = (
+        arms.get("treatment_arm_id")
+        or round_block.get("arm_treatment_hash")
+        or source.get("treatment_arm_id")
+        or candidate_obj.get("arm_id")
+        or ""
+    )
+    model_name = runner.get("model") or round_block.get("model_alias") or ""
 
     def _attr(k: str, v: Any) -> dict[str, Any]:
         if isinstance(v, bool):
@@ -438,9 +751,9 @@ def build_otel_export(
     common_attrs = [
         _attr("contextlift.verdict", verdict),
         _attr("contextlift.safety", safety),
-        _attr("contextlift.control_arm_id", arms.get("control_arm_id") or source.get("control_arm_id") or ""),
-        _attr("contextlift.treatment_arm_id", arms.get("treatment_arm_id") or source.get("treatment_arm_id") or ""),
-        _attr("contextlift.model", runner.get("model") or ""),
+        _attr("contextlift.control_arm_id", ctrl_arm),
+        _attr("contextlift.treatment_arm_id", treat_arm),
+        _attr("contextlift.model", model_name),
         _attr("contextlift.warehouse.dialect", warehouse.get("dialect") or ""),
     ]
 
@@ -472,6 +785,14 @@ def build_otel_export(
     trace_id = hashlib.sha256(trace_seed.encode("utf-8")).hexdigest()[:32]
     span_id = trace_id[:16]
 
+    verdict_upper = verdict.strip().upper()
+    policy_failed = policy_block.get("enforced") is True and policy_block.get("passed") is False
+    is_error = (
+        verdict_upper in ("INVALID", "REAL LOSS", "OVERFIT", "UNKNOWN")
+        or broke > 0
+        or policy_failed
+    )
+
     resource = {
         "attributes": [
             _attr("service.name", service_name),
@@ -502,7 +823,7 @@ def build_otel_export(
                         _attr("contextlift.fixed", fixed),
                         _attr("contextlift.broke", broke),
                     ],
-                    "status": {"code": 1 if verdict in ("REAL GAIN", "SAFE") or broke == 0 else 2},
+                    "status": {"code": 2 if is_error else 1},
                 }],
             }],
         }],

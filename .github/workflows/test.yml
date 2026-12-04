@@ -32,6 +32,12 @@ jobs:
       - name: test
         run: make test
 
+      - name: verify host guides, docs site build, and tracked secret scan
+        run: |
+          uv run python scripts/sync_host_guides.py --check
+          uv run python scripts/build_site.py --out /tmp/site-check
+          uv run python scripts/scan_for_secrets.py --tree
+
       # The scanner keeps its patterns outside the repo, so they never ship
       # with the code that hides them. CI writes them from a repository
       # secret. With no secret the scan says it scanned nothing and exits 0,
@@ -72,3 +78,71 @@ jobs:
             BASE="HEAD~1"
           fi
           make scan SINCE="$BASE"
+
+  wheel-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: build sdist and wheel
+        run: uv build
+      - name: twine check and sdist/metadata invariants
+        run: |
+          uvx twine check dist/*
+          python3 - <<'PY'
+          import pathlib, tarfile, zipfile
+
+          sdists = sorted(pathlib.Path("dist").glob("*.tar.gz"))
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(sdists) == 1 and len(wheels) == 1, (sdists, wheels)
+          sdist_bytes = sdists[0].stat().st_size
+          assert sdist_bytes < 2 * 1024 * 1024, f"sdist too large: {sdist_bytes} bytes"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              pkg_infos = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO")]
+              assert pkg_infos, "PKG-INFO missing from sdist"
+              pkg_info = tf.extractfile(pkg_infos[0]).read().decode("utf-8")
+              assert "Metadata-Version: 2.4" in pkg_info, pkg_info[:300]
+          with zipfile.ZipFile(wheels[0]) as zf:
+              meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+              assert meta_names, "METADATA missing from wheel"
+              meta = zf.read(meta_names[0]).decode("utf-8")
+              assert "Metadata-Version: 2.4" in meta, meta[:300]
+          print(f"OK: sdist={sdist_bytes} bytes, Metadata-Version: 2.4 verified")
+          PY
+      - name: pure-stdlib wheel smoke (no PyYAML, no optional extras)
+        run: |
+          python3 -m venv /tmp/stdlib-venv
+          /tmp/stdlib-venv/bin/pip install --no-deps dist/*.whl
+          /tmp/stdlib-venv/bin/contextlift demo
+          mkdir -p /tmp/stdlib-proj/spec/schema /tmp/stdlib-proj/spec/rules /tmp/stdlib-proj/target
+          printf '{"description":"Orders","columns":{"status":{"description":"Order status"}}}\n' > /tmp/stdlib-proj/spec/schema/orders.json
+          printf -- '- "Active orders" -> On `orders`: `status = '\''active'\''`.\n' > /tmp/stdlib-proj/spec/rules/00-def.md
+          printf '{"nodes":{},"metrics":{}}\n' > /tmp/stdlib-proj/target/manifest.json
+          (cd /tmp/stdlib-proj && /tmp/stdlib-venv/bin/contextlift lint --spec spec/ --dbt .)
+          printf 'id,question,gold_sql,table,gate_status\nq1,How many orders?,SELECT COUNT(*) FROM orders,orders,ok\n' > /tmp/stdlib-proj/cands.csv
+          /tmp/stdlib-venv/bin/contextlift review --candidates /tmp/stdlib-proj/cands.csv --out /tmp/stdlib-proj/rev --html
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
+            | /tmp/stdlib-venv/bin/contextlift serve-mcp --spec /tmp/stdlib-proj/spec/ \
+            | grep -q '"get_metric"'
+
+  cross-platform-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: install dev extras
+        run: uv sync --extra dev
+      - name: run cross-platform smoke suite
+        run: >
+          uv run pytest -q
+          tests/test_demo.py
+          tests/test_backends_db.py
+          tests/test_m4_scale_config.py
+          tests/test_v030_control_plane.py
+          tests/test_v031_hardening.py
+          tests/test_v031_rc3_hardening.py
+          tests/test_v031_rc4_polish.py

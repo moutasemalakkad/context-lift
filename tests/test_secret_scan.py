@@ -56,10 +56,9 @@ def test_comments_and_blank_lines_are_not_patterns(monkeypatch, tmp_path):
                  "+# an ordinary comment\n") == 0
 
 
-def test_no_pattern_file_passes_and_says_how_to_make_one(monkeypatch, tmp_path, capsys):
-    """A fresh clone must never be blocked by a control it cannot see, and the
-    pattern list is gitignored on purpose: a customer's names should not ship
-    with the code that hides them."""
+def test_no_pattern_file_uses_builtin_secret_defaults(monkeypatch, tmp_path, capsys):
+    """Even without a custom pattern file, built-in API/key secret patterns are
+    scanned so fresh clones still refuse leaked credentials."""
     spec = importlib.util.spec_from_file_location(
         "scan_for_secrets", REPO / "scripts" / "scan_for_secrets.py")
     module = importlib.util.module_from_spec(spec)
@@ -67,9 +66,20 @@ def test_no_pattern_file_passes_and_says_how_to_make_one(monkeypatch, tmp_path, 
     monkeypatch.setattr(module, "PATTERNS", tmp_path / "absent.txt")
     monkeypatch.setattr(module.sys, "argv", ["scan"])
 
+    # Clean staged diff passes using built-in defaults
+    monkeypatch.setattr(module, "text_to_scan", lambda scan_all, since=None: "+# clean change\n")
     code = module.main()
-
     out = capsys.readouterr().out
     assert code == 0
-    assert "nothing scanned" in out
-    assert "one regex per line" in out
+    assert "built-in" in out or "pattern" in out
+
+    # Leaked secret token is refused even without a custom pattern file
+    fake_key = "sk" + "-proj-" + "1234567890abcdefghijklmnop"
+    monkeypatch.setattr(
+        module, "text_to_scan",
+        lambda scan_all, since=None: f"+OPENAI_API_KEY = '{fake_key}'\n",
+    )
+    code_leak = module.main()
+    out_leak = capsys.readouterr().out
+    assert code_leak == 1
+    assert "REFUSING" in out_leak

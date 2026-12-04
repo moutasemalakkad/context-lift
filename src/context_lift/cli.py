@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Command-line entry point: the stages of an evaluation loop.
 
     semantic query a BI model    -> the business rules already written down
@@ -40,7 +40,6 @@ CSV formats:
 - example bank (curate-examples -> generate --examples): JSON {id: text}
 - saved report (score --save-report -> ablate/climb --*-report): JSON
 """
-from __future__ import annotations
 from __future__ import annotations
 
 import sys

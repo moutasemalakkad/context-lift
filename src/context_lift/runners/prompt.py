@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Prompt-backend adapter implementing the `Runner` protocol (`PromptRunner`).
 
 Allows `round`, `classes`, and `bisect` to evaluate any prompt-based backend

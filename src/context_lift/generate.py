@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Produce predictions: the arm-generation half of every ablation.
 
 Until now the framework scored predictions but could not produce them, so
@@ -418,13 +418,21 @@ def write_predictions(
     """Write generated rows as the CSV every scoring command reads. A `note`
     column is added only when a runner said something about an answer (an
     abstention, mostly); every reader ignores columns it does not know."""
+    from .csv_safe import csv_safe_cell
+
     path = pathlib.Path(path)
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     if notes:
         writer.writerow(["id", "question", "gold_sql", "pred_sql", "note"])
-        writer.writerows([*row, notes.get(row[0], "")] for row in rows)
+        writer.writerows(
+            [csv_safe_cell(r[0]), csv_safe_cell(r[1]), r[2], r[3], csv_safe_cell(notes.get(r[0], ""))]
+            for r in rows
+        )
     else:
         writer.writerow(["id", "question", "gold_sql", "pred_sql"])
-        writer.writerows(rows)
+        writer.writerows(
+            [csv_safe_cell(r[0]), csv_safe_cell(r[1]), r[2], r[3]]
+            for r in rows
+        )
     return atomic_write_text(path, buf.getvalue())

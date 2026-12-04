@@ -1,9 +1,9 @@
 name: contextlift-pr-gate
 
 # Reusable pull-request evaluation gate for business context repositories.
-# Runs static context linting (with optional domain scoping and conflict radar),
-# runs optional offline/seeded evaluation checks, and posts an idempotent
-# Markdown summary comment on the pull request.
+# Runs static context linting (with optional domain scoping and Cross-Layer Conflict Radar),
+# answer-key gate, optional evaluation round, and posts an idempotent Markdown summary
+# comment on the pull request.
 on:
   workflow_call:
     inputs:
@@ -17,13 +17,33 @@ on:
         required: false
         type: string
         default: ""
+      dbt-dir:
+        description: "Optional dbt project directory or target/manifest.json for Cross-Layer Conflict Radar"
+        required: false
+        type: string
+        default: ""
       golds-csv:
-        description: "Optional gold set CSV for offline gate and lint reach checks"
+        description: "Optional gold set CSV for gate, lint reach checks, and round evaluation"
         required: false
         type: string
         default: ""
       db-path:
-        description: "Optional SQLite or DuckDB path for offline gate and enum checks"
+        description: "Optional database path or URI (SQLite, DuckDB, duckdb://, postgresql://, snowflake://, databricks://, bq://)"
+        required: false
+        type: string
+        default: ""
+      runner:
+        description: "Optional runner backend for contextlift round (e.g. openai, anthropic, gemini, echo)"
+        required: false
+        type: string
+        default: ""
+      budget:
+        description: "Maximum spend budget in USD for contextlift round"
+        required: false
+        type: string
+        default: "1"
+      target-lift:
+        description: "Optional minimum resolvable lift threshold in percentage points for contextlift round"
         required: false
         type: string
         default: ""
@@ -37,6 +57,11 @@ on:
         required: false
         type: string
         default: ""
+      extras:
+        description: "Optional contextlift PyPI extras to install (pass 'none' for pure stdlib)"
+        required: false
+        type: string
+        default: "duckdb,yaml"
       python-version:
         description: "Python version for the gate runner"
         required: false
@@ -47,6 +72,10 @@ on:
         required: false
         type: boolean
         default: true
+    secrets:
+      sign-key:
+        description: "Optional HMAC signing key for attestation.json"
+        required: false
   pull_request:
     paths:
       - "examples/**/spec/**"
@@ -72,27 +101,44 @@ jobs:
           python-version: ${{ inputs.python-version || '3.12' }}
 
       - name: Install contextlift
+        env:
+          CL_EXTRAS_RAW: ${{ inputs.extras }}
         run: |
           python -m pip install --upgrade pip
-          python -m pip install '.[yaml,duckdb]'
+          if [ "$CL_EXTRAS_RAW" = "none" ]; then
+            CL_EXTRAS=""
+          elif [ -n "$CL_EXTRAS_RAW" ]; then
+            CL_EXTRAS="$CL_EXTRAS_RAW"
+          else
+            CL_EXTRAS="duckdb,yaml"
+          fi
+          if [ -n "$CL_EXTRAS" ]; then
+            python -m pip install "contextlift[$CL_EXTRAS]"
+          else
+            python -m pip install contextlift
+          fi
 
       - name: Run context lint and Conflict Radar
         id: lint
         env:
           SPEC_DIR: ${{ inputs.spec-dir || 'examples/thelook/spec' }}
+          DBT_DIR: ${{ inputs.dbt-dir || '' }}
           GOLDS_CSV: ${{ inputs.golds-csv || '' }}
           DOMAIN: ${{ inputs.domain || '' }}
           DB_PATH: ${{ inputs.db-path || '' }}
         run: |
           mkdir -p .contextlift-ci
           LINT_ARGS=(--spec "$SPEC_DIR" --json)
+          if [ -n "$DBT_DIR" ]; then
+            LINT_ARGS+=(--dbt "$DBT_DIR")
+          fi
           if [ -n "$GOLDS_CSV" ] && [ -f "$GOLDS_CSV" ]; then
             LINT_ARGS+=(--golds "$GOLDS_CSV")
           fi
           if [ -n "$DOMAIN" ]; then
             LINT_ARGS+=(--domain "$DOMAIN")
           fi
-          if [ -n "$DB_PATH" ] && [ -f "$DB_PATH" ]; then
+          if [ -n "$DB_PATH" ]; then
             LINT_ARGS+=(--db "$DB_PATH")
           fi
           set +e
@@ -102,21 +148,47 @@ jobs:
           echo "lint_exit=$LINT_EXIT" >> "$GITHUB_OUTPUT"
           cat .contextlift-ci/lint.json
 
-      - name: Run offline seeded answer-key gate (when golds and db are provided)
+      - name: Run answer-key gate and optional round
         id: offline_eval
         env:
+          SPEC_DIR: ${{ inputs.spec-dir || 'examples/thelook/spec' }}
+          DOMAIN: ${{ inputs.domain || '' }}
           GOLDS_CSV: ${{ inputs.golds-csv || '' }}
           DB_PATH: ${{ inputs.db-path || '' }}
+          RUNNER: ${{ inputs.runner || '' }}
+          BUDGET: ${{ inputs.budget || '1' }}
+          TARGET_LIFT: ${{ inputs.target-lift || '' }}
+          SIGN_KEY: ${{ secrets.sign-key || '' }}
+          STRICT_REPORT: ${{ inputs.strict-report || '' }}
         run: |
           mkdir -p .contextlift-ci
           GATE_EXIT=0
-          if [ -n "$GOLDS_CSV" ] && [ -f "$GOLDS_CSV" ] && [ -n "$DB_PATH" ] && [ -f "$DB_PATH" ]; then
+          ROUND_EXIT=0
+          if [ -n "$GOLDS_CSV" ] && [ -f "$GOLDS_CSV" ] && [ -n "$DB_PATH" ]; then
             set +e
             contextlift gate --db "$DB_PATH" --golds "$GOLDS_CSV" --timeout 60 --json > .contextlift-ci/gate.json
             GATE_EXIT=$?
             set -e
           fi
+          if [ -z "$STRICT_REPORT" ] && [ -n "$RUNNER" ] && [ -n "$GOLDS_CSV" ] && [ -f "$GOLDS_CSV" ] && [ -n "$DB_PATH" ]; then
+            ROUND_ARGS=(--workspace .contextlift-ci/ws round --db "$DB_PATH" --spec "$SPEC_DIR" --golds "$GOLDS_CSV" --runner "$RUNNER" --yes --budget "${BUDGET:-1}" --out .contextlift-ci/round.json --attestation-out .contextlift-ci/attestation.json)
+            if [ -n "$DOMAIN" ]; then
+              ROUND_ARGS+=(--domain "$DOMAIN")
+            fi
+            if [ -n "$TARGET_LIFT" ]; then
+              ROUND_ARGS+=(--target-lift "$TARGET_LIFT")
+            fi
+            set +e
+            if [ -n "$SIGN_KEY" ]; then
+              CONTEXTLIFT_SIGN_KEY="$SIGN_KEY" contextlift "${ROUND_ARGS[@]}"
+            else
+              contextlift "${ROUND_ARGS[@]}"
+            fi
+            ROUND_EXIT=$?
+            set -e
+          fi
           echo "gate_exit=$GATE_EXIT" >> "$GITHUB_OUTPUT"
+          echo "round_exit=$ROUND_EXIT" >> "$GITHUB_OUTPUT"
 
       - name: Render PR summary markdown
         env:
@@ -130,6 +202,8 @@ jobs:
           fi
           if [ -n "$STRICT_REPORT" ] && [ -f "$STRICT_REPORT" ]; then
             SUMMARY_ARGS+=(--report "$STRICT_REPORT")
+          elif [ -f .contextlift-ci/round.json ]; then
+            SUMMARY_ARGS+=(--report .contextlift-ci/round.json)
           fi
           if [ -n "$TOLERATE_REPORT" ] && [ -f "$TOLERATE_REPORT" ]; then
             SUMMARY_ARGS+=(--tolerate-report "$TOLERATE_REPORT")
@@ -139,6 +213,7 @@ jobs:
           fi
           contextlift pr-summary --format markdown "${SUMMARY_ARGS[@]}"
           cat .contextlift-ci/pr_summary.md
+          cat .contextlift-ci/pr_summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Post or update PR summary comment
         if: ${{ github.event_name == 'pull_request' && inputs.post-comment != false }}
@@ -150,40 +225,45 @@ jobs:
             const marker = '<!-- contextlift-pr-summary -->';
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
-            const { data: comments } = await github.rest.issues.listComments({
-              owner,
-              repo,
-              issue_number,
-              per_page: 100,
-            });
-            const existing = comments.find(
-              (c) =>
-                c.user &&
-                c.user.login === 'github-actions[bot]' &&
-                c.body &&
-                c.body.includes(marker)
-            );
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner,
-                repo,
-                comment_id: existing.id,
-                body,
-              });
-            } else {
-              await github.rest.issues.createComment({
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
                 owner,
                 repo,
                 issue_number,
-                body,
+                per_page: 100,
               });
+              const existing = comments.find(
+                (c) =>
+                  c.user &&
+                  c.user.login === 'github-actions[bot]' &&
+                  c.body &&
+                  c.body.includes(marker)
+              );
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number,
+                  body,
+                });
+              }
+            } catch (err) {
+              core.warning(`Could not post PR comment (fork PR or missing pull-requests:write): ${err.message}`);
             }
 
-      - name: Enforce lint and answer-key gates
-        if: ${{ steps.lint.outputs.lint_exit != '0' || steps.offline_eval.outputs.gate_exit != '0' }}
+      - name: Enforce lint, gate, and round checks
+        if: ${{ steps.lint.outputs.lint_exit != '0' || steps.offline_eval.outputs.gate_exit != '0' || steps.offline_eval.outputs.round_exit != '0' }}
         env:
           LINT_EXIT: ${{ steps.lint.outputs.lint_exit }}
           GATE_EXIT: ${{ steps.offline_eval.outputs.gate_exit }}
+          ROUND_EXIT: ${{ steps.offline_eval.outputs.round_exit }}
         run: |
           if [ "$LINT_EXIT" != "0" ]; then
             echo "contextlift lint refused this context change (exit $LINT_EXIT)." >&2
@@ -191,7 +271,13 @@ jobs:
           if [ "$GATE_EXIT" != "0" ]; then
             echo "contextlift gate flagged answer-key defects (exit $GATE_EXIT)." >&2
           fi
+          if [ "$ROUND_EXIT" != "0" ]; then
+            echo "contextlift round failed policy or gates (exit $ROUND_EXIT)." >&2
+          fi
           if [ "$LINT_EXIT" != "0" ]; then
             exit "$LINT_EXIT"
           fi
-          exit "$GATE_EXIT"
+          if [ "$GATE_EXIT" != "0" ]; then
+            exit "$GATE_EXIT"
+          fi
+          exit "$ROUND_EXIT"

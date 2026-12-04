@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Where a workspace stands in the loop, and what to run next.
 
 `api_next` reads index.json, manifests and saved reports and returns the one

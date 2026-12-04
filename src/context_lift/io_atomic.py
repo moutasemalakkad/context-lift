@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Atomic file I/O, kernel file locking, and O(1) JSONL checkpoints.
 
 Pure Python 3.10+ stdlib. Protects shared workspace state (caches, manifests,
@@ -20,6 +20,11 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
 
 def atomic_write_text(
     path: str | pathlib.Path,
@@ -37,13 +42,13 @@ def atomic_write_text(
         suffix=".tmp",
     )
     try:
-        if mode is not None:
+        if mode is not None and os.name != "nt":
             os.chmod(tmp_name, mode)
         with os.fdopen(fd, "w", encoding=encoding) as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        if mode is not None:
+        if mode is not None and os.name != "nt":
             os.chmod(tmp_name, mode)
         os.replace(tmp_name, target)
     except BaseException:
@@ -102,6 +107,10 @@ class FileLock:
             if fcntl is not None:
                 op = fcntl.LOCK_EX | (fcntl.LOCK_NB if self.non_blocking else 0)
                 fcntl.flock(fd, op)
+            elif msvcrt is not None:  # pragma: no cover - Windows locking
+                os.lseek(fd, 0, os.SEEK_SET)
+                lock_mode = msvcrt.LK_NBLCK if self.non_blocking else msvcrt.LK_LOCK
+                msvcrt.locking(fd, lock_mode, 1)
         except BaseException:
             os.close(fd)
             raise
@@ -144,6 +153,12 @@ class FileLock:
         try:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows locking
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
         finally:
             os.close(fd)
 
@@ -333,7 +348,7 @@ class JsonlCheckpoint:
             file_mode = self.mode if self.mode is not None else 0o644
             fd = os.open(str(self.path), flags, file_mode)
             try:
-                if self.mode is not None:
+                if self.mode is not None and os.name != "nt":
                     os.chmod(self.path, self.mode)
                 data = line.encode("utf-8")
                 written = 0

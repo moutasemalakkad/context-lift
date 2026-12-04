@@ -1,3 +1,0 @@
-User-agent: *
-Allow: /
-Sitemap: https://moutasemalakkad.github.io/context-lift/sitemap.xml

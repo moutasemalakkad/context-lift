@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """What to write next, from the shape of what failed.
 
 A round that ends NOT PROVEN or UNDERPOWERED is the normal input to the next one,

@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """Break one property of good context at a time, and measure what it costs.
 
 The committed `examples/thelook/spec` is MEASURED to be worth +50.0 points

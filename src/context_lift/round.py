@@ -1,5 +1,5 @@
+# Copyright 2026 Moutasem Akkad
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: 2026 Moutasem Akkad <moutasemalakkad@gmail.com>
 """One round: two arms, the same questions, one verdict.
 
 This is the loop the whole framework exists for. Everything else feeds it or
@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import time
 from dataclasses import dataclass, field
 
 from .ablate import (AblationReport, ControlRate, Safety, Verdict, ablate,
@@ -564,13 +565,17 @@ def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
                                 f"next call would reach ${next_total:.4f}"
                             )
                         budget_state["spent"] = next_total
+                t_ask_start = time.monotonic()
                 prediction = ask(scored_id, gold.question, arm)
+                ask_latency_ms = round((time.monotonic() - t_ask_start) * 1000.0, 1)
                 raw_sql = getattr(prediction, "pred_sql", None)
                 err_class = getattr(prediction, "error_class", None)
                 is_refusal = (
                     raw_sql is None
                     and str(err_class or "").strip().upper() == REFUSED
                 )
+                pred_latency = getattr(prediction, "latency_ms", None)
+                latency_val = float(pred_latency) if pred_latency is not None else ask_latency_ms
                 record = {
                     "arm": arm.arm_id, "id": scored_id,
                     "pred_sql": None if is_refusal else (raw_sql or ""),
@@ -590,6 +595,7 @@ def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
                     "tool_calls": list(getattr(prediction, "tool_calls", []) or []),
                     "clarification_asked": bool(getattr(prediction, "clarification_asked", False)),
                     "cost_usd": getattr(prediction, "cost_usd", None),
+                    "latency_ms": latency_val,
                     "note": getattr(prediction, "note", "") or "",
                 }
                 if ckpt is not None:
@@ -650,13 +656,14 @@ def _score(executor, rows: list[tuple], gold_cache: dict,
                 error_details[sid] = str(note)
             if any(
                 ans.get(k) not in (None, False, 0, "", [])
-                for k in ("turns", "tool_calls", "clarification_asked", "cost_usd", "matched_example")
+                for k in ("turns", "tool_calls", "clarification_asked", "cost_usd", "matched_example", "latency_ms")
             ) or str(err or "").strip().upper() == REFUSED:
                 telemetry[sid] = {
                     "turns": ans.get("turns", 0),
                     "tool_calls": ans.get("tool_calls") or [],
                     "clarification_asked": bool(ans.get("clarification_asked", False)),
                     "cost_usd": ans.get("cost_usd"),
+                    "latency_ms": ans.get("latency_ms"),
                     "matched_example": ans.get("matched_example"),
                     "refused": str(err or "").strip().upper() == REFUSED,
                 }
@@ -687,7 +694,8 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
         control_before: ControlRate | None = None,
         allow_answer_key: bool = False,
         lint_report=None,
-        allow_lint_refusals: bool = False) -> RoundResult:
+        allow_lint_refusals: bool = False,
+        holdout_tracked: bool = True) -> RoundResult:
     """Run one round and return its verdict.
 
     `ask(question_id, question, arm)` returns anything with a `pred_sql`. The
@@ -758,7 +766,7 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     # The gates defend the held-out questions. The curate set is allowed to be
     # in the context, and is where worked examples come from.
     gates = free_gates(golds, treatment, allow_sql=allow_sql, protect=holdout)
-    gates.append(holdout_reads(holdout_reads_so_far + 1, forced=force_holdout))
+    gates.append(holdout_reads(holdout_reads_so_far + 1, forced=force_holdout, tracked=holdout_tracked))
     # Arithmetic about the design, so it is checked before anything is bought.
     # Five paid rounds on one estate could not have produced a verdict and
     # nothing said so.
@@ -901,7 +909,9 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
 
     return RoundResult(
         verdict=verdict(holdout_report, curate_report,
-                        [g.as_tuple() for g in gates], target_pp),
+                        [g.as_tuple() for g in gates], target_pp,
+                        holdout_reads_count=holdout_reads_so_far + 1,
+                        holdout_tracked=holdout_tracked),
         gates=gates, curate=curate_report, holdout=holdout_report,
         curate_ids=curate_ids, holdout_ids=holdout_ids,
         external_context=external_context,

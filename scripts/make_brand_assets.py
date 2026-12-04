@@ -61,7 +61,7 @@ VERDICT_SPECS = (
     (
         "BIRD evidence sentences, 3 databases",
         "Definitions written by people",
-        "BIRD, 3 databases",
+        "BIRD, 3 DBs (K=1)",
         "gain",
     ),
     (
@@ -73,7 +73,7 @@ VERDICT_SPECS = (
     (
         "oracle selection vs 22 KB blob (Toxicology)",
         "Perfect retrieval",
-        "vs. sending all 22 KB",
+        "Toxicology vs. all 22 KB",
         "loss",
     ),
 )

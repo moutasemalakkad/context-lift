@@ -1,3 +1,5 @@
+# Copyright 2026 Moutasem Akkad
+# SPDX-License-Identifier: Apache-2.0
 """Check that the context you added does not contain the answers you score on.
 
 The whole enrichment loop is "add business context, re-measure". If the context

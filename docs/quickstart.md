@@ -29,98 +29,98 @@ Point `contextlift init` at your local database (and optional dbt project or SQL
 contextlift init --db warehouse.duckdb --dbt .
 ```
 
-`init` does three things automatically:
+`init` writes `contextlift.yaml` (with `workspace: .contextlift` and a starter `policy:` merge gate), introspects SQLite or DuckDB table/column metadata read-only into `spec/schema/<table>.json`, and creates `spec/rules/00-definitions.md`.
 
-1. Writes `contextlift.yaml` with `workspace: .contextlift` and a default `policy:` merge gate.
-2. Introspects local SQLite or DuckDB table and column names (read-only) into starter `spec/schema/<table>.json` files when `spec/schema/` is empty.
-3. Creates `spec/rules/00-definitions.md` (and bootstraps `review/review.csv` if dbt verified queries or `--sql-dir` files are found).
-
-Add one business rule in `spec/rules/00-definitions.md`:
+Add a business rule in `spec/rules/00-definitions.md`:
 
 ```markdown
 # Core business definitions
 - "Active ARR" -> On `subscriptions` (`status = 'active'`): `SUM(mrr_usd) * 12`.
 ```
 
-Run the free linter and Cross-Layer Conflict Radar before making any paid model call:
+Run the free linter and Cross-Layer Conflict Radar before any paid model call:
 
 ```sh
 contextlift lint --spec spec/ --dbt . --db warehouse.duckdb
 ```
 
-`lint` checks rule hygiene, column coverage, cross-layer metric disagreements across Markdown `spec/`, dbt, Snowflake Semantic Views, Apache Ossie, and LookML, and (when `--db` is given) live enum literals against warehouse column values. Pass `--db-role ROLE` on Postgres, Snowflake, Databricks, or BigQuery to enforce read-only role scoping.
+`lint` checks rule hygiene, column coverage, cross-layer metric disagreements across Markdown `spec/`, dbt, Snowflake Semantic Views, Apache Ossie, and LookML, and live warehouse enum values. Pass `--db-role ROLE` on Postgres or Snowflake to enforce read-only role scoping.
 
 ## Level 2: Prove a change on real SQL (10 minutes)
 
-Every measurement needs a clean gold answer key (`golds.csv` with `id,question,gold_sql`). You can bring your own, ingest production agent failures into a Steward review sheet:
+Build a gold answer key (`golds.csv` with `id,question,gold_sql`) from production agent failures:
 
 ```sh
 contextlift ingest-failures --input prod_failures.jsonl --out review/review.csv
 contextlift review --sheet review/review.csv --html --db warehouse.duckdb
 ```
 
-Or mine warehouse query history on BigQuery (filtering for analytical multi-table queries with a scan ceiling):
+Or mine BigQuery query history (filtering for multi-table analytical queries under a scan ceiling):
 
 ```sh
 contextlift log --db bq://BILLING --days 90 --min-tables 2 --require-analytical --max-bytes 1GB --out log.csv
 contextlift mine --db bq://BILLING --queries log.csv --out candidates.csv --write-questions
 ```
 
-Before running any agent, audit the gold set and create a sealed split:
+Audit the gold set and create a sealed split (directly copy-pasteable):
 
 ```sh
-contextlift gate --db warehouse.duckdb --golds golds.csv --timeout 60
-contextlift split --golds .contextlift/runs/<gate>/outputs/golds_clean.csv \
+contextlift gate --db warehouse.duckdb --golds golds.csv --timeout 60 --clean-out golds_clean.csv
+contextlift split --golds golds_clean.csv \
   --out-curate-csv curate.csv --out-holdout-csv holdout.csv \
   --out-curate curate_ids.txt --out-holdout holdout_ids.txt
 ```
 
-`gate` checks every gold statement against 16 defect classes (such as `EXEC_FAIL`, `ZERO_ROWS`, `WHOLE_ROW`, `DEGENERATE`, and `TIMEOUT`) and 4 warnings (`MISSING_LITERAL`, `MISSING_ORDER`, `MISSING_PROJECTION`, `LITERAL_ON_WRONG_COLUMN`).
+`gate` checks every gold statement against 16 defect classes (including `EXEC_FAIL`, `ZERO_ROWS`, `WHOLE_ROW`, `DEGENERATE`, and `TIMEOUT`) and 4 warnings (`MISSING_LITERAL`, `MISSING_ORDER`, `MISSING_PROJECTION`, `LITERAL_ON_WRONG_COLUMN`).
 
-Now run one paired evaluation round. Both arms execute the same questions on the same database:
+Now run one paired evaluation round over the cleaned gold set (export your model key and `CONTEXTLIFT_SIGN_KEY` to produce a signed HMAC-SHA256 attestation):
 
 ```sh
+export OPENAI_API_KEY="your-key"
+export CONTEXTLIFT_SIGN_KEY="$(openssl rand -hex 32)"
+
 contextlift round \
+  --db warehouse.duckdb \
+  --spec spec/ \
+  --golds golds_clean.csv \
   --runner openai:gpt-4.1 \
+  --target-lift 50 \
   --budget 5 \
   --out round.json \
   --attestation-out .contextlift/attestation.json
 ```
 
-Tip for small smoke-test sets: by default, `round` refuses any held-out split too small to prove a +10 point lift before spending money (6 unanimous disagreements is the smallest exact McNemar result with `p < 0.05`). For a small pilot set of 20 to 30 questions targeting a large fix, declare the larger effect explicitly with `--target-lift 50`.
+For small pilot sets (~30 questions with `--target-lift 50`), declare the target effect explicitly; the default +6.9 point floor needs ~60 reserved questions before `round` allows paid model calls.
 
-Generate the static verdict report and the pull-request comment:
+Generate the static verdict report and pull-request summary:
 
 ```sh
 contextlift bundle
 contextlift pr-summary --report round.json
 ```
 
-- `.contextlift/verdict.html` opens offline from `file://` with zero JavaScript.
-- `pr-summary` outputs Markdown ready for a GitHub PR comment (or pass `--format json`).
-
 ## Level 3: Serve or compile what you proved (1 command)
 
 Serve the verified spec directly to Claude Code, Cursor, or any MCP client over local stdio JSON-RPC 2.0:
 
 ```sh
-contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json
+contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature
 ```
 
-`get_attestation_status` verifies the HMAC-SHA256 integrity seal, checks that the live `spec/` SHA-256 hash matches the attested arm, and reports `certified: true` only when integrity passed, the spec is unmodified, the verdict is `REAL GAIN`, and any merge policy passed. Editing a single character in `spec/` flips `attestation_arm_matches` and `certified` to `false`.
+`get_attestation_status` verifies the HMAC-SHA256 signature and spec SHA-256 hash binding, returning `certified: true` only when the attestation is signed, valid, matches the live `spec/`, achieved `REAL GAIN`, and passed every merge policy.
 
-Or compile the spec back into your warehouse semantic layer:
+Or compile the spec back into your semantic layer:
 
 ```sh
 contextlift compile --spec spec/ --target snowflake-yaml --attestation .contextlift/attestation.json --out semantic_view.yaml
-contextlift compile --spec spec/ --target dbt-yaml --out models/semantic_metrics.yml
-contextlift compile --spec spec/ --target ossie --out semantic_model.yaml
+contextlift compile --spec spec/ --target dbt-yaml --attestation .contextlift/attestation.json --out models/semantic_metrics.yml
+contextlift compile --spec spec/ --target ossie --attestation .contextlift/attestation.json --out semantic_model.yaml
 ```
 
-## Where to go next
+## Next steps
 
-- [How it works](how-it-works.md): paired test math, verdicts, safety badges, and pre-flight refusal gates.
-- [CI setup](guides/ci.md): GitHub Action, pre-commit hooks, merge policies, and attestations.
-- [Warehouses and agents](guides/connect.md): DuckDB, BigQuery, Postgres, Snowflake, Databricks, and every runner.
-- [Building a gold set](guides/questions.md): mining, failure ingestion, and the Business Steward review pack.
-- [CLI reference](reference/cli.md): the 8 core verbs and every grouped command.
+- [How it works](how-it-works.md): paired test math, verdicts, safety badges, pre-flight gates, and empirical results.
+- [CI setup](guides/ci.md): GitHub Action, reusable workflow, pre-commit hooks, and merge policies.
+- [Warehouses, agents, semantic layers, and MCP](guides/connect.md): connectors, runners, `compile`, and MCP configuration.
+- [Building a gold set](guides/questions.md): mining, failure ingestion, and Business Steward sign-off.
+- [CLI reference](reference/cli.md): core verbs, grouped commands, and troubleshooting refusals.
