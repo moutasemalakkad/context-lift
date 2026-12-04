@@ -51,9 +51,13 @@ from typing import Any
 _NULL_SENTINEL = "\x00NULL"
 _NAN_SENTINEL = "\x00NaN"
 
-# Default numeric tolerance for approximate floating-point / decimal cells.
-# Chosen so 4-decimal aggregate jitter (e.g. 3.333341 vs 3.333344) matches,
-# wider differences (3.33331 vs 3.33339) mismatch, and tiny non-zero values
+# Default numeric tolerance for approximate IEEE-754 floating-point cells.
+# Exact int-to-int, Decimal-to-Decimal, and int-to-Decimal comparisons stay
+# exact so distinct integer IDs (>100,000) and currency cent differences
+# (e.g. Decimal("250000.01") vs Decimal("250000.02")) never falsely match.
+# Tolerance applies only when an IEEE-754 float operand is involved, so
+# 4-decimal aggregate jitter (3.333341 vs 3.333344) matches while wider
+# differences (3.33331 vs 3.33339) mismatch and tiny non-zero values
 # (e.g. 0.00004) never collapse to 0.
 DEFAULT_REL_TOL = 1e-5
 DEFAULT_ABS_TOL = 1e-12
@@ -264,9 +268,10 @@ def normalize_value(v: Any) -> str:
 
 
 # Typed internal cells used by compare() to support both O(1) exact hashing
-# and configurable relative/absolute numeric tolerance (including recursively
-# inside STRUCT and ARRAY values).
-_APPROX_TAGS = frozenset({"DEC", "FLT"})
+# and configurable relative/absolute tolerance for IEEE-754 float cells
+# (including recursively inside STRUCT and ARRAY values). Exact int and
+# fixed-point Decimal values are never treated as approximate against each other.
+_APPROX_TAGS = frozenset({"FLT"})
 _NUMERIC_TAGS = frozenset({"INT", "DEC", "FLT"})
 
 
@@ -372,7 +377,7 @@ def _cell_numeric_decimal(cell: tuple[Any, ...]) -> Decimal | None:
     tag = cell[0]
     if tag == "INT":
         return Decimal(cell[1])
-    if tag in _APPROX_TAGS:
+    if tag in ("DEC", "FLT"):
         return cell[1]
     return None
 
@@ -383,7 +388,14 @@ def _numeric_cells_equal(
     rel_tol: Decimal,
     abs_tol: Decimal,
 ) -> bool:
-    """Compare two numeric typed cells (INT, DEC, FLT) with exactness for ints."""
+    """Compare two numeric typed cells (INT, DEC, FLT).
+
+    Exact numeric operands (int vs int, Decimal vs Decimal, int vs Decimal)
+    always compare strictly so distinct integer IDs and fixed-point currency
+    cent amounts never falsely match via relative tolerance. Tolerance applies
+    only when IEEE-754 floating-point drift (`FLT`) is involved (excluding
+    exact int vs integral float above 2^53).
+    """
     ta, tb = a[0], b[0]
     # Two exact integers (int or exact-integer Decimal or integral float <= 2^53)
     # must ALWAYS compare exactly: 9007199254740992 != 9007199254740993.
@@ -400,6 +412,10 @@ def _numeric_cells_equal(
     db = Decimal(b[1]) if tb == "INT" else b[1]
     if da == db:
         return True
+    # Exact Decimal-to-Decimal and int-to-Decimal comparisons have no IEEE-754
+    # binary drift, so never blur fixed-point values like currency cents.
+    if ta != "FLT" and tb != "FLT":
+        return False
     if rel_tol == 0 and abs_tol == 0:
         return False
 
@@ -1520,9 +1536,12 @@ def _bag_match_tol(
             sa = sorted(rem_a, key=lambda r: _cell_numeric_decimal(r[nc]))  # type: ignore[arg-type,return-value]
             if all(_cells_equal(re[nc], ra[nc], rel_tol, abs_tol) for re, ra in zip(se, sa)):
                 continue
-            # Pure non-INT approximate cells are monotone in 1D so sorted failure is final;
-            # mixed INT + approximate cells fall through to exact bipartite matching.
-            if all(r[nc][0] != "INT" for r in rem_e) and all(r[nc][0] != "INT" for r in rem_a):
+            # Pure non-integral FLT cells are monotone in 1D so sorted failure is final;
+            # mixed exact (INT/DEC) + approximate cells fall through to exact bipartite matching.
+            if (
+                all(r[nc][0] == "FLT" and not r[nc][2] for r in rem_e)
+                and all(r[nc][0] == "FLT" and not r[nc][2] for r in rem_a)
+            ):
                 return False
 
         # General multi-column tolerance bipartite matching

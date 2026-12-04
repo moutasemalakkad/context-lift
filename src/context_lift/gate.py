@@ -95,9 +95,11 @@ from __future__ import annotations
 import calendar
 import datetime
 import re
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from .compare import compare
 from .executor import (PLATFORM_REFUSAL_ADVICE, Executor, is_read_only,
@@ -1581,10 +1583,17 @@ def _text_aggregates(gold_sql: str, executor: "Executor") -> list[str]:
             f'AND TRIM("{col_escaped}") NOT GLOB \'0*\' AND TRIM("{col_escaped}") NOT GLOB \'.0*\' '
             f'AND TRIM("{col_escaped}") NOT GLOB \'-0*\' THEN 1 ELSE 0 END) AS not_numeric, '
             f'COUNT("{col_escaped}") AS total FROM "{table_escaped}"')
-        if not probe.ok or not probe.rows:
+        probe_rows = _result_rows(probe)
+        if not probe.ok or not probe_rows:
             continue
-        not_numeric = probe.rows[0].get("not_numeric") or 0
-        total = probe.rows[0].get("total") or 0
+        first = probe_rows[0]
+        if isinstance(first, Mapping):
+            not_numeric = first.get("not_numeric") or 0
+            total = first.get("total") or 0
+        else:
+            cells = _row_cells(first)
+            not_numeric = (cells[0] if len(cells) > 0 else 0) or 0
+            total = (cells[1] if len(cells) > 1 else 0) or 0
         if total and not_numeric * 2 > total:
             text_columns.append(column)
     return text_columns
@@ -1651,11 +1660,36 @@ def _is_trivial_cell(value) -> bool:
     return False
 
 
-def _is_degenerate(rows: list[dict]) -> bool:
-    """True if rows is a single 1-column cell holding NULL or exact 0."""
+def _result_rows(res: Any) -> Sequence[Any]:
+    """Return positional rows when populated, falling back to legacy `res.rows`."""
+    pos = getattr(res, "positional_rows", None)
+    if pos is not None:
+        return pos
+    return getattr(res, "rows", None) or ()
+
+
+def _row_cells(row: Any) -> tuple[Any, ...]:
+    """Extract cell values from either a dict row or a positional tuple/list row."""
+    if isinstance(row, Mapping):
+        return tuple(row.values())
+    if isinstance(row, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"expected a row mapping or positional sequence, got {type(row).__name__}"
+        )
+    return tuple(row)
+
+
+def _is_degenerate(rows: Any) -> bool:
+    """True if rows is a single 1-column cell holding NULL or exact 0.
+
+    Accepts dict rows, positional tuple/list rows, or an ExecResult/ResultSet
+    exposing `.positional_rows` or `.rows`.
+    """
+    if not isinstance(rows, Sequence) and not isinstance(rows, Mapping):
+        rows = _result_rows(rows)
     if len(rows) != 1:
         return False
-    cells = list(rows[0].values())
+    cells = _row_cells(rows[0])
     if len(cells) != 1:
         return False
     return _is_trivial_cell(cells[0])
@@ -1890,12 +1924,13 @@ def gate_one(
         defects.append(TRUNCATED)
         notes.append("hit the executor row cap")
 
-    if not res.rows:
+    res_rows = _result_rows(res)
+    if not res_rows:
         defects.append(ZERO_ROWS)
         notes.append("returns no rows")
-    elif _is_degenerate(res.rows):
+    elif _is_degenerate(res_rows):
         defects.append(DEGENERATE)
-        notes.append("single trivial cell (NULL/0) — likely an empty aggregate")
+        notes.append("single trivial cell (NULL/0): likely an empty aggregate")
 
     text_columns = _text_aggregates(gold_sql, executor)
     if text_columns:
@@ -1905,7 +1940,7 @@ def gate_one(
 
     if check_stability:
         second = executor.execute(gold_sql)
-        if second.ok and compare(res.rows, second.rows, gold_sql) in _UNSTABLE_VERDICTS:
+        if second.ok and compare(res, second, gold_sql) in _UNSTABLE_VERDICTS:
             defects.append(UNSTABLE)
             notes.append("two runs returned different rows")
 

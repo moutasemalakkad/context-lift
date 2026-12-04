@@ -148,6 +148,17 @@ every verb, all {total} of them:   contextlift --help-all
 """
 
 
+def _cli_version() -> str:
+    """Return the installed package version, falling back to context_lift.__version__."""
+    from importlib.metadata import PackageNotFoundError, version as pkg_version
+    from .. import __version__ as fallback_version
+
+    try:
+        return pkg_version("contextlift")
+    except PackageNotFoundError:
+        return fallback_version
+
+
 def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="contextlift",
@@ -156,6 +167,11 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         "by `contextlift next`.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument(
+        "-V", "--version",
+        action="version",
+        version=f"%(prog)s {_cli_version()}",
+        help="print the contextlift version and exit")
     parser.add_argument(
         "--help-all", action="store_true",
         help="every verb, not just the eight that complete one measurement")
@@ -1250,7 +1266,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                          help="the region the catalog entries live in, which "
                               "is the dataset's region, not the chat API's "
                               "(default us)")
-    round_p.add_argument("--model", default="LATEST_GA_MODEL")
+    round_p.add_argument(
+        "--model", default=None,
+        help="model alias (defaults to LATEST_GA_MODEL for ca-api, or "
+             "gemini-2.5-flash for --backend gemini)")
     round_p.add_argument("--tables", nargs="+", default=None)
     round_p.add_argument("--k", type=int, default=1,
                          help="repeats per question per arm; the repeat check "
@@ -1795,12 +1814,14 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         "--db", default=None,
         help=DB_HELP + " Not needed when both arms are given as saved reports.")
     attribute_p.add_argument(
-        "--without-context", required=True, nargs="+", action="extend",
+        "--without-context", "--without", dest="without_context",
+        required=True, nargs="+", action="extend",
         help="baseline predictions CSV; list several or repeat the flag. Always "
              "needed: a saved report keeps the verdict, not the SQL, and the SQL is "
              "what a rule is credited against. Reading it costs nothing.")
     attribute_p.add_argument(
-        "--with-context", required=True, nargs="+", action="extend",
+        "--with-context", "--with", dest="with_context",
+        required=True, nargs="+", action="extend",
         help="predictions CSV with the context added; list several or repeat the flag")
     attribute_p.add_argument(
         "--without-report", nargs="+", action="extend",
@@ -1904,6 +1925,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                             help="JSON file counting how many times reserved questions were read")
     generate_p.add_argument("--force", action="store_true",
                             help="override a second holdout read guard; recorded in the manifest")
+    generate_p.add_argument(
+        "--checkpoint", default=None, metavar="FILE",
+        help="append each generated prediction to a JSONL checkpoint file and skip "
+             "already-completed question ids on resume")
     generate_p.set_defaults(func=_cmd_generate)
 
     curate_p = sub.add_parser(

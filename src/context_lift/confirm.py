@@ -359,14 +359,47 @@ def confirm_paid(
             approval="yes",
         )
 
+    no_budget_warning = ""
+    if budget is None:
+        if estimated_usd is not None:
+            no_budget_warning = (
+                f"WARNING: no --budget ceiling is set (estimated cost: "
+                f"${estimated_usd:.4f}). Spend will not stop automatically; "
+                "pass --budget USD to cap it."
+            )
+        else:
+            no_budget_warning = (
+                "WARNING: no --budget ceiling is set. Spend will not stop "
+                "automatically; pass --budget USD to cap it."
+            )
+
     if out is not None:
         print(cost_line, file=out)
+        if no_budget_warning:
+            print(no_budget_warning, file=out)
     ask_fn = ask_tty if ask is None else ask
-    typed = ask_fn(f"type {RUN_WORD} to start, or Enter to stop: ")
+    if budget is None:
+        prompt = (
+            f"{no_budget_warning}\n"
+            f"type {RUN_WORD} to start without a budget cap, or Enter to stop: "
+        )
+    elif estimated_usd is not None:
+        prompt = (
+            f"estimated cost: ${estimated_usd:.4f} (budget cap: ${budget:.2f}). "
+            f"type {RUN_WORD} to start, or Enter to stop: "
+        )
+    else:
+        prompt = f"type {RUN_WORD} to start, or Enter to stop: "
+    typed = ask_fn(prompt)
     if typed == RUN_WORD:
+        reason = (
+            f"{RUN_WORD} typed at the terminal (no --budget ceiling set)"
+            if budget is None
+            else f"{RUN_WORD} typed at the terminal"
+        )
         return Decision(
             True,
-            f"{RUN_WORD} typed at the terminal",
+            reason,
             budget=budget,
             argv=argv,
             approval="tty",

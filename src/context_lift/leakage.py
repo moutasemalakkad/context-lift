@@ -28,6 +28,7 @@ import os
 import pathlib
 import re
 from dataclasses import dataclass
+from typing import Any
 
 # Literals and whitespace differ between a stored query and a pasted one, so
 # they are masked before comparison.
@@ -315,7 +316,14 @@ def _format_tokens(tokens: list[_Tok]) -> str:
 
 
 def _collapse_in_lists(tokens: list[_Tok]) -> list[_Tok]:
-    """Collapse `IN ('?', '?', ...)` and `IN (?, ?, ...)` to `IN (?)`."""
+    """Normalize literal `IN (...)` / `NOT IN (...)` lists to scalar equality.
+
+    Single-value `col IN ('X')` matches `col = 'X'` and `col NOT IN ('X')`
+    matches `col <> 'X'`. Multi-value literal lists collapse to the same
+    canonical equality placeholder so `IN ('A')`, `IN ('A', 'B')`, and
+    `= 'A'` are transitive template twins while `IN (SELECT ...)` subqueries
+    stay untouched.
+    """
     out: list[_Tok] = []
     i = 0
     n = len(tokens)
@@ -331,12 +339,18 @@ def _collapse_in_lists(tokens: list[_Tok]) -> list[_Tok]:
                 t.kind in ("STR", "NUM") or t == _Tok("OP", ",")
                 for t in inner
             ):
-                placeholder = _Tok("STR", "'?'") if any(
-                    t.kind == "STR" for t in inner
-                ) else _Tok("NUM", "?")
-                out.extend([tokens[i], _Tok("OP", "("), placeholder, _Tok("OP", ")")])
-                i = close + 1
-                continue
+                literals = [t for t in inner if t.kind in ("STR", "NUM")]
+                if literals:
+                    placeholder = _Tok("STR", "'?'") if any(
+                        t.kind == "STR" for t in literals
+                    ) else _Tok("NUM", "?")
+                    if out and out[-1] == _Tok("WORD", "not"):
+                        out.pop()
+                        out.extend([_Tok("OP", "<>"), placeholder])
+                    else:
+                        out.extend([_Tok("OP", "="), placeholder])
+                    i = close + 1
+                    continue
         out.append(tokens[i])
         i += 1
     return out
@@ -432,9 +446,52 @@ def _split_top_level_and(tokens: list[_Tok]) -> list[list[_Tok]] | None:
     return parts
 
 
+def _collapse_same_col_or_eq(tokens: list[_Tok]) -> list[_Tok] | None:
+    """Fold `col = '?' OR col = '?' ...` into canonical `'?' = col`."""
+    parts = _split_top_level(tokens, _Tok("WORD", "or"))
+    if len(parts) < 2:
+        return None
+    canonical_key: str | None = None
+    canonical_toks: list[_Tok] | None = None
+    for part in parts:
+        if not part:
+            return None
+        cp = _canonicalize_predicate(part)
+        # Expect a simple equality comparison against a masked literal.
+        depth = 0
+        eq_indices: list[int] = []
+        for idx, tok in enumerate(cp):
+            if tok == _Tok("OP", "("):
+                depth += 1
+            elif tok == _Tok("OP", ")"):
+                depth = max(0, depth - 1)
+            elif depth == 0 and tok == _Tok("OP", "="):
+                eq_indices.append(idx)
+            elif depth == 0 and tok.kind == "WORD" and tok.val in ("and", "or", "case", "between"):
+                return None
+        if len(eq_indices) != 1:
+            return None
+        ci = eq_indices[0]
+        lhs, rhs = cp[:ci], cp[ci + 1:]
+        has_literal_side = (
+            (len(lhs) == 1 and lhs[0].kind in ("STR", "NUM") and bool(rhs))
+            or (len(rhs) == 1 and rhs[0].kind in ("STR", "NUM") and bool(lhs))
+        )
+        if not has_literal_side:
+            return None
+        rendered = _format_tokens(cp)
+        if canonical_key is None:
+            canonical_key = rendered
+            canonical_toks = cp
+        elif rendered != canonical_key:
+            return None
+    return canonical_toks
+
+
 def _canonicalize_predicate(tokens: list[_Tok]) -> list[_Tok]:
-    """Canonicalize a single predicate: unwrap outer parens, normalize
-    symmetric `=` / `<>`, and orient `>` / `>=` as `<` / `<=`."""
+    """Canonicalize a single predicate: unwrap outer parens, fold same-column
+    OR equality chains, normalize symmetric `=` / `<>`, and orient `>` / `>=`
+    as `<` / `<=`."""
     toks = list(tokens)
     while (
         len(toks) >= 2
@@ -443,14 +500,26 @@ def _canonicalize_predicate(tokens: list[_Tok]) -> list[_Tok]:
     ):
         toks = toks[1:-1]
 
+    # Fold `col = 'A' OR col = 'B'` so it matches `col IN ('A', 'B')` / `col = 'A'`.
+    if toks and any(t == _Tok("WORD", "or") for t in toks):
+        folded = _collapse_same_col_or_eq(toks)
+        if folded is not None:
+            return folded
+
     # Recursively normalize nested AND inside parens if present.
     if toks and any(t == _Tok("WORD", "and") for t in toks):
         sub_parts = _split_top_level_and(toks)
         if sub_parts and len(sub_parts) > 1:
             norm_parts = [_canonicalize_predicate(p) for p in sub_parts if p]
-            norm_parts.sort(key=_format_tokens)
+            deduped: list[list[_Tok]] = []
+            seen_keys: set[str] = set()
+            for part in sorted(norm_parts, key=_format_tokens):
+                key = _format_tokens(part)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    deduped.append(part)
             rebuilt: list[_Tok] = []
-            for idx, part in enumerate(norm_parts):
+            for idx, part in enumerate(deduped):
                 if idx > 0:
                     rebuilt.append(_Tok("WORD", "and"))
                 rebuilt.extend(part)
@@ -486,16 +555,23 @@ def _canonicalize_predicate(tokens: list[_Tok]) -> list[_Tok]:
 
 
 def _normalize_boolean_expr(tokens: list[_Tok]) -> list[_Tok]:
-    """Sort commutative top-level AND predicates and canonicalize comparisons."""
+    """Sort and deduplicate commutative top-level AND predicates and canonicalize comparisons."""
     parts = _split_top_level_and(tokens)
     if parts is None:
-        return tokens
+        folded = _collapse_same_col_or_eq(tokens)
+        return folded if folded is not None else tokens
     norm_parts = [_canonicalize_predicate(p) for p in parts if p]
     if len(norm_parts) <= 1:
         return norm_parts[0] if norm_parts else tokens
-    norm_parts.sort(key=_format_tokens)
+    deduped: list[list[_Tok]] = []
+    seen_keys: set[str] = set()
+    for part in sorted(norm_parts, key=_format_tokens):
+        key = _format_tokens(part)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(part)
     out: list[_Tok] = []
-    for idx, part in enumerate(norm_parts):
+    for idx, part in enumerate(deduped):
         if idx > 0:
             out.append(_Tok("WORD", "and"))
         out.extend(part)
@@ -520,6 +596,630 @@ def _replace_word_map(tokens: list[_Tok], mapping: dict[str, str],
             out.append(_Tok("WORD", mapping[tok.val]))
         else:
             out.append(tok)
+    return out
+
+
+_AGGREGATE_OR_WINDOW_FUNCS = frozenset({
+    "sum", "avg", "count", "countif", "min", "max", "median", "stddev",
+    "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp",
+    "array_agg", "string_agg", "group_concat", "listagg",
+    "approx_count_distinct", "percentile_cont", "percentile_disc",
+    "any_value", "bit_and", "bit_or", "bool_and", "bool_or", "corr",
+    "covar_pop", "covar_samp", "row_number", "rank", "dense_rank",
+    "ntile", "lag", "lead", "first_value", "last_value", "nth_value",
+})
+
+_BINARY_PRECEDENCE_OPS = frozenset({"+", "-", "*", "/", "||"})
+
+
+def _has_agg_or_window(tokens: list[_Tok]) -> bool:
+    """True when `tokens` invokes an aggregate/window function or `OVER`."""
+    n = len(tokens)
+    for idx, tok in enumerate(tokens):
+        if tok == _Tok("WORD", "over"):
+            return True
+        if (
+            tok.kind == "WORD"
+            and tok.val in _AGGREGATE_OR_WINDOW_FUNCS
+            and idx + 1 < n
+            and tokens[idx + 1] == _Tok("OP", "(")
+        ):
+            return True
+    return False
+
+
+def _parse_simple_select(tokens: list[_Tok]) -> dict[str, list[_Tok]] | None:
+    """Split a top-level SELECT without set ops / QUALIFY / WINDOW into clauses."""
+    if not tokens or tokens[0] != _Tok("WORD", "select"):
+        return None
+    clauses: dict[str, list[_Tok]] = {
+        "distinct": [],
+        "select": [],
+        "from": [],
+        "where": [],
+        "group": [],
+        "having": [],
+        "order": [],
+        "limit": [],
+        "offset": [],
+    }
+    i = 1
+    n = len(tokens)
+    if i < n and tokens[i] in (_Tok("WORD", "distinct"), _Tok("WORD", "all")):
+        clauses["distinct"] = [tokens[i]]
+        i += 1
+    current = "select"
+    depth = 0
+    while i < n:
+        tok = tokens[i]
+        if tok == _Tok("OP", "("):
+            depth += 1
+            clauses[current].append(tok)
+            i += 1
+            continue
+        if tok == _Tok("OP", ")"):
+            depth = max(0, depth - 1)
+            clauses[current].append(tok)
+            i += 1
+            continue
+        if depth == 0 and tok.kind == "WORD":
+            if tok.val in ("union", "intersect", "except", "qualify", "window", "fetch"):
+                return None
+            if tok.val == "from":
+                if clauses["from"]:
+                    return None
+                current = "from"
+                i += 1
+                continue
+            if tok.val == "where":
+                if clauses["where"]:
+                    return None
+                current = "where"
+                i += 1
+                continue
+            if tok.val == "group" and i + 1 < n and tokens[i + 1] == _Tok("WORD", "by"):
+                if clauses["group"]:
+                    return None
+                current = "group"
+                i += 2
+                continue
+            if tok.val == "having":
+                if clauses["having"]:
+                    return None
+                current = "having"
+                i += 1
+                continue
+            if tok.val == "order" and i + 1 < n and tokens[i + 1] == _Tok("WORD", "by"):
+                if clauses["order"]:
+                    return None
+                current = "order"
+                i += 2
+                continue
+            if tok.val == "limit":
+                if clauses["limit"]:
+                    return None
+                current = "limit"
+                i += 1
+                continue
+            if tok.val == "offset":
+                if clauses["offset"]:
+                    return None
+                current = "offset"
+                i += 1
+                continue
+        clauses[current].append(tok)
+        i += 1
+    if not clauses["select"] or not clauses["from"]:
+        return None
+    return clauses
+
+
+def _split_projection_alias(item: list[_Tok]) -> tuple[list[_Tok], str | None]:
+    """Return `(expr_tokens, alias_name_or_none)` for one SELECT list item."""
+    if (
+        len(item) >= 3
+        and item[-2] == _Tok("WORD", "as")
+        and item[-1].kind == "WORD"
+    ):
+        return item[:-2], item[-1].val
+    if (
+        len(item) >= 2
+        and item[-1].kind == "WORD"
+        and item[-1].val not in _SQL_CLAUSE_KEYWORDS
+        and (
+            item[-2] == _Tok("OP", ")")
+            or (
+                item[-2].kind == "WORD"
+                and item[-2].val not in _SQL_CLAUSE_KEYWORDS
+            )
+        )
+    ):
+        return item[:-1], item[-1].val
+    return list(item), None
+
+
+def _is_simple_column_ref(tokens: list[_Tok]) -> bool:
+    """True for `col` or `a.b.col` (no operators or calls)."""
+    if not tokens:
+        return False
+    if len(tokens) % 2 == 0:
+        return False
+    for idx, tok in enumerate(tokens):
+        if idx % 2 == 0:
+            if tok.kind != "WORD" or tok.val in _SQL_CLAUSE_KEYWORDS:
+                return False
+        else:
+            if tok != _Tok("OP", "."):
+                return False
+    return True
+
+
+def _extract_projection_map(
+    select_tokens: list[_Tok],
+    explicit_col_names: list[str] | None = None,
+) -> tuple[bool, dict[str, list[_Tok]], list[tuple[str | None, list[_Tok]]]]:
+    """Map each output column name of a SELECT list to its expression tokens."""
+    items = _split_top_level(select_tokens, _Tok("OP", ","))
+    if (
+        len(items) == 1
+        and items[0]
+        and (
+            items[0] == [_Tok("OP", "*")]
+            or (len(items[0]) >= 2 and items[0][-1] == _Tok("OP", "*") and items[0][-2] == _Tok("OP", "."))
+        )
+    ):
+        return True, {}, [(None, items[0])]
+    col_map: dict[str, list[_Tok]] = {}
+    ordered: list[tuple[str | None, list[_Tok]]] = []
+    for idx, item in enumerate(items):
+        if not item:
+            continue
+        expr, explicit_alias = _split_projection_alias(item)
+        out_name = explicit_alias
+        if out_name is None and _is_simple_column_ref(expr):
+            out_name = expr[-1].val
+        if explicit_col_names and idx < len(explicit_col_names):
+            out_name = explicit_col_names[idx]
+        if out_name:
+            col_map[out_name] = expr
+        ordered.append((out_name, expr))
+    return False, col_map, ordered
+
+
+def _parse_single_from_source(
+    from_tokens: list[_Tok],
+) -> tuple[str, Any, str | None] | None:
+    """Parse a single non-joined FROM item: bare table or parenthesized subquery."""
+    if not from_tokens:
+        return None
+    n = len(from_tokens)
+    if from_tokens[0] == _Tok("OP", "("):
+        close = _find_matching_paren(from_tokens, 0)
+        inner = from_tokens[1:close]
+        rest = from_tokens[close + 1:]
+        alias: str | None = None
+        if not rest:
+            alias = None
+        elif len(rest) == 1 and rest[0].kind == "WORD" and rest[0].val not in _SQL_CLAUSE_KEYWORDS:
+            alias = rest[0].val
+        elif (
+            len(rest) == 2
+            and rest[0] == _Tok("WORD", "as")
+            and rest[1].kind == "WORD"
+            and rest[1].val not in _SQL_CLAUSE_KEYWORDS
+        ):
+            alias = rest[1].val
+        else:
+            return None
+        return ("subquery", inner, alias)
+
+    if from_tokens[0].kind != "WORD" or from_tokens[0].val in _SQL_CLAUSE_KEYWORDS:
+        return None
+    # Consume optional dotted table reference.
+    j = 1
+    leaf = from_tokens[0].val
+    while j + 1 < n and from_tokens[j] == _Tok("OP", ".") and from_tokens[j + 1].kind == "WORD":
+        leaf = from_tokens[j + 1].val
+        j += 2
+    rest = from_tokens[j:]
+    alias = None
+    if not rest:
+        alias = None
+    elif len(rest) == 1 and rest[0].kind == "WORD" and rest[0].val not in _SQL_CLAUSE_KEYWORDS:
+        alias = rest[0].val
+    elif (
+        len(rest) == 2
+        and rest[0] == _Tok("WORD", "as")
+        and rest[1].kind == "WORD"
+        and rest[1].val not in _SQL_CLAUSE_KEYWORDS
+    ):
+        alias = rest[1].val
+    else:
+        return None
+    return ("table", leaf, alias)
+
+
+def _needs_parens_for_subst(expr: list[_Tok]) -> bool:
+    """True when substituting `expr` into a larger expression needs parentheses."""
+    if len(expr) <= 1:
+        return False
+    depth = 0
+    for tok in expr:
+        if tok == _Tok("OP", "("):
+            depth += 1
+        elif tok == _Tok("OP", ")"):
+            depth = max(0, depth - 1)
+        elif depth == 0 and (
+            (tok.kind == "OP" and tok.val in _BINARY_PRECEDENCE_OPS)
+            or (tok.kind == "WORD" and tok.val in ("and", "or", "case"))
+        ):
+            return True
+    return False
+
+
+def _substitute_source_refs(
+    tokens: list[_Tok],
+    source_names: set[str],
+    col_map: dict[str, list[_Tok]],
+    is_star: bool,
+    *,
+    outer_aliases: set[str] | None = None,
+) -> list[_Tok] | None:
+    """Substitute CTE/subquery column references in a clause token slice."""
+    skip_aliases = outer_aliases or set()
+    out: list[_Tok] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        # Never rewrite column names inside an independent nested subquery.
+        if (
+            tok == _Tok("OP", "(")
+            and i + 1 < n
+            and tokens[i + 1] in (_Tok("WORD", "select"), _Tok("WORD", "with"))
+        ):
+            close = _find_matching_paren(tokens, i)
+            out.extend(tokens[i:close + 1])
+            i = close + 1
+            continue
+        # Qualified reference `<src>.<col>`
+        if (
+            i + 2 < n
+            and tok.kind == "WORD"
+            and tok.val in source_names
+            and tokens[i + 1] == _Tok("OP", ".")
+            and (tokens[i + 2].kind == "WORD" or tokens[i + 2] == _Tok("OP", "*"))
+            and not (out and out[-1] == _Tok("OP", "."))
+        ):
+            col_tok = tokens[i + 2]
+            if col_tok == _Tok("OP", "*"):
+                return None
+            if col_tok.val in col_map:
+                rep = col_map[col_tok.val]
+                if _needs_parens_for_subst(rep) and (
+                    (out and out[-1].kind == "OP" and out[-1].val in _BINARY_PRECEDENCE_OPS)
+                    or (i + 3 < n and tokens[i + 3].kind == "OP" and tokens[i + 3].val in _BINARY_PRECEDENCE_OPS)
+                ):
+                    out.extend([_Tok("OP", "("), *rep, _Tok("OP", ")")])
+                else:
+                    out.extend(rep)
+                i += 3
+                continue
+            if is_star:
+                out.append(col_tok)
+                i += 3
+                continue
+            return None
+
+        # Bare column reference matching an inner output column
+        prev_is_dot_or_as = bool(out) and out[-1] in (_Tok("OP", "."), _Tok("WORD", "as"))
+        next_is_paren = i + 1 < n and tokens[i + 1] == _Tok("OP", "(")
+        if (
+            tok.kind == "WORD"
+            and tok.val in col_map
+            and tok.val not in skip_aliases
+            and tok.val not in _SQL_CLAUSE_KEYWORDS
+            and not prev_is_dot_or_as
+            and not next_is_paren
+        ):
+            rep = col_map[tok.val]
+            if _needs_parens_for_subst(rep) and (
+                (out and out[-1].kind == "OP" and out[-1].val in _BINARY_PRECEDENCE_OPS)
+                or (i + 1 < n and tokens[i + 1].kind == "OP" and tokens[i + 1].val in _BINARY_PRECEDENCE_OPS)
+            ):
+                out.extend([_Tok("OP", "("), *rep, _Tok("OP", ")")])
+            else:
+                out.extend(rep)
+            i += 1
+            continue
+
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _rebuild_select_clauses(clauses: dict[str, list[_Tok]]) -> list[_Tok]:
+    rebuilt: list[_Tok] = [_Tok("WORD", "select")]
+    rebuilt.extend(clauses["distinct"])
+    rebuilt.extend(clauses["select"])
+    rebuilt.append(_Tok("WORD", "from"))
+    rebuilt.extend(clauses["from"])
+    if clauses["where"]:
+        rebuilt.append(_Tok("WORD", "where"))
+        rebuilt.extend(clauses["where"])
+    if clauses["group"]:
+        rebuilt.extend([_Tok("WORD", "group"), _Tok("WORD", "by")])
+        rebuilt.extend(clauses["group"])
+    if clauses["having"]:
+        rebuilt.append(_Tok("WORD", "having"))
+        rebuilt.extend(clauses["having"])
+    if clauses["order"]:
+        rebuilt.extend([_Tok("WORD", "order"), _Tok("WORD", "by")])
+        rebuilt.extend(clauses["order"])
+    if clauses["limit"]:
+        rebuilt.append(_Tok("WORD", "limit"))
+        rebuilt.extend(clauses["limit"])
+    if clauses["offset"]:
+        rebuilt.append(_Tok("WORD", "offset"))
+        rebuilt.extend(clauses["offset"])
+    return rebuilt
+
+
+def _table_referenced_elsewhere(tokens: list[_Tok], table_name: str) -> bool:
+    """True if `table_name` is referenced in any nested FROM/JOIN subquery."""
+    depth = 0
+    for idx, tok in enumerate(tokens):
+        if tok == _Tok("OP", "("):
+            depth += 1
+        elif tok == _Tok("OP", ")"):
+            depth = max(0, depth - 1)
+        elif (
+            depth > 0
+            and tok == _Tok("WORD", table_name)
+            and idx > 0
+            and tokens[idx - 1] in (_Tok("WORD", "from"), _Tok("WORD", "join"), _Tok("OP", ","))
+        ):
+            return True
+    return False
+
+
+def _flatten_single_source_select(
+    inner_tokens: list[_Tok],
+    outer_tokens: list[_Tok],
+    *,
+    source_name: str | None = None,
+    explicit_col_names: list[str] | None = None,
+) -> list[_Tok] | None:
+    """Flatten a semantics-preserving single-use CTE or derived-table wrapper.
+
+    Handles two exact cases:
+    - Pass-through / sort / limit wrapper: outer reads only from inner with no
+      WHERE / GROUP BY / HAVING / aggregates / windows and projects `*` or
+      inner's output columns (optionally re-aliased or ordered/limited).
+    - Simple filter / projection / join CTE: inner has no DISTINCT, GROUP BY,
+      HAVING, ORDER BY, LIMIT, OFFSET, aggregates, or windows, so inner's FROM
+      and WHERE merge cleanly into outer.
+    """
+    outer = _parse_simple_select(outer_tokens)
+    inner = _parse_simple_select(inner_tokens)
+    if outer is None or inner is None:
+        return None
+
+    from_src = _parse_single_from_source(outer["from"])
+    if from_src is None:
+        return None
+
+    src_kind, src_val, src_alias = from_src
+    source_names: set[str] = set()
+    if source_name is not None:
+        if src_kind != "table" or src_val != source_name:
+            return None
+        if _table_referenced_elsewhere(outer_tokens, source_name):
+            return None
+        source_names.add(source_name)
+    else:
+        if src_kind != "subquery":
+            return None
+    if src_alias:
+        source_names.add(src_alias)
+
+    inner_is_star, inner_col_map, inner_ordered = _extract_projection_map(
+        inner["select"], explicit_col_names
+    )
+    outer_is_star, _outer_col_map, outer_ordered = _extract_projection_map(outer["select"])
+
+    # Collect outer SELECT aliases so ORDER BY / GROUP BY / HAVING keep outer aliases intact.
+    outer_select_items = _split_top_level(outer["select"], _Tok("OP", ","))
+    outer_aliases: set[str] = set()
+    for item in outer_select_items:
+        _, al = _split_projection_alias(item)
+        if al:
+            outer_aliases.add(al)
+
+    def _rewrite_outer_select() -> list[_Tok] | None:
+        if outer_is_star:
+            return list(inner["select"])
+        rebuilt_sel: list[_Tok] = []
+        for idx, item in enumerate(outer_select_items):
+            if idx > 0:
+                rebuilt_sel.append(_Tok("OP", ","))
+            expr, al = _split_projection_alias(item)
+            sub_expr = _substitute_source_refs(
+                expr, source_names, inner_col_map, inner_is_star
+            )
+            if sub_expr is None:
+                return None
+            rebuilt_sel.extend(sub_expr)
+            if al:
+                rebuilt_sel.extend([_Tok("WORD", "as"), _Tok("WORD", al)])
+        return rebuilt_sel
+
+    # Subcase A: outer is a pure pass-through / re-projection / sort / limit wrapper.
+    outer_is_passthrough = (
+        not outer["where"]
+        and not outer["group"]
+        and not outer["having"]
+        and not _has_agg_or_window(outer["select"])
+        and (not outer["distinct"] or outer["distinct"] == inner["distinct"])
+    )
+    if outer_is_passthrough:
+        # Check every outer projection item is `*` or a direct reference to an inner column.
+        outer_refs_only_inner_cols = outer_is_star or all(
+            _is_simple_column_ref(expr)
+            and (
+                (len(expr) == 1 and (expr[0].val in inner_col_map or inner_is_star))
+                or (
+                    len(expr) == 3
+                    and expr[0].val in source_names
+                    and (expr[2].val in inner_col_map or inner_is_star)
+                )
+            )
+            for _, expr in outer_ordered
+        )
+        # If inner uses DISTINCT, narrowing the projected columns changes distinctness.
+        distinct_safe = (
+            not inner["distinct"]
+            or outer_is_star
+            or len(outer_ordered) == len(inner_ordered)
+        )
+        # Do not reorder or re-limit on top of an already-limited inner query.
+        limit_safe = not (inner["limit"] or inner["offset"]) or not (
+            outer["order"] or outer["limit"] or outer["offset"]
+        )
+        if outer_refs_only_inner_cols and distinct_safe and limit_safe:
+            new_sel = _rewrite_outer_select()
+            if new_sel is None:
+                return None
+            new_order = list(inner["order"])
+            if outer["order"]:
+                sub_order = _substitute_source_refs(
+                    outer["order"],
+                    source_names,
+                    inner_col_map,
+                    inner_is_star,
+                    outer_aliases=outer_aliases,
+                )
+                if sub_order is None:
+                    return None
+                new_order = sub_order
+            merged = {
+                "distinct": list(inner["distinct"]),
+                "select": new_sel,
+                "from": list(inner["from"]),
+                "where": list(inner["where"]),
+                "group": list(inner["group"]),
+                "having": list(inner["having"]),
+                "order": new_order,
+                "limit": list(outer["limit"]) if outer["limit"] else list(inner["limit"]),
+                "offset": list(outer["offset"]) if outer["offset"] else list(inner["offset"]),
+            }
+            return _rebuild_select_clauses(merged)
+
+    # Subcase B: inner is a simple non-aggregated filter / projection / join CTE.
+    inner_is_simple_filter = (
+        not inner["distinct"]
+        and not inner["group"]
+        and not inner["having"]
+        and not inner["order"]
+        and not inner["limit"]
+        and not inner["offset"]
+        and not _has_agg_or_window(inner["select"])
+    )
+    if inner_is_simple_filter:
+        new_sel = _rewrite_outer_select()
+        if new_sel is None:
+            return None
+        new_where: list[_Tok] = []
+        if outer["where"]:
+            sub_where = _substitute_source_refs(
+                outer["where"], source_names, inner_col_map, inner_is_star
+            )
+            if sub_where is None:
+                return None
+            if inner["where"]:
+                new_where = [
+                    _Tok("OP", "("), *inner["where"], _Tok("OP", ")"),
+                    _Tok("WORD", "and"),
+                    _Tok("OP", "("), *sub_where, _Tok("OP", ")"),
+                ]
+            else:
+                new_where = sub_where
+        else:
+            new_where = list(inner["where"])
+
+        new_group = []
+        if outer["group"]:
+            sub_group = _substitute_source_refs(
+                outer["group"],
+                source_names,
+                inner_col_map,
+                inner_is_star,
+                outer_aliases=outer_aliases,
+            )
+            if sub_group is None:
+                return None
+            new_group = sub_group
+
+        new_having = []
+        if outer["having"]:
+            sub_having = _substitute_source_refs(
+                outer["having"],
+                source_names,
+                inner_col_map,
+                inner_is_star,
+                outer_aliases=outer_aliases,
+            )
+            if sub_having is None:
+                return None
+            new_having = sub_having
+
+        new_order = []
+        if outer["order"]:
+            sub_order = _substitute_source_refs(
+                outer["order"],
+                source_names,
+                inner_col_map,
+                inner_is_star,
+                outer_aliases=outer_aliases,
+            )
+            if sub_order is None:
+                return None
+            new_order = sub_order
+
+        merged = {
+            "distinct": list(outer["distinct"]),
+            "select": new_sel,
+            "from": list(inner["from"]),
+            "where": new_where,
+            "group": new_group,
+            "having": new_having,
+            "order": new_order,
+            "limit": list(outer["limit"]),
+            "offset": list(outer["offset"]),
+        }
+        return _rebuild_select_clauses(merged)
+
+    return None
+
+
+def _strip_redundant_asc(order_tokens: list[_Tok]) -> list[_Tok]:
+    """Drop default `ASC` modifiers from ORDER BY items (`ORDER BY x ASC` -> `ORDER BY x`)."""
+    items = _split_top_level(order_tokens, _Tok("OP", ","))
+    out: list[_Tok] = []
+    for idx, item in enumerate(items):
+        if idx > 0:
+            out.append(_Tok("OP", ","))
+        cleaned = list(item)
+        if (
+            len(cleaned) >= 4
+            and cleaned[-3] == _Tok("WORD", "asc")
+            and cleaned[-2] == _Tok("WORD", "nulls")
+            and cleaned[-1] in (_Tok("WORD", "first"), _Tok("WORD", "last"))
+        ):
+            cleaned = cleaned[:-3] + cleaned[-2:]
+        elif len(cleaned) >= 2 and cleaned[-1] == _Tok("WORD", "asc"):
+            cleaned = cleaned[:-1]
+        out.extend(cleaned)
     return out
 
 
@@ -559,18 +1259,18 @@ def _normalize_select_tokens(
             right = _normalize_select_tokens(toks[op_end:])
             return _finish(left + toks[idx:op_end] + right, left_slots)
 
-    # 1. Normalize CTEs: `WITH [RECURSIVE] name AS ( ... ), ... <main>`
+    # 1. Parse and flatten simple single-use CTE wrappers, then canonicalize any remaining CTEs.
     cte_prefix: list[_Tok] = []
     cte_map: dict[str, str] = {}
     cte_col_slots: dict[str, dict[str, str]] = {}
     i = 0
     if toks and toks[0] == _Tok("WORD", "with"):
-        cte_prefix.append(toks[0])
+        is_recursive = False
         i = 1
         if i < len(toks) and toks[i] == _Tok("WORD", "recursive"):
-            cte_prefix.append(toks[i])
+            is_recursive = True
             i += 1
-        cte_index = 0
+        parsed_ctes: list[tuple[str, list[str] | None, list[_Tok], list[_Tok]]] = []
         while i < len(toks):
             if toks[i].kind != "WORD":
                 break
@@ -578,9 +1278,13 @@ def _normalize_select_tokens(
             j = i + 1
             # Optional column list: WITH cte(a, b) AS (...)
             col_list: list[_Tok] = []
+            col_names: list[str] | None = None
             if j < len(toks) and toks[j] == _Tok("OP", "("):
                 col_end = _find_matching_paren(toks, j)
                 col_list = toks[j:col_end + 1]
+                col_names = [
+                    t.val for t in toks[j + 1:col_end] if t.kind == "WORD"
+                ] or None
                 j = col_end + 1
             if j >= len(toks) or toks[j] != _Tok("WORD", "as"):
                 break
@@ -591,29 +1295,66 @@ def _normalize_select_tokens(
             if j >= len(toks) or toks[j] != _Tok("OP", "("):
                 break
             close = _find_matching_paren(toks, j)
-            cte_index += 1
-            canon_name = f"cte_{cte_index}"
-            body = _replace_word_map(toks[j + 1:close], cte_map)
-            norm_body, inner_slots = _normalize_select_tokens(body, return_aliases=True)
-            cte_map[orig_name] = canon_name
-            if inner_slots:
-                cte_col_slots[canon_name] = inner_slots
-            if cte_index > 1:
-                cte_prefix.append(_Tok("OP", ","))
-            cte_prefix.append(_Tok("WORD", canon_name))
-            cte_prefix.extend(col_list)
-            cte_prefix.extend([_Tok("WORD", "as"), _Tok("OP", "(")])
-            cte_prefix.extend(norm_body)
-            cte_prefix.append(_Tok("OP", ")"))
+            parsed_ctes.append((orig_name, col_names, col_list, toks[j + 1:close]))
             i = close + 1
             if i < len(toks) and toks[i] == _Tok("OP", ","):
                 i += 1
                 continue
             break
-        toks = _replace_word_map(toks[i:], cte_map)
+
+        main_toks = toks[i:]
+        if not is_recursive and parsed_ctes and main_toks and main_toks[0] == _Tok("WORD", "select"):
+            while parsed_ctes:
+                last_name, last_cols, _last_col_list, last_body = parsed_ctes[-1]
+                flattened = _flatten_single_source_select(
+                    last_body,
+                    main_toks,
+                    source_name=last_name,
+                    explicit_col_names=last_cols,
+                )
+                if flattened is None:
+                    break
+                parsed_ctes.pop()
+                main_toks = flattened
+
+        if parsed_ctes:
+            cte_prefix.append(_Tok("WORD", "with"))
+            if is_recursive:
+                cte_prefix.append(_Tok("WORD", "recursive"))
+            for cte_index, (orig_name, _col_names, col_list, raw_body) in enumerate(parsed_ctes, 1):
+                canon_name = f"cte_{cte_index}"
+                body = _replace_word_map(raw_body, cte_map)
+                norm_body, inner_slots = _normalize_select_tokens(body, return_aliases=True)
+                cte_map[orig_name] = canon_name
+                if inner_slots:
+                    cte_col_slots[canon_name] = inner_slots
+                if cte_index > 1:
+                    cte_prefix.append(_Tok("OP", ","))
+                cte_prefix.append(_Tok("WORD", canon_name))
+                cte_prefix.extend(col_list)
+                cte_prefix.extend([_Tok("WORD", "as"), _Tok("OP", "(")])
+                cte_prefix.extend(norm_body)
+                cte_prefix.append(_Tok("OP", ")"))
+        toks = _replace_word_map(main_toks, cte_map)
 
     if not toks or toks[0] != _Tok("WORD", "select"):
         return _finish(cte_prefix + toks)
+
+    # 1b. Flatten simple single-table derived-table wrappers `SELECT ... FROM (SELECT ...) sub`.
+    for _ in range(8):
+        parsed_outer = _parse_simple_select(toks)
+        if parsed_outer is None:
+            break
+        src = _parse_single_from_source(parsed_outer["from"])
+        if src is None or src[0] != "subquery":
+            break
+        inner_sub = src[1]
+        if not inner_sub or inner_sub[0] != _Tok("WORD", "select"):
+            break
+        flattened = _flatten_single_source_select(inner_sub, toks)
+        if flattened is None:
+            break
+        toks = flattened
 
     # 2. Recursively normalize parenthesized subqueries `(SELECT ...)` or `(WITH ...)`,
     # recording each derived subquery's output column alias slots by start token index.
@@ -962,6 +1703,8 @@ def _normalize_select_tokens(
             clause_body = toks[start:j]
             if select_aliases:
                 clause_body = _expand_select_aliases(clause_body, select_aliases)
+            if tok == _Tok("WORD", "order"):
+                clause_body = _strip_redundant_asc(clause_body)
             result.extend(clause_body)
             idx = j
             continue
@@ -1208,7 +1951,7 @@ def _extract_sql_candidates(text: str) -> list[str]:
 
     # 3. Inline SELECT/WITH snippets inside prose sentences.
     for match in _INLINE_SQL.finditer(text):
-        snippet = match.group(0).strip()
+        snippet = match.group(0).strip().rstrip(" .;")
         if snippet:
             candidates.append(snippet)
 

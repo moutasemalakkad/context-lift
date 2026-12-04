@@ -98,9 +98,10 @@ holdout: 6.4% to 19.0%, fixed 79 / broke 4, p < 0.0001.
 
 ## thelook, on BigQuery, 2026-09-03
 
-Moved here from `docs/QUICKSTART.md` when that file was deleted, so the numbers
-keep a home. Public data, `bigquery-public-data.thelook_ecommerce`, 18 curate
-questions, one model, one rules file as the only difference between the arms.
+Archived here from an earlier revision of [QUICKSTART.md](QUICKSTART.md) so the
+numbers keep a home alongside the later thelook runs. Public data,
+`bigquery-public-data.thelook_ecommerce`, 18 curate questions, one model, one
+rules file as the only difference between the arms.
 
 | | rate | interval |
 |---|---|---|

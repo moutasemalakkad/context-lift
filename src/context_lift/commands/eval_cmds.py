@@ -567,6 +567,36 @@ def _cmd_semantic(args: argparse.Namespace) -> int:
     return 0
 
 
+def _round_model_label(args: argparse.Namespace, runner=None) -> str:
+    """Resolve the recorded model label for a `round` invocation.
+
+    Avoids stamping Vertex CA API's `LATEST_GA_MODEL` alias onto offline CSV,
+    echo, DuckDB/SQLite, or custom command runner manifests when no `ca-api`
+    run took place and `--model` was not explicitly supplied.
+    """
+    if runner is not None:
+        raw_runner = getattr(runner, "name", None)
+    elif getattr(args, "predictions_control", None) or getattr(args, "predictions_treatment", None):
+        raw_runner = "csv"
+    else:
+        raw_runner = getattr(args, "backend", None) or getattr(args, "runner", None) or "ca-api"
+    runner_norm = str(raw_runner or "ca-api").strip().lower()
+
+    explicit_model = getattr(args, "model", None)
+    if explicit_model:
+        if runner_norm == "gemini" and explicit_model == "LATEST_GA_MODEL":
+            return "gemini-2.5-flash"
+        return str(explicit_model)
+
+    if runner_norm in ("ca-api", "ca_api"):
+        return "LATEST_GA_MODEL"
+    if runner_norm == "gemini":
+        return "gemini-2.5-flash"
+    if runner_norm in ("csv", "echo"):
+        return "custom / offline predictions"
+    return str(raw_runner or runner_norm)
+
+
 def _record_round_workspace_artifacts(
     ws: pathlib.Path,
     args: argparse.Namespace,
@@ -747,7 +777,7 @@ def _record_round_workspace_artifacts(
 
     runner_name = getattr(runner, "name", None) or getattr(args, "backend", None) or getattr(args, "runner", None) or "ca_api"
     runner_version = getattr(args, "runner_version", None)
-    model_name = getattr(args, "model", None) or "LATEST_GA_MODEL"
+    model_name = _round_model_label(args, runner)
     k_reps = max(1, int(getattr(args, "k", 1) or 1))
 
     report_map = {
@@ -964,6 +994,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
                   "production tables")
     else:
         mapping = {}
+    arm_model = _round_model_label(args)
     if args.served and args.spec:
         # Arm 1 against Arm 1s: the SAME content, delivered two ways. The
         # ordinary control is Arm 0d, which would measure the served bundle
@@ -979,15 +1010,15 @@ def _cmd_round(args: argparse.Namespace) -> int:
             from ..export import rename_tables as _rename
             direct = _rename(direct, room)
             print(f"  the direct arm is about {len(room)} evaluation view(s)")
-        control = build_arms(direct, args.tables, args.model)[1]
+        control = build_arms(direct, args.tables, arm_model)[1]
         control.label = "1 authored, delivered directly"
-        treatment = build_arms(spec, args.tables, args.model)[1]
+        treatment = build_arms(spec, args.tables, arm_model)[1]
         treatment.label = "1s served by the catalog"
         print("\n  measuring the catalog's own contribution: the same content "
               "in the structured fields, against the same content after a "
               "round trip through Knowledge Catalog")
     else:
-        control, treatment = build_arms(spec, args.tables, args.model)
+        control, treatment = build_arms(spec, args.tables, arm_model)
     if control.arm_id == treatment.arm_id:
         print("\nthe two arms are identical: there is nothing authored to measure")
         return 2
@@ -1465,7 +1496,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 "resolution": result.verdict.resolution,
                 "questions_needed": result.verdict.questions_needed,
                 "target_pp": args.target,
-                "model_alias": args.model,
+                "model_alias": _round_model_label(args, runner),
                 "arm_control_hash": result.control_arm_id,
                 "arm_treatment_hash": result.treatment_arm_id,
                 # The control arm's question-level rate, with a fingerprint
@@ -2272,7 +2303,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             return 2
 
     if args.backend not in ("echo", "command"):
-        stop = _paid_gate(args, "generating answers")
+        stop = _paid_gate(
+            args,
+            "generating answers",
+            estimated_usd=estimate.get("estimated_cost_usd"),
+        )
         if stop is not None:
             return stop
 
@@ -2314,6 +2349,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             workers=args.workers,
             progress=report_progress,
             rep=rep, routed=routed, notes=notes, stats=stats,
+            checkpoint=getattr(args, "checkpoint", None),
         )
         write_predictions(generated, out, notes=notes or None)
         if stats.get("runner_config") and not runner_config:
