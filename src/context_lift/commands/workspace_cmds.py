@@ -224,7 +224,7 @@ def _cmd_bundle(args: argparse.Namespace) -> int:
                                         sign_key=getattr(args, "sign_key", None))
     print(f"verdict -> {html_path}  (data: {json_path})")
     # counted from the file just written, so the sentence and the file agree
-    held = bundle_inventory(json.loads(json_path.read_text()))
+    held = bundle_inventory(json.loads(json_path.read_text(encoding="utf-8")))
     previews = ("0 row previews (--no-rows)" if args.no_rows
                 else f"{held['row_previews']} row previews ({held['rows']} rows)")
     where = (f"the bq:// spec with the billing project ({held['bq_spec']})"
@@ -324,7 +324,7 @@ def _cmd_share(args: argparse.Namespace) -> int:
     from ..share import Pseudonyms, export, summary
 
     _require_file(args.verdict, "the round's verdict JSON (--verdict)")
-    report = json.loads(pathlib.Path(args.verdict).read_text())
+    report = json.loads(pathlib.Path(args.verdict).read_text(encoding="utf-8"))
     round_report = report.get("round", report)
     tables = report.get("tables") or {}
     gates = [tuple(g) for g in (report.get("gates") or [])]
@@ -334,11 +334,11 @@ def _cmd_share(args: argparse.Namespace) -> int:
     if args.forbid_file:
         _require_file(args.forbid_file, "the forbidden-strings file (--forbid-file)")
         forbidden += [line.strip() for line in
-                      pathlib.Path(args.forbid_file).read_text().splitlines()
+                      pathlib.Path(args.forbid_file).read_text(encoding="utf-8").splitlines()
                       if line.strip() and not line.startswith("#")]
 
     payload = export(round_report, tables, gates, names, forbidden)
-    pathlib.Path(args.out).write_text(json.dumps(payload, indent=1, sort_keys=True))
+    pathlib.Path(args.out).write_text(json.dumps(payload, indent=1, sort_keys=True), encoding="utf-8")
     if args.map:
         names.save(args.map)
     print(summary(payload))

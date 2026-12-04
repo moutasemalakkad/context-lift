@@ -84,7 +84,7 @@ def fmt_p(p: float) -> str:
 
 
 def _manifest(workspace: pathlib.Path, run_id: str) -> dict:
-    return json.loads((workspace / "runs" / run_id / "manifest.json").read_text())
+    return json.loads((workspace / "runs" / run_id / "manifest.json").read_text(encoding="utf-8"))
 
 
 def _predictions_file(workspace: pathlib.Path, runs: dict, run_id: str) -> str:
@@ -125,7 +125,7 @@ def _arm_material(workspace: pathlib.Path, index: dict, arm: dict) -> dict:
         report_copy = manifest["outputs"]["save_report"][0]["copy"]
         reports.append(load_report(run_dir / report_copy))
         preds_copy = manifest["inputs"]["predictions"]["copy"]
-        with open(run_dir / preds_copy, newline="") as handle:
+        with open(run_dir / preds_copy, newline="", encoding="utf-8") as handle:
             predictions.append({
                 row["id"]: (row["question"], row["gold_sql"], row["pred_sql"])
                 for row in csv.DictReader(handle)
@@ -139,7 +139,7 @@ def _arm_material(workspace: pathlib.Path, index: dict, arm: dict) -> dict:
     context_record = first["inputs"].get("context")
     if context_record and context_record.get("copy"):
         context_text = (workspace / "runs" / first["run_id"]
-                        / context_record["copy"]).read_text()
+                        / context_record["copy"]).read_text(encoding="utf-8")
     if context_record and context_record.get("path"):
         context_file = pathlib.Path(context_record["path"]).name
     on_holdout = bool(score_runs) and all(runs[rid]["on_holdout"] for rid in score_runs)
@@ -163,7 +163,7 @@ def _retrieval_of(workspace: pathlib.Path, manifest: dict,
     ids = list(predictions[0]) if predictions else []
     counts = (manifest.get("telemetry") or {}).get("retrieval")
     if not (isinstance(counts, dict) and {"served", "nothing"} <= set(counts)):
-        mapping = json.loads((workspace / "runs" / manifest["run_id"] / record["copy"]).read_text())
+        mapping = json.loads((workspace / "runs" / manifest["run_id"] / record["copy"]).read_text(encoding="utf-8"))
         served = sum(1 for qid in ids if mapping.get(qid))
         counts = {"served": served, "nothing": len(ids) - served}
     return {"input_sha256": record["sha256"], "path": record["path"],
@@ -308,7 +308,7 @@ def _round_context_info(workspace: pathlib.Path, index: dict, cand_arm: dict) ->
         if out_rec.get("copy"):
             try:
                 out_data = json.loads(
-                    (workspace / "runs" / matched_run["run_id"] / out_rec["copy"]).read_text()
+                    (workspace / "runs" / matched_run["run_id"] / out_rec["copy"]).read_text(encoding="utf-8")
                 )
             except (OSError, ValueError):
                 out_data = {}
@@ -503,7 +503,7 @@ def holdout_readings(workspace: pathlib.Path, index: dict) -> list[dict]:
         data = None
         if record.get("copy"):
             try:
-                data = json.loads((workspace / "runs" / run["run_id"] / record["copy"]).read_text())
+                data = json.loads((workspace / "runs" / run["run_id"] / record["copy"]).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 data = None
         if data and run["command"] == "ablate":
@@ -568,7 +568,7 @@ def _context_notes(workspace: pathlib.Path, index: dict) -> dict[str, str]:
             if version.get("copy"):
                 try:
                     note = str(json.loads((workspace / "runs" / run["run_id"]
-                                           / version["copy"]).read_text()).get("note") or "").strip()
+                                           / version["copy"]).read_text(encoding="utf-8")).get("note") or "").strip()
                 except (OSError, ValueError, AttributeError):
                     note = ""
         if record.get("sha256") and note:
@@ -719,7 +719,7 @@ def _question_funnel(workspace: pathlib.Path, index: dict, gate: dict | None) ->
             record = (manifest.get("outputs", {}).get(flag) or [{}])[0]
             if not record.get("copy"):
                 return 0
-            return len((workspace / "runs" / run["run_id"] / record["copy"]).read_text().split())
+            return len((workspace / "runs" / run["run_id"] / record["copy"]).read_text(encoding="utf-8").split())
         split = {"run_id": run["run_id"], "curate": count("out_curate"), "holdout": count("out_holdout")}
     return {"mined": mined, "reviewed": reviewed,
             "gate": {"run_id": gate["run_id"], "n": gate["n"], "flagged": gate["flagged"]} if gate else None,
@@ -1018,7 +1018,7 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
     gate_summary = None
     if gate_run:
         copy = gate_manifest["outputs"]["save_report"][0]["copy"]
-        findings = json.loads((workspace / "runs" / gate_run["run_id"] / copy).read_text())
+        findings = json.loads((workspace / "runs" / gate_run["run_id"] / copy).read_text(encoding="utf-8"))
         tally: dict[str, int] = {}
         for finding in findings:
             for defect in finding["defects"]:
@@ -1074,7 +1074,7 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
         record = split_manifest.get("outputs", {}).get("out_holdout")
         if record and record[0].get("copy"):
             n_holdout = len((workspace / "runs" / split_run["run_id"]
-                             / record[0]["copy"]).read_text().split())
+                             / record[0]["copy"]).read_text(encoding="utf-8").split())
     # who accepted the golds: the newest finished review, and the arms' models
     # so the sentence can say when reviewer and agent are one family. Under
     # --backend command the model option names nothing (see `who` in render).
@@ -2776,8 +2776,8 @@ def write_bundle(workspace: str | pathlib.Path, out: str | None = None,
     verdict = collect(workspace, baseline, candidate, include_rows=include_rows, sign_key=sign_key)
     html_path = pathlib.Path(out) if out else workspace / "verdict.html"
     json_path = html_path.with_suffix(".json")
-    json_path.write_text(json.dumps(verdict, indent=1, default=str))
+    json_path.write_text(json.dumps(verdict, indent=1, default=str), encoding="utf-8")
     chmod_600(json_path)
-    html_path.write_text(render(verdict))
+    html_path.write_text(render(verdict), encoding="utf-8")
     chmod_600(html_path)
     return html_path, json_path

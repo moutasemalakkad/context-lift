@@ -1014,9 +1014,11 @@ def release_push_lock(path: str | pathlib.Path) -> None:
 def _read_lock(path: pathlib.Path) -> dict | None:
     """The lock's record, {} when the file is not JSON, None when absent."""
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+    except OSError:
+        return {}
     return _parse_lock_text(text)
 
 

@@ -212,6 +212,40 @@ def test_push_lock_does_not_wedge_on_container_pid1_or_permission_error(tmp_path
         release_push_lock(lock_path)
 
 
+def test_file_lock_windows_msvcrt_translates_permission_error_and_uses_high_offset(tmp_path, monkeypatch):
+    import context_lift.io_atomic as io_atomic
+
+    calls: list[tuple[str, int, int]] = []
+
+    class FakeMsvcrt:
+        LK_NBLCK = 2
+        LK_LOCK = 1
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(fd, mode, nbytes):
+            calls.append(("locking", mode, nbytes))
+            if mode == FakeMsvcrt.LK_NBLCK:
+                raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(io_atomic, "fcntl", None)
+    monkeypatch.setattr(io_atomic, "msvcrt", FakeMsvcrt)
+
+    lock = io_atomic.FileLock(tmp_path / "win.lock", non_blocking=True)
+    with pytest.raises(BlockingIOError):
+        lock.acquire()
+    assert calls == [("locking", FakeMsvcrt.LK_NBLCK, 1)]
+    assert not lock.acquired
+
+    # Blocking acquire + release locks and unlocks at the high sentinel offset
+    calls.clear()
+    lock2 = io_atomic.FileLock(tmp_path / "win2.lock", non_blocking=False)
+    lock2.acquire()
+    assert lock2.acquired
+    lock2.release()
+    assert calls == [("locking", FakeMsvcrt.LK_LOCK, 1), ("locking", FakeMsvcrt.LK_UNLCK, 1)]
+
+
 def test_write_manifest_writes_atomically(tmp_path):
     manifest = tmp_path / "sub" / "push.json"
     result = PushResult(entries=[{"kind": "page", "key": "d.t", "status": "verified"}],

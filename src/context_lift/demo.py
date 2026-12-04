@@ -349,6 +349,15 @@ def _painter(out):
     return lambda text, code: f"\033[{code}m{text}\033[0m"
 
 
+def _format_cli_arg(value: str) -> str:
+    """Format a copy-pasteable CLI path or URI across POSIX and Windows shells."""
+    if os.name == "nt":
+        if not value or any(ch in value for ch in ' \t\n\r"&|<>^()%!'):
+            return '"' + value.replace('"', '\\"') + '"'
+        return value
+    return shlex.quote(value)
+
+
 def run(out=print, workdir: str | pathlib.Path | None = None) -> int:
     """Build, score both arms, print the verdict. Returns an exit code."""
     from .ablate import ablate, safety
@@ -409,12 +418,12 @@ def run(out=print, workdir: str | pathlib.Path | None = None) -> int:
     out("  true at any size.")
     out("")
 
-    db_uri = shlex.quote(f"sqlite:///{path}")
-    golds_arg = shlex.quote(str(bundle["golds"]))
-    spec_arg = shlex.quote(str(bundle["spec"]))
-    ctrl_arg = shlex.quote(str(bundle["control"]))
-    treat_arg = shlex.quote(str(bundle["treatment"]))
-    ws_arg = shlex.quote(str(bundle["workspace"]))
+    db_uri = _format_cli_arg(f"sqlite:///{path.resolve().as_posix()}")
+    golds_arg = _format_cli_arg(bundle["golds"].resolve().as_posix() if os.name == "nt" else str(bundle["golds"]))
+    spec_arg = _format_cli_arg(bundle["spec"].resolve().as_posix() if os.name == "nt" else str(bundle["spec"]))
+    ctrl_arg = _format_cli_arg(bundle["control"].resolve().as_posix() if os.name == "nt" else str(bundle["control"]))
+    treat_arg = _format_cli_arg(bundle["treatment"].resolve().as_posix() if os.name == "nt" else str(bundle["treatment"]))
+    ws_arg = _format_cli_arg(bundle["workspace"].resolve().as_posix() if os.name == "nt" else str(bundle["workspace"]))
 
     is_tty = out is print and sys.stdout.isatty()
     out(f"  demo files written to {demo_dir}")

@@ -74,3 +74,17 @@ def test_the_demo_never_colours_output_that_is_read_as_data():
     assert run(lines.append) == 0
     offenders = [line for line in lines if "\033" in line]
     assert not offenders, f"escape codes leaked into collected output: {offenders}"
+
+
+def test_demo_format_cli_arg_handles_windows_paths(monkeypatch):
+    from context_lift import demo
+
+    monkeypatch.setattr(demo.os, "name", "nt")
+    assert (
+        demo._format_cli_arg("sqlite:///C:/Users/runneradmin/AppData/Local/Temp/contextlift-demo/demo.db")
+        == "sqlite:///C:/Users/runneradmin/AppData/Local/Temp/contextlift-demo/demo.db"
+    )
+    assert (
+        demo._format_cli_arg("sqlite:///C:/Users/Jane Doe/demo.db")
+        == '"sqlite:///C:/Users/Jane Doe/demo.db"'
+    )

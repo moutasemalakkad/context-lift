@@ -8,12 +8,17 @@ TOCTOU races, PID-1 container lock wedges, and O(N^2) checkpoint rewrites.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
 import tempfile
 import threading
 from typing import Any, Callable, Iterator
+
+# Lock a single sentinel byte beyond any lock-file JSON metadata so Windows
+# mandatory byte-range locks serialize processes without blocking metadata reads.
+_WIN_LOCK_OFFSET = 1 << 30
 
 try:
     import fcntl
@@ -108,9 +113,17 @@ class FileLock:
                 op = fcntl.LOCK_EX | (fcntl.LOCK_NB if self.non_blocking else 0)
                 fcntl.flock(fd, op)
             elif msvcrt is not None:  # pragma: no cover - Windows locking
-                os.lseek(fd, 0, os.SEEK_SET)
+                os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
                 lock_mode = msvcrt.LK_NBLCK if self.non_blocking else msvcrt.LK_LOCK
-                msvcrt.locking(fd, lock_mode, 1)
+                try:
+                    msvcrt.locking(fd, lock_mode, 1)
+                except (PermissionError, OSError) as exc:
+                    if self.non_blocking and (
+                        isinstance(exc, PermissionError)
+                        or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+                    ):
+                        raise BlockingIOError(errno.EAGAIN, "lock busy") from exc
+                    raise
         except BaseException:
             os.close(fd)
             raise
@@ -155,7 +168,7 @@ class FileLock:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             elif msvcrt is not None:  # pragma: no cover - Windows locking
                 try:
-                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                 except OSError:
                     pass
