@@ -17,6 +17,7 @@ billed separately, enforces `--budget`, and checks `0o600` permissions on key fi
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import pathlib
@@ -60,8 +61,25 @@ _REFUSAL_RE = re.compile(
 )
 
 
-def _validate_base_url(url: str) -> str:
-    """Validate that a runner endpoint uses http:// or https:// with no control chars."""
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata",
+    "instance-data",
+    "169.254.169.254",
+    "fd00:ec2::254",
+})
+
+
+def _validate_base_url(url: str, *, allow_private_endpoint: bool = False) -> str:
+    """Validate that a runner endpoint uses http:// or https://, has no control
+    chars, and does not target cloud metadata, link-local, or non-loopback
+    private network addresses unless `allow_private_endpoint=True`.
+
+    Loopback (`localhost`, `127.0.0.1`, `::1`) is always allowed so local
+    Ollama/vLLM servers work without extra flags.
+    """
     cleaned = str(url or "").strip().rstrip("/")
     if not cleaned:
         raise ValueError("base_url must not be empty")
@@ -70,6 +88,42 @@ def _validate_base_url(url: str) -> str:
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"invalid base_url {url!r}: expected http:// or https:// URL with host")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError(f"invalid base_url {url!r}: missing hostname")
+
+    if not allow_private_endpoint:
+        if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+            raise ValueError(
+                f"refusing base_url {url!r}: cloud metadata / internal host {host!r} is blocked by default; "
+                "pass --allow-private-endpoint (allow_private_endpoint=True) only for trusted private proxies"
+            )
+        # Strip IPv6 zone identifier (e.g. fe80::1%en0) before parsing
+        ip_literal = host.split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_literal)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            check_ips = [ip]
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                check_ips.append(ip.ipv4_mapped)
+            for addr in check_ips:
+                if addr.is_loopback:
+                    continue
+                if (
+                    addr.is_link_local
+                    or addr.is_unspecified
+                    or addr.is_private
+                    or addr.is_multicast
+                    or addr.is_reserved
+                ):
+                    raise ValueError(
+                        f"refusing base_url {url!r}: non-loopback link-local or private address {addr} "
+                        "is blocked by default (SSRF protection); pass --allow-private-endpoint "
+                        "(allow_private_endpoint=True) if targeting a trusted VPC/private proxy"
+                    )
     return cleaned
 
 
@@ -156,13 +210,14 @@ class _HttpJsonRunnerBase:
         urlopen_fn: Callable[..., Any] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         provider_name: str = "openai",
+        allow_private_endpoint: bool = False,
     ):
         if not model or not model.strip():
             raise ValueError("model must not be empty")
         if budget_usd is not None and budget_usd < 0:
             raise ValueError("budget_usd must be non-negative")
         self.model = model.strip()
-        self.base_url = _validate_base_url(base_url)
+        self.base_url = _validate_base_url(base_url, allow_private_endpoint=allow_private_endpoint)
         self._api_key = api_key
         self.dialect = dialect
         self.schema = schema
@@ -371,6 +426,7 @@ class OpenAICompatRunner(_HttpJsonRunnerBase):
         max_tokens: int = 1024,
         urlopen_fn: Callable[..., Any] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        allow_private_endpoint: bool = False,
     ):
         resolved_base = base_url or os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
         is_custom_base = resolved_base.rstrip("/") != DEFAULT_OPENAI_BASE_URL
@@ -395,6 +451,7 @@ class OpenAICompatRunner(_HttpJsonRunnerBase):
             urlopen_fn=urlopen_fn,
             sleep_fn=sleep_fn,
             provider_name="openai",
+            allow_private_endpoint=allow_private_endpoint,
         )
 
     def _build_request(self, prompt: str) -> tuple[str, dict[str, str], dict[str, Any]]:
@@ -442,6 +499,7 @@ class AnthropicRunner(_HttpJsonRunnerBase):
         max_tokens: int = 1024,
         urlopen_fn: Callable[..., Any] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        allow_private_endpoint: bool = False,
     ):
         resolved_base = base_url or os.environ.get("ANTHROPIC_BASE_URL") or DEFAULT_ANTHROPIC_BASE_URL
         resolved_key = _resolve_api_key(
@@ -465,6 +523,7 @@ class AnthropicRunner(_HttpJsonRunnerBase):
             urlopen_fn=urlopen_fn,
             sleep_fn=sleep_fn,
             provider_name="anthropic",
+            allow_private_endpoint=allow_private_endpoint,
         )
 
     def _build_request(self, prompt: str) -> tuple[str, dict[str, str], dict[str, Any]]:

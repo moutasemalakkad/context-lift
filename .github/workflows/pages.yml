@@ -33,6 +33,7 @@ jobs:
           python3 scripts/build_site.py --out _site
           mkdir -p _site/assets
           cp docs/assets/hero-dark.svg docs/assets/hero-light.svg \
+             docs/assets/bento-dark.svg docs/assets/bento-light.svg \
              docs/assets/results-dark.svg docs/assets/results-light.svg \
              docs/assets/workflow-dark.svg docs/assets/workflow-light.svg \
              docs/assets/pr-summary.png docs/assets/verdict-bundle.png \

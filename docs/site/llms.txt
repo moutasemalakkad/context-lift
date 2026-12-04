@@ -2,7 +2,7 @@
 
 > GitHub-native Context CI for AI SQL agents, dbt semantic layers, and enterprise data warehouses. Pure Python stdlib core (zero core dependencies), Apache-2.0.
 
-contextlift measures whether written business context (Markdown rules, dbt MetricFlow YAML, Snowflake Semantic Views, Apache Ossie, LookML, or catalog docs) actually improves SQL execution accuracy on your real database. It runs fail-closed read-only SQL diffs, paired McNemar tests with 95% Tango intervals on sealed holdouts, zero-LLM Cross-Layer Conflict Radar, AST rule blame attribution, offline Business Steward sign-off packs, cryptographic attestation, and a certified stdio MCP runtime server.
+contextlift measures whether written business context (Markdown rules, dbt MetricFlow YAML, Snowflake Semantic Views, Apache Ossie, LookML, or catalog docs) actually improves SQL execution accuracy on your real database. It runs fail-closed read-only SQL diffs (SQLite, DuckDB, BigQuery, plus beta Postgres, Snowflake, and Databricks connectors), paired McNemar tests with 95% Tango intervals on sealed holdouts, zero-LLM Cross-Layer Conflict Radar, AST rule blame attribution, offline Business Steward sign-off packs, HMAC-SHA256 integrity seals, and a local stdio-only certified MCP runtime server.
 
 ## Quickstart
 

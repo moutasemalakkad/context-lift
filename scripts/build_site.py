@@ -231,7 +231,7 @@ def _render_index(results: list[dict]) -> str:
       <div class="grid-2">
         <div class="artifact-card">
           <h3>Three-Band Verdict Bundle</h3>
-          <p>Held-out REAL GAIN headline, MIXED safety banner, non-leaking reserved regression breakdown, signed SHA-256 attestation card, and folded SQL diffs.</p>
+          <p>Held-out REAL GAIN headline, MIXED safety banner, non-leaking reserved regression breakdown, HMAC-SHA256 integrity seal card, and folded SQL diffs.</p>
           <img class="card-img" src="assets/verdict-bundle.png" alt="verdict.html screenshot">
           <div><a class="btn btn-primary" href="verdict.html">Inspect live verdict.html</a></div>
         </div>
@@ -271,10 +271,13 @@ def _render_index(results: list[dict]) -> str:
     </section>
 
     <section id="workflow">
-      <h2>How Context CI runs</h2>
+      <h2>Capabilities &amp; pipeline</h2>
       <p class="sec-intro">
-        Core is pure Python stdlib over SQLite with optional extras for DuckDB, PostgreSQL, Snowflake, Databricks, and BigQuery.
+        Pure Python stdlib core over SQLite, with optional extras for DuckDB, BigQuery, and beta PostgreSQL, Snowflake, and Databricks connectors plus local stdio-only <code>serve-mcp</code>.
       </p>
+      <div style="margin-bottom: 18px;">
+        <img class="card-img" src="assets/bento-dark.svg" alt="Six contextlift capabilities">
+      </div>
       <img class="card-img" src="assets/workflow-dark.svg" alt="Context CI pipeline">
     </section>
 

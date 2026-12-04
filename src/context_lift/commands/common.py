@@ -1153,6 +1153,7 @@ def _make_runner(
             timeout=getattr(args, "timeout", None) or 120.0,
             budget_usd=getattr(args, "budget", None),
             usd_per_call=getattr(args, "usd_per_call", None),
+            allow_private_endpoint=bool(getattr(args, "allow_private_endpoint", False)),
         )
 
     if choice.startswith("anthropic:") or choice == "anthropic":
@@ -1178,6 +1179,7 @@ def _make_runner(
             timeout=getattr(args, "timeout", None) or 120.0,
             budget_usd=getattr(args, "budget", None),
             usd_per_call=getattr(args, "usd_per_call", None),
+            allow_private_endpoint=bool(getattr(args, "allow_private_endpoint", False)),
         )
 
     if choice in ("echo", "gemini", "prompt"):

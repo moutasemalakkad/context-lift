@@ -151,10 +151,28 @@ def build_attestation(
     prev_attestation_sha256: str | None = None,
     sign_key: str | None = None,
     key_id: str = "default",
+    signer: str | None = None,
+    ci_run_url: str | None = None,
     timestamp: str | None = None,
 ) -> dict[str, Any]:
-    """Create a deterministic, hash-chained (and optionally HMAC-signed) attestation dict."""
+    """Create a deterministic, hash-chained HMAC-SHA256 integrity seal dict."""
     ts = timestamp or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    resolved_signer = (
+        signer.strip()
+        if isinstance(signer, str) and signer.strip()
+        else ((os.environ.get("GITHUB_ACTOR") or "").strip() or None)
+    )
+    if isinstance(ci_run_url, str) and ci_run_url.strip():
+        resolved_ci_run_url: str | None = ci_run_url.strip()
+    else:
+        gh_server = (os.environ.get("GITHUB_SERVER_URL") or "").strip().rstrip("/")
+        gh_repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip().strip("/")
+        gh_run_id = (os.environ.get("GITHUB_RUN_ID") or "").strip()
+        resolved_ci_run_url = (
+            f"{gh_server}/{gh_repo}/actions/runs/{gh_run_id}"
+            if (gh_server and gh_repo and gh_run_id)
+            else None
+        )
     split_sha = (
         hashlib.sha256("\n".join(sorted(str(i) for i in holdout_ids)).encode("utf-8")).hexdigest()
         if holdout_ids
@@ -206,6 +224,12 @@ def build_attestation(
         "metrics": metrics,
         "policy": policy_eval,
     }
+    if resolved_signer or resolved_ci_run_url:
+        body["seal_metadata"] = {
+            "kind": "hmac-sha256-integrity-seal",
+            "signer": resolved_signer,
+            "ci_run_url": resolved_ci_run_url,
+        }
     digest = hashlib.sha256(_canonical_json(body)).hexdigest()
     body["content_sha256"] = digest
 

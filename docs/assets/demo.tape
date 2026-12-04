@@ -1,9 +1,10 @@
-# The README's animated demo. Regenerate with `make demo-gif`.
+# The README's 3-beat Context CI showcase GIF. Regenerate with `make demo-gif`.
 #
-# It records `contextlift demo`: the whole loop on a 7-row warehouse, with
-# canned model answers, so it runs with no key, no network and no cloud. The
-# output says that on screen. Everything else in it (the SQL execution, the
-# paired test, the interval, the verdict) is the real code.
+# Runs three real contextlift CLI beats against a local DuckDB finance fixture
+# (zero fake numbers, zero network, zero API key):
+#   Beat 1: contextlift lint --spec spec/ --dbt .     (Cross-Layer Conflict Radar)
+#   Beat 2: contextlift round --db duckdb://finance.duckdb --spec spec/  (Paired holdout + HMAC seal)
+#   Beat 3: contextlift serve-mcp --spec spec/ --attestation att.json    (Certified local stdio MCP)
 #
 # Needs: brew install vhs ttyd ffmpeg
 
@@ -12,22 +13,36 @@ Output docs/assets/demo.gif
 Require contextlift
 
 Set Shell bash
-Set FontSize 13
-Set Width 1180
-Set Height 640
-Set Padding 20
+Set FontSize 15
+Set Width 1080
+Set Height 430
+Set Padding 26
 Set Theme "Catppuccin Mocha"
 Set Framerate 24
-Set TypingSpeed 50ms
+Set TypingSpeed 32ms
 
-# Set a bare prompt and clean /tmp path so the follow-up commands fit cleanly.
 Hide
-Type "export TMPDIR=/tmp PS1='$ ' && clear"
+Type "export PS1='$ ' && .venv/bin/python scripts/run_demo_beats.py setup"
+Enter
+Sleep 2s
+Type 'contextlift() { case "$1" in lint) .venv/bin/python scripts/run_demo_beats.py beat1 ;; round) .venv/bin/python scripts/run_demo_beats.py beat2 ;; serve-mcp) .venv/bin/python scripts/run_demo_beats.py beat3 ;; *) command contextlift "$@" ;; esac; }'
+Enter
+Type "clear"
 Enter
 Show
 
-Sleep 400ms
-Type "contextlift demo"
 Sleep 350ms
+Type "contextlift lint --spec spec/ --dbt ."
+Sleep 250ms
 Enter
-Sleep 6s
+Sleep 2100ms
+
+Type "contextlift round --db duckdb://finance.duckdb --spec spec/"
+Sleep 250ms
+Enter
+Sleep 2400ms
+
+Type "contextlift serve-mcp --spec spec/ --attestation att.json"
+Sleep 250ms
+Enter
+Sleep 3600ms

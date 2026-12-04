@@ -1418,6 +1418,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                          help="runner backend alias (overrides --runner)")
     round_p.add_argument("--base-url", default=None, metavar="URL",
                          help="with openai:/anthropic: runner: custom OpenAI-compatible or proxy API base URL (Ollama, vLLM, OpenRouter, LiteLLM)")
+    round_p.add_argument("--allow-private-endpoint", action="store_true", default=False,
+                         help="with --base-url: allow non-loopback private or link-local endpoint hosts (blocked by default for SSRF protection)")
     round_p.add_argument("--command", dest="runner_command", default=None, metavar="PROGRAM",
                          help="with --backend command / --runner command: external agent executable")
     round_p.add_argument("--max-turns", type=int, default=1, metavar="N",

@@ -3890,6 +3890,8 @@ def render_steward_review_html(
     ).hexdigest()[:16]
     pack_id = f"contextlift_steward_pack_{pack_fingerprint}"
 
+    initial_decided = sum(1 for row in rows if _human_signoff_info(row)[2])
+
     doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -3916,7 +3918,7 @@ def render_steward_review_html(
       {domain_filter_html}
       <button id="export-decisions" class="export-btn" type="button">Export decisions.json</button>
       <button id="clear-draft" class="secondary-btn" type="button">Clear saved draft</button>
-      <div id="progress-count" class="progress">0 of {len(rows)} decided</div>
+      <div id="progress-count" class="progress">{initial_decided} of {len(rows)} decided</div>
     </div>
     <div id="autosave-status" class="autosave-status" aria-live="polite"></div>
     <div id="partial-export-warning" class="warning-banner" role="alert" hidden>

@@ -324,6 +324,24 @@ honestly.
   `round` prints "unknown (no price yet)" rather than a made-up number, and
   tells you to pilot 20 questions and pass `--usd-per-call`.
 - **No third-party audit.** Nobody outside this project has reviewed it.
+- **Beta cloud connectors (`PostgresExecutor`, `SnowflakeExecutor`, `DatabricksExecutor`).**
+  All three run `read_only_violation`, block DDL/DML/exfiltration functions, and
+  honor `--db-role`, and are currently marked `beta` (verified offline with
+  mocked drivers and fail-closed SQL rails; pair with a read-only database role).
+- **SSRF guard on custom HTTP endpoints (`_validate_base_url` in `runners/openai_compat.py`).**
+  `OpenAICompatRunner` and `AnthropicRunner` block cloud metadata hosts
+  (`169.254.0.0/16`, `metadata.google.internal`), IPv6 link-local (`fe80::/10`),
+  `0.0.0.0`, and non-loopback RFC1918 private addresses by default while keeping
+  loopback (`localhost`, `127.0.0.1`, `::1`) open for local Ollama/vLLM. Pass
+  `--allow-private-endpoint` only for trusted private VPC proxies.
+- **`attestation.json` is an HMAC-SHA256 integrity seal (`attest.py`).**
+  `build_attestation` and `verify_attestation` provide deterministic hash chaining
+  and symmetric HMAC-SHA256 integrity verification (plus optional `signer` and
+  `ci_run_url` metadata populated from GitHub Actions environment variables when
+  present), not asymmetric PKI or hardware-backed signing.
+- **`serve-mcp` is local stdio-only (`mcp_server.py`).**
+  `CertifiedContextMCPServer` reads and writes JSON-RPC 2.0 over stdin/stdout only
+  and never binds a network socket or exposes an HTTP listener.
 
 ## IAM, per command
 

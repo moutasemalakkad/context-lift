@@ -423,6 +423,8 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
         "docs/site/steward_review.html",
         "docs/assets/hero-dark.svg",
         "docs/assets/hero-light.svg",
+        "docs/assets/bento-dark.svg",
+        "docs/assets/bento-light.svg",
         "docs/assets/workflow-dark.svg",
         "docs/assets/workflow-light.svg",
         "docs/assets/results-dark.svg",
@@ -447,6 +449,8 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
         "docs/site/index.html",
         "docs/assets/hero-dark.svg",
         "docs/assets/hero-light.svg",
+        "docs/assets/bento-dark.svg",
+        "docs/assets/bento-light.svg",
         "docs/assets/workflow-dark.svg",
         "docs/assets/workflow-light.svg",
     ):
@@ -455,3 +459,99 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
         assert "\u2013" not in txt, f"en-dash found in {rel}"
         for ch in txt:
             assert ord(ch) < 0x1F300, f"emoji {ch!r} found in {rel}"
+
+    # Poster README visible line count (outside collapsed <details>) stays crisp (<= 130 lines)
+    visible_readme = re.sub(r"<details>.*?</details>", "", readme, flags=re.S)
+    assert len(visible_readme.splitlines()) <= 130, (
+        f"README visible line count drifted to {len(visible_readme.splitlines())} (> 130)"
+    )
+
+
+def test_http_runner_ssrf_blocks_metadata_link_local_and_private_ips_while_allowing_loopback():
+    import pytest
+    from context_lift.runners.openai_compat import OpenAICompatRunner, _validate_base_url
+
+    # Blocked by default: AWS/GCP/Azure metadata, IPv6 link-local, 0.0.0.0, RFC1918 private hosts
+    blocked_urls = [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://[fe80::1]/v1",
+        "http://0.0.0.0:8000/v1",
+        "http://10.0.0.12:8080/v1",
+        "http://192.168.1.50:11434/v1",
+        "http://[::ffff:169.254.169.254]/v1",
+    ]
+    for bad in blocked_urls:
+        with pytest.raises(ValueError, match="blocked by default|allow-private-endpoint"):
+            _validate_base_url(bad)
+        with pytest.raises(ValueError):
+            OpenAICompatRunner(model="llama3", base_url=bad)
+        # Explicitly allowed only when opting in
+        assert _validate_base_url(bad, allow_private_endpoint=True) == bad.rstrip("/")
+        runner = OpenAICompatRunner(model="llama3", base_url=bad, allow_private_endpoint=True)
+        assert runner.base_url == bad.rstrip("/")
+
+    # Local loopback servers (Ollama / vLLM) remain allowed out of the box
+    for ok_local in (
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000/v1",
+        "https://api.openai.com/v1",
+    ):
+        assert _validate_base_url(ok_local) == ok_local
+
+
+def test_attestation_records_ci_signer_and_run_url_in_hmac_seal(monkeypatch, tmp_path):
+    from context_lift.attest import verify_attestation
+
+    monkeypatch.setenv("GITHUB_ACTOR", "ci-bot")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "acme/finance-context")
+    monkeypatch.setenv("GITHUB_RUN_ID", "987654321")
+
+    att = build_attestation(
+        verdict="REAL GAIN",
+        safety="SAFE",
+        control_arm_id="ctrl",
+        treatment_arm_id="treat",
+        holdout_n=15,
+        lift_points=20.0,
+        sign_key="ci-hmac-secret",
+    )
+    assert att["seal_metadata"] == {
+        "kind": "hmac-sha256-integrity-seal",
+        "signer": "ci-bot",
+        "ci_run_url": "https://github.com/acme/finance-context/actions/runs/987654321",
+    }
+    ok, errs = verify_attestation(att, sign_key="ci-hmac-secret", require_signature=True)
+    assert ok and errs == []
+
+    # Tampering with signer breaks the HMAC-SHA256 integrity seal
+    tampered = json.loads(json.dumps(att))
+    tampered["seal_metadata"]["signer"] = "mallory"
+    ok_bad, _ = verify_attestation(tampered, sign_key="ci-hmac-secret", require_signature=True)
+    assert ok_bad is False
+
+
+def test_steward_html_initializes_progress_counter_from_prepopulated_human_decisions(tmp_path):
+    candidates = [
+        {
+            "id": "q1",
+            "question": "Approved revenue?",
+            "gold_sql": "SELECT 1",
+            "keep": "yes",
+            "reason": "matches",
+            "source": "reviewed",
+            "human_verified_by": "jane@corp.example",
+        },
+        {
+            "id": "q2",
+            "question": "Pending ARR?",
+            "gold_sql": "SELECT 2",
+            "keep": "",
+            "source": "mined",
+        },
+    ]
+    out = render_steward_review_html(candidates, tmp_path / "steward.html")
+    html_text = out.read_text(encoding="utf-8")
+    assert '<div id="progress-count" class="progress">1 of 2 decided</div>' in html_text
