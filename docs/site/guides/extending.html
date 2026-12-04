@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Extending contextlift · contextlift</title>
+  <link rel="canonical" href="https://moutasemalakkad.github.io/context-lift/guides/extending.html">
+  <style>
+
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --border-soft: #21262d;
+      --ink: #e6edf3;
+      --muted: #9198a1;
+      --green: #3fb950;
+      --green-bg: rgba(63, 185, 80, 0.14);
+      --red: #f85149;
+      --red-bg: rgba(248, 81, 73, 0.14);
+      --blue: #58a6ff;
+      --code-bg: #161b22;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f6f8fa;
+        --border: #d0d7de;
+        --border-soft: #eaeef2;
+        --ink: #1f2328;
+        --muted: #59636e;
+        --green: #1a7f37;
+        --green-bg: rgba(26, 127, 55, 0.10);
+        --red: #cf222e;
+        --red-bg: rgba(207, 34, 46, 0.10);
+        --blue: #0969da;
+        --code-bg: #f6f8fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      background: var(--code-bg);
+      border: 1px solid var(--border-soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    pre {
+      margin: 16px 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      line-height: 1.5;
+    }
+    pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-size: 13px;
+    }
+    .topbar {
+      border-bottom: 1px solid var(--border-soft);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .topbar-brand img { height: 28px; width: auto; display: block; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover, .nav-links a.active { color: var(--ink); text-decoration: none; }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin: 16px 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td {
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border-soft);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .num { white-space: nowrap; }
+    .sub-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+    .badge-red { background: var(--red-bg); color: var(--red); }
+    .badge-muted { background: var(--surface); color: var(--muted); }
+    .doc-img, .card-img {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      display: block;
+    }
+    figure { margin: 20px 0; }
+    footer {
+      max-width: 1120px;
+      margin: 56px auto 0;
+      padding: 20px 24px 40px;
+      border-top: 1px solid var(--border-soft);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .doc-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 44px;
+    }
+    @media (max-width: 820px) {
+      .doc-shell { grid-template-columns: 1fr; gap: 24px; }
+    }
+    .sidebar { font-size: 13.5px; }
+    .side-group { margin-bottom: 20px; }
+    .side-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px;
+    }
+    .sidebar ul { list-style: none; margin: 0; padding: 0; }
+    .sidebar li { margin: 3px 0; }
+    .sidebar a {
+      display: block; padding: 4px 8px; border-radius: 5px; color: var(--muted);
+    }
+    .sidebar a:hover { color: var(--ink); background: var(--surface); text-decoration: none; }
+    .sidebar a.current { color: var(--ink); font-weight: 600; background: var(--surface); }
+    article { min-width: 0; max-width: 760px; }
+    article h1 { font-size: 28px; margin: 0 0 14px; letter-spacing: -0.4px; line-height: 1.25; }
+    article h2 { font-size: 20px; margin: 32px 0 10px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+    article h3 { font-size: 16px; margin: 22px 0 8px; }
+    article p { margin: 0 0 14px; }
+    article ul, article ol { margin: 0 0 16px; padding-left: 22px; }
+    article li { margin: 5px 0; }
+    .pager {
+      margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--border-soft);
+      display: flex; justify-content: space-between; gap: 16px; font-size: 14px; font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html" aria-label="contextlift home">
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="../assets/wordmark-light.svg">
+        <img src="../assets/wordmark-dark.svg" alt="contextlift">
+      </picture>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="../quickstart.html">Quickstart</a>
+      <a href="../how-it-works.html">How it works</a>
+      <a href="../guides/ci.html" class="active">Guides</a>
+      <a href="../reference/cli.html">Reference</a>
+      <a href="../results.html">Results</a>
+      <a href="../security.html">Security</a>
+      <a href="../verdict.html">Live Verdict</a>
+      <a href="../steward_review.html">Steward Pack</a>
+      <a href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
+    </nav>
+  </header>
+  <div class="doc-shell">
+    <aside class="sidebar" aria-label="Documentation">
+      <div class="side-group"><div class="side-title">Start</div><ul><li><a href="../quickstart.html">Quickstart</a></li><li><a href="../how-it-works.html">How it works</a></li></ul></div><div class="side-group"><div class="side-title">Guides</div><ul><li><a href="../guides/ci.html">CI setup</a></li><li><a href="../guides/connect.html">Warehouses and agents</a></li><li><a href="../guides/questions.html">Building a gold set</a></li><li><a href="../guides/semantic-layers.html">Semantic layers and MCP</a></li><li><a href="../guides/extending.html" class="current">Extending contextlift</a></li></ul></div><div class="side-group"><div class="side-title">Reference</div><ul><li><a href="../reference/cli.html">CLI reference</a></li><li><a href="../reference/formats.html">File formats</a></li><li><a href="../results.html">Empirical results</a></li><li><a href="../security.html">Security</a></li></ul></div>
+    </aside>
+    <article>
+<h1 id="extending-contextlift">Extending contextlift</h1>
+<p>Both the database executor and the agent runner are structural Python protocols (<code>typing.Protocol</code>). You do not need to subclass a base class or modify package internals: implement the required methods and pass your instance to <code>score()</code>, <code>ablate()</code>, or <code>run_round()</code>.</p>
+<h2 id="writing-a-custom-warehouse-executor">Writing a custom warehouse <code>Executor</code></h2>
+<p>Any SQL engine (Trino, ClickHouse, Redshift, MotherDuck, or an internal query proxy) plugs in by implementing one method from <code>src/context_lift/executor.py</code>:</p>
+<pre><code class="lang-python">from context_lift.executor import ExecResult, read_only_violation
+
+class TrinoExecutor:
+    &quot;&quot;&quot;Minimal read-only Executor for an arbitrary SQL engine.&quot;&quot;&quot;
+
+    dialect = &quot;trino&quot;
+
+    def __init__(self, conn, *, row_cap: int = 500):
+        self._conn = conn
+        self._row_cap = row_cap
+
+    def execute(self, sql: str) -&gt; ExecResult:
+        violation = read_only_violation(sql)
+        if violation:
+            return ExecResult(ok=False, error=f&quot;refused: {violation}&quot;)
+
+        cur = self._conn.cursor()
+        cur.execute(sql)
+        cols = [col[0] for col in (cur.description or ())]
+        fetched = cur.fetchmany(self._row_cap + 1)
+        truncated = len(fetched) &gt; self._row_cap
+        rows = [tuple(r) for r in fetched[: self._row_cap]]
+        return ExecResult(
+            ok=True,
+            columns=tuple(cols),
+            rows=rows,
+            truncated=truncated,
+        )</code></pre>
+<h3 id="contract-checklist-for-executor">Contract checklist for <code>Executor</code></h3>
+<ol><li><strong>Always call <code>read_only_violation(sql)</code> first.</strong> Predicted SQL is untrusted model output; fail closed on non-SELECT statements, write keywords, stacked queries, and data-changing CTEs.</li><li><strong>Fetch <code>row_cap + 1</code> rows.</strong> Return at most <code>row_cap</code> rows and set <code>truncated=True</code> when more rows exist so the comparator marks <code>ROW_CAP_HIT</code> honestly instead of comparing partial results as equal.</li><li><strong>Return <code>ExecResult(ok=False, error=...)</code> on SQL errors or timeouts.</strong> Never let an expected query syntax or permission error crash the scoring loop.</li><li><strong>Optional <code>describe_tables(tables=..., datasets=...)</code>.</strong> Implement this method if you also want <code>schema</code> and <code>init</code> auto-introspection to work on your custom dialect.</li></ol>
+<h2 id="writing-a-custom-agent-runner">Writing a custom agent <code>Runner</code></h2>
+<p>Any text-to-SQL agent (LangGraph, LlamaIndex, Vanna, an internal RAG API, or a multi-step agent loop) plugs into <code>run_round()</code> by implementing the <code>Runner</code> protocol from <code>src/context_lift/runners/__init__.py</code>:</p>
+<pre><code class="lang-python">from context_lift.runners import Answer, Arm, CostSheet
+
+class MyAgentRunner:
+    &quot;&quot;&quot;Minimal Runner connecting a custom text-to-SQL agent to contextlift.&quot;&quot;&quot;
+
+    name = &quot;my-agent&quot;
+
+    def __init__(self, client, *, usd_per_call: float = 0.005):
+        self._client = client
+        self._usd_per_call = usd_per_call
+
+    def cost_sheet(self, n_questions: int, n_arms: int, k: int) -&gt; CostSheet:
+        calls = n_questions * n_arms * k
+        return CostSheet(
+            calls=calls,
+            minutes_estimate=calls / 30.0,
+            usd_estimate=calls * self._usd_per_call,
+            basis=f&quot;${self._usd_per_call:.4f}/call configured estimate&quot;,
+        )
+
+    def answer(self, question_id: str, question: str, arm: Arm) -&gt; Answer:
+        # arm.tables, arm.table_descriptions, arm.field_descriptions,
+        # arm.system_instruction, arm.terms, arm.examples, arm.relationships
+        # hold the exact control (Arm 0d) or treatment (Arm 1) context.
+        resp = self._client.generate_sql(
+            question=question,
+            tables=arm.tables,
+            instructions=arm.system_instruction,
+            field_descriptions=arm.field_descriptions,
+            examples=[(e.question, e.sql) for e in arm.examples],
+        )
+        return Answer(
+            question_id=question_id,
+            arm_id=arm.arm_id,
+            sql=resp.sql,
+            error=resp.error,
+        )</code></pre>
+<h3 id="contract-checklist-for-runner">Contract checklist for <code>Runner</code></h3>
+<ol><li><strong>Respect <code>arm</code> strictly.</strong> Arm 0d (control) and Arm 1 (treatment) are passed through the exact same <code>answer()</code> call. Never hard-code extra rules, examples, or hidden prompts that bypass <code>arm</code>, or the paired ablation measures nothing.</li><li><strong>Keep <code>cost_sheet()</code> honest.</strong> Return a real call count (<code>n_questions * n_arms * k</code>) and a documented <code>usd_estimate</code> (or <code>None</code> when unknown) so pre-flight budget ceilings work.</li><li><strong>Never raise on a single bad model reply.</strong> Return <code>Answer(question_id=question_id, arm_id=arm.arm_id, sql=None, error=str(exc))</code> so the round records <code>PRED_ERROR</code> and keeps scoring the remaining questions.</li></ol>
+<h2 id="running-without-writing-python-runner-command">Running without writing Python (<code>--runner command</code>)</h2>
+<p>If your agent already has a CLI entrypoint, you do not need to write a Python class at all. Pass <code>--runner command --command &quot;python3 agent.py&quot;</code> to <code>round</code> or <code>generate</code>. <code>contextlift</code> invokes the command with <code>shell=False</code> and exchanges JSON over stdin/stdout. See <a href="connect.html">Warehouses and agents</a> for the exact command recipe.</p>
+      <nav class="pager" aria-label="Page navigation">
+        <div><a href="../guides/semantic-layers.html">&larr; Semantic layers and MCP</a></div>
+        <div><a href="../reference/cli.html">CLI reference &rarr;</a></div>
+      </nav>
+    </article>
+  </div>
+  <footer>
+    <div>Apache-2.0 · Zero core dependencies · Copyright 2026 Moutasem Akkad</div>
+    <div>
+      <a href="../index.html">Home</a> ·
+      <a href="../llms.txt">llms.txt</a> ·
+      <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/guides/extending.md">Edit on GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>

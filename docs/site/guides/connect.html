@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Warehouses and agents · contextlift</title>
+  <link rel="canonical" href="https://moutasemalakkad.github.io/context-lift/guides/connect.html">
+  <style>
+
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --border-soft: #21262d;
+      --ink: #e6edf3;
+      --muted: #9198a1;
+      --green: #3fb950;
+      --green-bg: rgba(63, 185, 80, 0.14);
+      --red: #f85149;
+      --red-bg: rgba(248, 81, 73, 0.14);
+      --blue: #58a6ff;
+      --code-bg: #161b22;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f6f8fa;
+        --border: #d0d7de;
+        --border-soft: #eaeef2;
+        --ink: #1f2328;
+        --muted: #59636e;
+        --green: #1a7f37;
+        --green-bg: rgba(26, 127, 55, 0.10);
+        --red: #cf222e;
+        --red-bg: rgba(207, 34, 46, 0.10);
+        --blue: #0969da;
+        --code-bg: #f6f8fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      background: var(--code-bg);
+      border: 1px solid var(--border-soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    pre {
+      margin: 16px 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      line-height: 1.5;
+    }
+    pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-size: 13px;
+    }
+    .topbar {
+      border-bottom: 1px solid var(--border-soft);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .topbar-brand img { height: 28px; width: auto; display: block; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover, .nav-links a.active { color: var(--ink); text-decoration: none; }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin: 16px 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td {
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border-soft);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .num { white-space: nowrap; }
+    .sub-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+    .badge-red { background: var(--red-bg); color: var(--red); }
+    .badge-muted { background: var(--surface); color: var(--muted); }
+    .doc-img, .card-img {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      display: block;
+    }
+    figure { margin: 20px 0; }
+    footer {
+      max-width: 1120px;
+      margin: 56px auto 0;
+      padding: 20px 24px 40px;
+      border-top: 1px solid var(--border-soft);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .doc-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 44px;
+    }
+    @media (max-width: 820px) {
+      .doc-shell { grid-template-columns: 1fr; gap: 24px; }
+    }
+    .sidebar { font-size: 13.5px; }
+    .side-group { margin-bottom: 20px; }
+    .side-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px;
+    }
+    .sidebar ul { list-style: none; margin: 0; padding: 0; }
+    .sidebar li { margin: 3px 0; }
+    .sidebar a {
+      display: block; padding: 4px 8px; border-radius: 5px; color: var(--muted);
+    }
+    .sidebar a:hover { color: var(--ink); background: var(--surface); text-decoration: none; }
+    .sidebar a.current { color: var(--ink); font-weight: 600; background: var(--surface); }
+    article { min-width: 0; max-width: 760px; }
+    article h1 { font-size: 28px; margin: 0 0 14px; letter-spacing: -0.4px; line-height: 1.25; }
+    article h2 { font-size: 20px; margin: 32px 0 10px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+    article h3 { font-size: 16px; margin: 22px 0 8px; }
+    article p { margin: 0 0 14px; }
+    article ul, article ol { margin: 0 0 16px; padding-left: 22px; }
+    article li { margin: 5px 0; }
+    .pager {
+      margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--border-soft);
+      display: flex; justify-content: space-between; gap: 16px; font-size: 14px; font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="../index.html" aria-label="contextlift home">
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="../assets/wordmark-light.svg">
+        <img src="../assets/wordmark-dark.svg" alt="contextlift">
+      </picture>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="../quickstart.html">Quickstart</a>
+      <a href="../how-it-works.html">How it works</a>
+      <a href="../guides/ci.html" class="active">Guides</a>
+      <a href="../reference/cli.html">Reference</a>
+      <a href="../results.html">Results</a>
+      <a href="../security.html">Security</a>
+      <a href="../verdict.html">Live Verdict</a>
+      <a href="../steward_review.html">Steward Pack</a>
+      <a href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
+    </nav>
+  </header>
+  <div class="doc-shell">
+    <aside class="sidebar" aria-label="Documentation">
+      <div class="side-group"><div class="side-title">Start</div><ul><li><a href="../quickstart.html">Quickstart</a></li><li><a href="../how-it-works.html">How it works</a></li></ul></div><div class="side-group"><div class="side-title">Guides</div><ul><li><a href="../guides/ci.html">CI setup</a></li><li><a href="../guides/connect.html" class="current">Warehouses and agents</a></li><li><a href="../guides/questions.html">Building a gold set</a></li><li><a href="../guides/semantic-layers.html">Semantic layers and MCP</a></li><li><a href="../guides/extending.html">Extending contextlift</a></li></ul></div><div class="side-group"><div class="side-title">Reference</div><ul><li><a href="../reference/cli.html">CLI reference</a></li><li><a href="../reference/formats.html">File formats</a></li><li><a href="../results.html">Empirical results</a></li><li><a href="../security.html">Security</a></li></ul></div>
+    </aside>
+    <article>
+<h1 id="warehouses-and-agents">Warehouses and agents</h1>
+<p><code>contextlift</code> decouples SQL execution (<code>--db</code>) from SQL generation (<code>--runner</code>). Mix any supported warehouse with any LLM provider, local server, custom CLI agent, or offline CSV predictions.</p>
+<h2 id="warehouses-db">Warehouses (<code>--db</code>)</h2>
+<p>Every built-in executor runs <code>read_only_violation()</code> before execution, enforces statement timeouts (<code>--timeout</code>, default <code>60</code> s) and row caps (<code>--row-cap</code>, default <code>500</code>), and rejects DDL/DML, stacked statements, data-changing CTEs, and filesystem exfiltration functions.</p>
+<div class="table-wrap"><table><thead><tr><th>Warehouse</th><th>Install extra</th><th><code>--db</code> URI shape</th><th>Status</th></tr></thead><tbody><tr><td>SQLite</td><td>core (0 deps)</td><td><code>warehouse.sqlite</code> or <code>sqlite:///warehouse.sqlite</code></td><td>GA</td></tr><tr><td>DuckDB</td><td><code>contextlift[duckdb]</code></td><td><code>warehouse.duckdb</code> or <code>duckdb://warehouse.duckdb</code></td><td>GA</td></tr><tr><td>BigQuery</td><td><code>contextlift[bigquery]</code></td><td><code>bq://BILLING_PROJECT[/DATA_PROJECT.DATASET]</code></td><td>GA</td></tr><tr><td>PostgreSQL</td><td><code>contextlift[postgres]</code></td><td><code>postgresql://user:pass@host:5432/db</code></td><td>Beta</td></tr><tr><td>Snowflake</td><td><code>contextlift[snowflake]</code></td><td><code>snowflake://user:pass@account/db/schema?warehouse=WH</code></td><td>Beta</td></tr><tr><td>Databricks</td><td><code>contextlift[databricks]</code></td><td><code>databricks://token@host/catalog/schema?http_path=/sql/1.0/warehouses/ID</code></td><td>Beta</td></tr></tbody></table></div>
+<h3 id="role-scoping-and-row-level-security-db-role">Role scoping and row-level security (<code>--db-role</code>)</h3>
+<p>Pass <code>--db-role ROLE</code> on <code>lint</code>, <code>gate</code>, <code>score</code>, <code>round</code>, <code>ablate</code>, <code>climb</code>, <code>triage</code>, or <code>ingest-failures</code> to scope queries under a least-privilege read-only identity:</p>
+<pre><code class="lang-sh">contextlift lint --spec spec/ --db &quot;postgresql://ro@db.internal:5432/analytics&quot; --db-role finance_ro
+contextlift round --db &quot;snowflake://svc@acct/PROD/FINANCE?warehouse=EVAL_WH&quot; --db-role ANALYST_RO ...</code></pre>
+<ul><li><strong>PostgreSQL</strong>: opens read-only transactions (<code>SET TRANSACTION READ ONLY</code>) and issues <code>SET LOCAL ROLE</code> when <code>--db-role</code> is given.</li><li><strong>Snowflake</strong>: passes <code>role=</code> on connection and blocks <code>COPY INTO</code>, <code>PUT</code>, <code>GET</code>, and <code>CALL</code>.</li><li><strong>Databricks</strong>: forwards caller role metadata and restricts statements to read-only <code>SELECT</code> / <code>WITH</code>.</li><li><strong>DuckDB</strong>: connects with <code>read_only=True</code>, sets <code>disabled_filesystems=&#x27;LocalFileSystem&#x27;</code>, and locks configuration (<code>lock_configuration=true</code>).</li><li><strong>BigQuery</strong>: dry-runs every query first (<code>--estimate-only</code>) and caps scanned bytes with <code>--max-bytes</code> (default <code>1 GB</code>). Always run <code>--estimate-only</code> before paid BigQuery scoring, then pass <code>--budget USD</code>.</li></ul>
+<h2 id="agent-runners-runner">Agent runners (<code>--runner</code>)</h2>
+<h3 id="openai-anthropic-and-gemini-pure-stdlib-http">OpenAI, Anthropic, and Gemini (pure stdlib HTTP)</h3>
+<p>Direct HTTP runners require zero third-party LLM SDKs:</p>
+<pre><code class="lang-sh"># OpenAI (reads OPENAI_API_KEY)
+contextlift round --runner openai:gpt-4.1 --budget 5 --out round.json
+
+# Anthropic (reads ANTHROPIC_API_KEY)
+contextlift round --runner anthropic:claude-sonnet-4-5 --budget 5 --out round.json
+
+# Gemini (reads GEMINI_API_KEY, or [gemini] extra)
+contextlift round --runner gemini --model gemini-2.5-flash --budget 5 --out round.json</code></pre>
+<h3 id="local-ollama-vllm-or-self-hosted-openai-compatible-servers">Local Ollama, vLLM, or self-hosted OpenAI-compatible servers</h3>
+<p>Point <code>--base-url</code> at any OpenAI-compatible <code>/v1/chat/completions</code> endpoint:</p>
+<pre><code class="lang-sh"># Local loopback (localhost, 127.0.0.1, ::1) works out of the box
+contextlift round \
+  --runner openai:qwen2.5-coder:32b \
+  --base-url http://localhost:11434/v1 \
+  --budget 1 --out round.json</code></pre>
+<p>For SSRF defense, cloud metadata hosts (<code>169.254.0.0/16</code>, <code>metadata.google.internal</code>), IPv6 link-local (<code>fe80::/10</code>), <code>0.0.0.0</code>, and non-loopback RFC1918 private IPs are blocked by default. For a trusted internal VPC LLM proxy, opt in explicitly with <code>--allow-private-endpoint</code>.</p>
+<h3 id="your-own-cli-or-python-agent-runner-command">Your own CLI or Python agent (<code>--runner command</code>)</h3>
+<p>Evaluate any existing agent binary, LangGraph workflow, or script without integrating an SDK. <code>contextlift</code> passes the question and serialized arm JSON on stdin (or template placeholders) using <code>subprocess.run(..., shell=False)</code>:</p>
+<pre><code class="lang-sh">contextlift round \
+  --runner command \
+  --command &quot;python3 my_agent.py&quot; \
+  --runner-version v2.4 \
+  --budget 5 --out round.json</code></pre>
+<h3 id="multi-turn-clarification-and-pareto-efficiency">Multi-turn clarification and Pareto efficiency</h3>
+<p>Agents that ask clarifying questions before writing SQL can be evaluated across multiple turns using <code>--max-turns</code> and <code>--clarifier-cmd</code>:</p>
+<pre><code class="lang-sh">contextlift round \
+  --runner command \
+  --command &quot;python3 my_agent.py&quot; \
+  --max-turns 3 \
+  --clarifier-cmd &quot;python3 clarifier.py&quot; \
+  --budget 5 --out round.json</code></pre>
+<p>Rounds track accuracy alongside turns, latency, and token/cost telemetry so <code>pr-summary</code> surfaces Pareto trade-offs (accuracy vs cost per correct answer).</p>
+<h3 id="offline-csv-replay-0-zero-llm-calls">Offline CSV replay ($0, zero LLM calls)</h3>
+<p>Already have baseline and candidate SQL predictions from your own evaluation harness or staging logs? Feed both CSVs directly into <code>round</code> to get the exact same gates, holdout split, Tango intervals, verdict HTML, and signed attestation:</p>
+<pre><code class="lang-sh">contextlift round \
+  --db warehouse.duckdb \
+  --spec spec/ \
+  --golds golds.csv \
+  --predictions-control arms/baseline.csv \
+  --predictions-treatment arms/candidate.csv \
+  --yes --out round.json \
+  --attestation-out .contextlift/attestation.json</code></pre>
+<p>Each prediction CSV needs <code>id,question,gold_sql,pred_sql</code>.</p>
+<h3 id="google-cloud-conversational-analytics-ca-api">Google Cloud Conversational Analytics (<code>ca-api</code>)</h3>
+<p>Install <code>contextlift[bigquery,ca]</code> and pass <code>--runner ca-api --project BILLING_PROJECT</code> to evaluate Google Cloud Conversational Analytics agents with inline structured context or Knowledge Catalog delivery (<code>--served</code>).</p>
+<p>Need a warehouse or agent not listed here? See <a href="extending.html">Extending contextlift</a> to plug in a custom <code>Executor</code> or <code>Runner</code> class.</p>
+      <nav class="pager" aria-label="Page navigation">
+        <div><a href="../guides/ci.html">&larr; CI setup</a></div>
+        <div><a href="../guides/questions.html">Building a gold set &rarr;</a></div>
+      </nav>
+    </article>
+  </div>
+  <footer>
+    <div>Apache-2.0 · Zero core dependencies · Copyright 2026 Moutasem Akkad</div>
+    <div>
+      <a href="../index.html">Home</a> ·
+      <a href="../llms.txt">llms.txt</a> ·
+      <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/guides/connect.md">Edit on GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>

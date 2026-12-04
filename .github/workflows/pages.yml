@@ -4,6 +4,7 @@ on:
   push:
     branches: ["main"]
     paths:
+      - "docs/**/*.md"
       - "docs/site/**"
       - "docs/assets/**"
       - "scripts/build_site.py"
@@ -28,14 +29,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build static showcase site
+      - name: Build static docs and showcase site
         run: |
           python3 scripts/build_site.py --out _site
           mkdir -p _site/assets
-          cp docs/assets/hero-dark.svg docs/assets/hero-light.svg \
-             docs/assets/bento-dark.svg docs/assets/bento-light.svg \
-             docs/assets/results-dark.svg docs/assets/results-light.svg \
-             docs/assets/workflow-dark.svg docs/assets/workflow-light.svg \
+          cp docs/assets/wordmark-dark.svg docs/assets/wordmark-light.svg \
+             docs/assets/verdicts-dark.svg docs/assets/verdicts-light.svg \
              docs/assets/pr-summary.png docs/assets/verdict-bundle.png \
              docs/assets/steward-review.png docs/assets/social-card.png \
              docs/assets/demo.gif _site/assets/

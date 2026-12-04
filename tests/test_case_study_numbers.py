@@ -22,7 +22,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 EVIDENCE = ROOT / "examples" / "thelook" / "lookml-arm" / "round-2026-09-12.txt"
-CASE_STUDY = ROOT / "docs" / "CASE_STUDY.md"
+CASE_STUDY = ROOT / "docs" / "research" / "CASE_STUDY.md"
 
 
 @pytest.fixture(scope="module")

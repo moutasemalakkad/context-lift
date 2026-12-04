@@ -132,7 +132,8 @@ GOLD_CACHE_COMMANDS = ("score", "gate", "ablate", "climb", "triage", "attribute"
 SKIP_OPTION_KEYS = ("func", "command", "workspace", "confirmations", "_raw_argv")
 
 # Commands that only read the workspace; recording them would be noise.
-NOT_RECORDED = ("index", "next", "pin", "bundle", "chat", "scan")
+# `serve-mcp` speaks binary JSON-RPC 2.0 on stdio, so teeing stdout corrupts it.
+NOT_RECORDED = ("index", "next", "pin", "bundle", "chat", "scan", "serve-mcp")
 
 # Commands whose predictions define an arm (a set of runs that differ only
 # by context and examples).

@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quickstart · contextlift</title>
+  <link rel="canonical" href="https://moutasemalakkad.github.io/context-lift/quickstart.html">
+  <style>
+
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --border-soft: #21262d;
+      --ink: #e6edf3;
+      --muted: #9198a1;
+      --green: #3fb950;
+      --green-bg: rgba(63, 185, 80, 0.14);
+      --red: #f85149;
+      --red-bg: rgba(248, 81, 73, 0.14);
+      --blue: #58a6ff;
+      --code-bg: #161b22;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f6f8fa;
+        --border: #d0d7de;
+        --border-soft: #eaeef2;
+        --ink: #1f2328;
+        --muted: #59636e;
+        --green: #1a7f37;
+        --green-bg: rgba(26, 127, 55, 0.10);
+        --red: #cf222e;
+        --red-bg: rgba(207, 34, 46, 0.10);
+        --blue: #0969da;
+        --code-bg: #f6f8fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      background: var(--code-bg);
+      border: 1px solid var(--border-soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    pre {
+      margin: 16px 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      line-height: 1.5;
+    }
+    pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-size: 13px;
+    }
+    .topbar {
+      border-bottom: 1px solid var(--border-soft);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .topbar-brand img { height: 28px; width: auto; display: block; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover, .nav-links a.active { color: var(--ink); text-decoration: none; }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin: 16px 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td {
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border-soft);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .num { white-space: nowrap; }
+    .sub-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+    .badge-red { background: var(--red-bg); color: var(--red); }
+    .badge-muted { background: var(--surface); color: var(--muted); }
+    .doc-img, .card-img {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      display: block;
+    }
+    figure { margin: 20px 0; }
+    footer {
+      max-width: 1120px;
+      margin: 56px auto 0;
+      padding: 20px 24px 40px;
+      border-top: 1px solid var(--border-soft);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .doc-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 44px;
+    }
+    @media (max-width: 820px) {
+      .doc-shell { grid-template-columns: 1fr; gap: 24px; }
+    }
+    .sidebar { font-size: 13.5px; }
+    .side-group { margin-bottom: 20px; }
+    .side-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px;
+    }
+    .sidebar ul { list-style: none; margin: 0; padding: 0; }
+    .sidebar li { margin: 3px 0; }
+    .sidebar a {
+      display: block; padding: 4px 8px; border-radius: 5px; color: var(--muted);
+    }
+    .sidebar a:hover { color: var(--ink); background: var(--surface); text-decoration: none; }
+    .sidebar a.current { color: var(--ink); font-weight: 600; background: var(--surface); }
+    article { min-width: 0; max-width: 760px; }
+    article h1 { font-size: 28px; margin: 0 0 14px; letter-spacing: -0.4px; line-height: 1.25; }
+    article h2 { font-size: 20px; margin: 32px 0 10px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+    article h3 { font-size: 16px; margin: 22px 0 8px; }
+    article p { margin: 0 0 14px; }
+    article ul, article ol { margin: 0 0 16px; padding-left: 22px; }
+    article li { margin: 5px 0; }
+    .pager {
+      margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--border-soft);
+      display: flex; justify-content: space-between; gap: 16px; font-size: 14px; font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="index.html" aria-label="contextlift home">
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+        <img src="assets/wordmark-dark.svg" alt="contextlift">
+      </picture>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="quickstart.html" class="active">Quickstart</a>
+      <a href="how-it-works.html">How it works</a>
+      <a href="guides/ci.html">Guides</a>
+      <a href="reference/cli.html">Reference</a>
+      <a href="results.html">Results</a>
+      <a href="security.html">Security</a>
+      <a href="verdict.html">Live Verdict</a>
+      <a href="steward_review.html">Steward Pack</a>
+      <a href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
+    </nav>
+  </header>
+  <div class="doc-shell">
+    <aside class="sidebar" aria-label="Documentation">
+      <div class="side-group"><div class="side-title">Start</div><ul><li><a href="quickstart.html" class="current">Quickstart</a></li><li><a href="how-it-works.html">How it works</a></li></ul></div><div class="side-group"><div class="side-title">Guides</div><ul><li><a href="guides/ci.html">CI setup</a></li><li><a href="guides/connect.html">Warehouses and agents</a></li><li><a href="guides/questions.html">Building a gold set</a></li><li><a href="guides/semantic-layers.html">Semantic layers and MCP</a></li><li><a href="guides/extending.html">Extending contextlift</a></li></ul></div><div class="side-group"><div class="side-title">Reference</div><ul><li><a href="reference/cli.html">CLI reference</a></li><li><a href="reference/formats.html">File formats</a></li><li><a href="results.html">Empirical results</a></li><li><a href="security.html">Security</a></li></ul></div>
+    </aside>
+    <article>
+<h1 id="quickstart">Quickstart</h1>
+<p>Go from zero to a verified context verdict in about ten minutes. Every command below runs against the live CLI.</p>
+<h2 id="level-0-try-the-offline-demo-30-seconds-0">Level 0: Try the offline demo (30 seconds, $0)</h2>
+<p>No API key, no cloud account, and no optional dependencies required:</p>
+<pre><code class="lang-sh">uvx contextlift demo</code></pre>
+<p>The demo builds a small SQLite database in a temporary directory, runs canned baseline and context predictions as real SQL, applies the paired McNemar test, writes a static <code>verdict.html</code>, and prints three follow-up commands you can paste straight into your terminal.</p>
+<figure><img class="doc-img" src="assets/demo.gif" alt="Three-beat terminal demo showing lint, round with attestation, and serve-mcp"></figure>
+<p>For real projects, install the package with the extras you need:</p>
+<pre><code class="lang-sh">pip install contextlift                 # zero deps: SQLite, lint, stats, verdict, MCP
+pip install &quot;contextlift[duckdb,yaml]&quot;  # add [postgres] [snowflake] [databricks] [bigquery] [lookml]</code></pre>
+<h2 id="level-1-initialize-and-lint-what-you-already-have-2-minutes-0">Level 1: Initialize and lint what you already have (2 minutes, $0)</h2>
+<p>Point <code>contextlift init</code> at your local database (and optional dbt project or SQL folder):</p>
+<pre><code class="lang-sh">contextlift init --db warehouse.duckdb --dbt .</code></pre>
+<p><code>init</code> does three things automatically:</p>
+<ol><li>Writes <code>contextlift.yaml</code> with <code>workspace: .contextlift</code> and a default <code>policy:</code> merge gate.</li><li>Introspects local SQLite or DuckDB table and column names (read-only) into starter <code>spec/schema/&lt;table&gt;.json</code> files when <code>spec/schema/</code> is empty.</li><li>Creates <code>spec/rules/00-definitions.md</code> (and bootstraps <code>review/review.csv</code> if dbt verified queries or <code>--sql-dir</code> files are found).</li></ol>
+<p>Add one business rule in <code>spec/rules/00-definitions.md</code>:</p>
+<pre><code class="lang-markdown"># Core business definitions
+- &quot;Active ARR&quot; -&gt; On `subscriptions` (`status = &#x27;active&#x27;`): `SUM(mrr_usd) * 12`.</code></pre>
+<p>Run the free linter and Cross-Layer Conflict Radar before making any paid model call:</p>
+<pre><code class="lang-sh">contextlift lint --spec spec/ --dbt . --db warehouse.duckdb</code></pre>
+<p><code>lint</code> checks rule hygiene, column coverage, cross-layer metric disagreements across Markdown <code>spec/</code>, dbt, Snowflake Semantic Views, Apache Ossie, and LookML, and (when <code>--db</code> is given) live enum literals against warehouse column values. Pass <code>--db-role ROLE</code> on Postgres, Snowflake, Databricks, or BigQuery to enforce read-only role scoping.</p>
+<h2 id="level-2-prove-a-change-on-real-sql-10-minutes">Level 2: Prove a change on real SQL (10 minutes)</h2>
+<p>Every measurement needs a clean gold answer key (<code>golds.csv</code> with <code>id,question,gold_sql</code>). You can bring your own, ingest production agent failures into a Steward review sheet:</p>
+<pre><code class="lang-sh">contextlift ingest-failures --input prod_failures.jsonl --out review/review.csv
+contextlift review --sheet review/review.csv --html --db warehouse.duckdb</code></pre>
+<p>Or mine warehouse query history on BigQuery (filtering for analytical multi-table queries with a scan ceiling):</p>
+<pre><code class="lang-sh">contextlift log --db bq://BILLING --days 90 --min-tables 2 --require-analytical --max-bytes 1GB --out log.csv
+contextlift mine --db bq://BILLING --queries log.csv --out candidates.csv --write-questions</code></pre>
+<p>Before running any agent, audit the gold set and create a sealed split:</p>
+<pre><code class="lang-sh">contextlift gate --db warehouse.duckdb --golds golds.csv --timeout 60
+contextlift split --golds .contextlift/runs/&lt;gate&gt;/outputs/golds_clean.csv \
+  --out-curate-csv curate.csv --out-holdout-csv holdout.csv \
+  --out-curate curate_ids.txt --out-holdout holdout_ids.txt</code></pre>
+<p><code>gate</code> checks every gold statement against 16 defect classes (such as <code>EXEC_FAIL</code>, <code>ZERO_ROWS</code>, <code>WHOLE_ROW</code>, <code>DEGENERATE</code>, and <code>TIMEOUT</code>) and 4 warnings (<code>MISSING_LITERAL</code>, <code>MISSING_ORDER</code>, <code>MISSING_PROJECTION</code>, <code>LITERAL_ON_WRONG_COLUMN</code>).</p>
+<p>Now run one paired evaluation round. Both arms execute the same questions on the same database:</p>
+<pre><code class="lang-sh">contextlift round \
+  --runner openai:gpt-4.1 \
+  --budget 5 \
+  --out round.json \
+  --attestation-out .contextlift/attestation.json</code></pre>
+<p>Tip for small smoke-test sets: by default, <code>round</code> refuses any held-out split too small to prove a +10 point lift before spending money (6 unanimous disagreements is the smallest exact McNemar result with <code>p &lt; 0.05</code>). For a small pilot set of 20 to 30 questions targeting a large fix, declare the larger effect explicitly with <code>--target-lift 50</code>.</p>
+<p>Generate the static verdict report and the pull-request comment:</p>
+<pre><code class="lang-sh">contextlift bundle
+contextlift pr-summary --report round.json</code></pre>
+<ul><li><code>.contextlift/verdict.html</code> opens offline from <code>file://</code> with zero JavaScript.</li><li><code>pr-summary</code> outputs Markdown ready for a GitHub PR comment (or pass <code>--format json</code>).</li></ul>
+<h2 id="level-3-serve-or-compile-what-you-proved-1-command">Level 3: Serve or compile what you proved (1 command)</h2>
+<p>Serve the verified spec directly to Claude Code, Cursor, or any MCP client over local stdio JSON-RPC 2.0:</p>
+<pre><code class="lang-sh">contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json</code></pre>
+<p><code>get_attestation_status</code> verifies the HMAC-SHA256 integrity seal, checks that the live <code>spec/</code> SHA-256 hash matches the attested arm, and reports <code>certified: true</code> only when integrity passed, the spec is unmodified, the verdict is <code>REAL GAIN</code>, and any merge policy passed. Editing a single character in <code>spec/</code> flips <code>attestation_arm_matches</code> and <code>certified</code> to <code>false</code>.</p>
+<p>Or compile the spec back into your warehouse semantic layer:</p>
+<pre><code class="lang-sh">contextlift compile --spec spec/ --target snowflake-yaml --attestation .contextlift/attestation.json --out semantic_view.yaml
+contextlift compile --spec spec/ --target dbt-yaml --out models/semantic_metrics.yml
+contextlift compile --spec spec/ --target ossie --out semantic_model.yaml</code></pre>
+<h2 id="where-to-go-next">Where to go next</h2>
+<ul><li><a href="how-it-works.html">How it works</a>: paired test math, verdicts, safety badges, and pre-flight refusal gates.</li><li><a href="guides/ci.html">CI setup</a>: GitHub Action, pre-commit hooks, merge policies, and attestations.</li><li><a href="guides/connect.html">Warehouses and agents</a>: DuckDB, BigQuery, Postgres, Snowflake, Databricks, and every runner.</li><li><a href="guides/questions.html">Building a gold set</a>: mining, failure ingestion, and the Business Steward review pack.</li><li><a href="reference/cli.html">CLI reference</a>: the 8 core verbs and every grouped command.</li></ul>
+      <nav class="pager" aria-label="Page navigation">
+        <div></div>
+        <div><a href="how-it-works.html">How it works &rarr;</a></div>
+      </nav>
+    </article>
+  </div>
+  <footer>
+    <div>Apache-2.0 · Zero core dependencies · Copyright 2026 Moutasem Akkad</div>
+    <div>
+      <a href="index.html">Home</a> ·
+      <a href="llms.txt">llms.txt</a> ·
+      <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/quickstart.md">Edit on GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>

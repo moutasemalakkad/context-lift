@@ -24,7 +24,7 @@ import re
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DOC = ROOT / "docs" / "PRACTICES.md"
+DOC = ROOT / "docs" / "research" / "PRACTICES.md"
 
 # A measurement is a number with a unit a reader can check. Prose like
 # "usually helps" matches none of these on purpose.
@@ -188,7 +188,7 @@ def test_practice_13_retraction_and_citations_are_accurate():
     the inverted arXiv:2408.07702 paper, drop phantom --force on round, and
     Practice 14 must note the LookML orders.id vs orders.order_id mismatch."""
     body = DOC.read_text(encoding="utf-8")
-    onboarding = (ROOT / "docs" / "ONBOARDING.md").read_text(encoding="utf-8")
+    onboarding = (ROOT / "docs" / "research" / "ONBOARDING.md").read_text(encoding="utf-8")
 
     for name, text in (("PRACTICES.md", body), ("ONBOARDING.md", onboarding)):
         assert "2408.07702" not in text, f"{name} still cites inverted arXiv:2408.07702"

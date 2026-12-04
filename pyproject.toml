@@ -5,14 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "contextlift"
 version = "0.2.1"
-description = "Measure whether curated business context makes a data agent more accurate: mine a gold set, gate it, baseline it, triage the failures, and track each round of enrichment with a guard against climbing on noise."
-readme = "README.md"
+description = "GitHub-native Context CI for AI SQL agents, dbt semantic layers, and enterprise warehouses: lint cross-layer conflicts, prove SQL lift on sealed holdouts, and serve certified context over MCP."
+dynamic = ["readme"]
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Moutasem Akkad", email = "moutasemalakkad@gmail.com" }]
 maintainers = [{ name = "Moutasem Akkad", email = "moutasemalakkad@gmail.com" }]
-keywords = ["text-to-sql", "evaluation", "execution-accuracy", "spider", "bird",
-            "llm-evaluation", "data-catalog", "semantic-layer", "bigquery"]
+keywords = ["text-to-sql", "context-engineering", "semantic-layer", "dbt", "mcp",
+            "sql-evaluation", "duckdb", "snowflake", "bigquery", "data-engineering"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -42,7 +42,7 @@ contextlift = "context_lift.cli:main"
 # `dependencies` into it ("URL `dependencies` must be a string" from hatchling).
 [project.urls]
 Homepage = "https://github.com/moutasemalakkad/context-lift"
-Documentation = "https://github.com/moutasemalakkad/context-lift/blob/main/docs/QUICKSTART.md"
+Documentation = "https://moutasemalakkad.github.io/context-lift/"
 Repository = "https://github.com/moutasemalakkad/context-lift"
 Changelog = "https://github.com/moutasemalakkad/context-lift/blob/main/CHANGELOG.md"
 Issues = "https://github.com/moutasemalakkad/context-lift/issues"
@@ -92,6 +92,9 @@ yaml = ["pyyaml>=6"]
 # skips identically on every machine, so the suite is not lying about them.
 dev = ["pytest>=8.0", "lkml>=1.3.7", "pyyaml>=6", "google-cloud-dataplex>=2.0",
        "duckdb>=1.0", "google-cloud-geminidataanalytics>=0.2"]
+
+[tool.hatch.metadata.hooks.custom]
+path = "scripts/hatch_pypi_readme.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/context_lift"]

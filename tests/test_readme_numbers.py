@@ -90,7 +90,7 @@ def test_the_thelook_case_study_numbers_are_recomputed_from_the_committed_run():
     holdout = report_for(rows, "holdout")
     result = verdict(holdout, curate, target_pp=10.0)
 
-    text = (REPO / "docs" / "CASE_STUDY.md").read_text()
+    text = (REPO / "docs" / "research" / "CASE_STUDY.md").read_text()
     assert "## thelook, the loop closing, 2026-09-10" in text
 
     assert result.word == "REAL GAIN"
@@ -129,7 +129,7 @@ def test_the_case_study_keeps_the_refusal_beside_the_win():
     # Whitespace flattened, because a sentence that wraps across two lines is
     # the same sentence and an assertion that breaks on a reflow teaches
     # people to reflow around the test rather than to keep the claim true.
-    text = " ".join((REPO / "docs" / "CASE_STUDY.md").read_text().split())
+    text = " ".join((REPO / "docs" / "research" / "CASE_STUDY.md").read_text().split())
 
     assert holdout.mcnemar.p_value < 0.05, "round 2 is the provable one"
     assert "held out: 30 questions, +13.3 points, 5 fixed, 1 broke" in text, (
@@ -153,7 +153,7 @@ def test_the_walkthrough_numbers_are_recomputed_from_the_committed_run():
     holdout = report_for(rows, "holdout")
     result = verdict(holdout, curate, target_pp=10.0)
 
-    text = " ".join((REPO / "docs" / "WALKTHROUGH.md").read_text().split())
+    text = " ".join((REPO / "docs" / "research" / "WALKTHROUGH.md").read_text().split())
 
     assert result.word == "REAL GAIN"
     assert f"verdict: {result.word}" in text
@@ -177,7 +177,7 @@ def test_the_walkthrough_shows_the_refusal_before_it_shows_the_win():
     """A walkthrough that only shows the win is an advertisement. This one
     opens on a round that refused to claim anything, because that refusal is
     what makes the second number worth reading."""
-    text = " ".join((REPO / "docs" / "WALKTHROUGH.md").read_text().split())
+    text = " ".join((REPO / "docs" / "research" / "WALKTHROUGH.md").read_text().split())
 
     assert "verdict: UNDERPOWERED" in text
     assert text.index("UNDERPOWERED") < text.index("REAL GAIN"), (
@@ -188,7 +188,7 @@ def test_the_walkthrough_shows_the_refusal_before_it_shows_the_win():
 def test_the_walkthrough_states_what_it_does_not_claim():
     """Two limits, both real: the conventions resolve ambiguity in questions
     the author wrote, and the author wrote the questions too."""
-    text = " ".join((REPO / "docs" / "WALKTHROUGH.md").read_text().split())
+    text = " ".join((REPO / "docs" / "research" / "WALKTHROUGH.md").read_text().split())
 
     assert "not \"the agent learned the business\"" in text
     assert "same person wrote the questions and the context" in text
@@ -202,8 +202,8 @@ def test_the_readme_points_at_both_guides_and_apologises_for_neither():
     not. A visitor reads "the docs are gone" and leaves."""
     text = " ".join((REPO / "README.md").read_text().split())
 
-    assert "docs/QUICKSTART.md" in text
-    assert "docs/WALKTHROUGH.md" in text
+    assert "docs/quickstart.md" in text
+    assert "docs/how-it-works.md" in text
     assert "were deleted on" not in text
     assert "was deleted on" not in text
 
@@ -219,7 +219,7 @@ def test_the_quickstart_says_how_many_defect_classes_the_gate_has():
     warnings = {"MISSING_LITERAL", "MISSING_ORDER", "MISSING_PROJECTION",
                 "LITERAL_ON_WRONG_COLUMN"}
     defects = [n for n in names if n not in warnings]
-    text = (REPO / "docs" / "QUICKSTART.md").read_text()
+    text = (REPO / "docs" / "quickstart.md").read_text()
     assert f"{len(defects)} defect classes" in text, \
         f"the gate has {len(defects)} defect classes; QUICKSTART says otherwise"
     assert f"{len(warnings)} warnings" in text
@@ -232,7 +232,7 @@ def test_every_command_the_quickstart_tells_you_to_run_exists():
 
     from context_lift.cli import _build_parser
     verbs = set(_build_parser()._subparsers._group_actions[0].choices)
-    text = (REPO / "docs" / "QUICKSTART.md").read_text()
+    text = (REPO / "docs" / "quickstart.md").read_text()
     told = set(re.findall(r"contextlift ([a-z][a-z-]*)", text))
     unknown = sorted(told - verbs)
     assert not unknown, f"QUICKSTART names commands that do not exist: {unknown}"
@@ -270,14 +270,15 @@ def test_formats_doc_is_linked_and_matches_schema_constants():
     from context_lift.mine import CANDIDATE_COLUMNS
 
     readme = (REPO / "README.md").read_text()
-    assert "docs/FORMATS.md" in readme
+    assert "docs/reference/cli.md" in readme
+    assert "docs/quickstart.md" in readme
 
-    formats = (REPO / "docs" / "FORMATS.md").read_text()
+    formats = (REPO / "docs" / "reference" / "formats.md").read_text()
     for column in (*DEMAND_COLUMNS, *QUERY_LOG_COLUMNS, *CANDIDATE_COLUMNS,
                    *review.COLUMN_ORDER):
-        assert f"`{column}`" in formats, f"FORMATS.md is missing column {column!r}"
+        assert f"`{column}`" in formats, f"formats.md is missing column {column!r}"
     for code in harness.VERDICT_MEANINGS:
-        assert f"`{code}`" in formats, f"FORMATS.md is missing verdict {code!r}"
+        assert f"`{code}`" in formats, f"formats.md is missing verdict {code!r}"
     assert f"schema_version: {workspace.SCHEMA_VERSION}" in formats
 
 
@@ -324,18 +325,20 @@ def test_the_readme_retracts_the_corrupted_examples_result():
     docs/CASE_STUDY.md (never resurrecting the withdrawn figures as live),
     while docs/CASE_STUDY.md holds the complete postmortem."""
     readme = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
-    case_study = " ".join((REPO / "docs" / "CASE_STUDY.md").read_text(encoding="utf-8").split())
+    results_doc = " ".join((REPO / "docs" / "results.md").read_text(encoding="utf-8").split())
+    case_study = " ".join((REPO / "docs" / "research" / "CASE_STUDY.md").read_text(encoding="utf-8").split())
 
     assert "WITHDRAWN" in readme
     assert "_cmd_classes" in readme
     assert "docs/evidence/classes-thelook-cost.txt" in readme
-    assert "docs/CASE_STUDY.md" in readme
+    assert "docs/results.md" in readme
     assert "one schema, one model, one run" in readme
-    # The full postmortem details remain pinned in docs/CASE_STUDY.md.
-    for token in ("WITHDRAWN", "-27.0 points", "[-37.8, -16.2]", "_cmd_classes",
-                  "_lookups()", "matchedQuery", "0/22", "PRED_ERROR",
-                  "$0.0004", "$0.0002", "-24.3"):
-        assert token in case_study, f"CASE_STUDY.md lost retraction detail {token!r}"
+    # The full postmortem details remain pinned in docs/results.md and docs/research/CASE_STUDY.md.
+    for name, doc_text in (("results.md", results_doc), ("research/CASE_STUDY.md", case_study)):
+        for token in ("WITHDRAWN", "-27.0 points", "[-37.8, -16.2]", "_cmd_classes",
+                      "_lookups()", "matchedQuery", "0/22", "PRED_ERROR",
+                      "$0.0004", "$0.0002", "-24.3"):
+            assert token in doc_text, f"{name} lost retraction detail {token!r}"
 
 
 def test_the_readme_table_notes_boundary_conditions_and_correct_beaver_label():

@@ -6,7 +6,7 @@ opinions.
 
 Written 2026-09-12 from five paid rounds on one enterprise warehouse, four of
 which produced nothing, plus a measured ladder on a public enterprise
-benchmark (`docs/CASE_STUDY.md`).
+benchmark (`docs/research/CASE_STUDY.md`).
 
 Read the first four in order. They are the ones that cost real money to learn.
 
@@ -374,7 +374,7 @@ several weeks nobody did.
 `-24.3 points [-34.8, -13.9]` worked-examples penalty (66% without examples vs
 42% with, 19 fixed and 1 broke) from `contextlift classes --spec
 examples/thelook/spec --golds examples/thelook/golds.csv --run`, and a follow-up
-run in `docs/CASE_STUDY.md` (`docs/evidence/classes-thelook-cost.txt`) reported
+run in `docs/research/CASE_STUDY.md` (`docs/evidence/classes-thelook-cost.txt`) reported
 `-27.0 points [-37.8, -16.2]` and a cost-per-correct halving from `$0.0004` to
 `$0.0002`. **Both figures and the cost-per-correct doubling are invalid and
 withdrawn.**
@@ -394,7 +394,7 @@ likewise await live re-measurement with the fixed `_cmd_classes`.
 
 - On the 596-question BEAVER holdout (scored via `generate` and `ablate`, not
   `classes` or CA API), a leak-checked, retrieved worked-example bank measured
-  **+6.9 points** (`p < 0.0001`, `docs/CASE_STUDY.md`), and on the committed
+  **+6.9 points** (`p < 0.0001`, `docs/research/CASE_STUDY.md`), and on the committed
   69-question seed-77 holdout (`examples/beaver/result.json`) verified-query
   examples measured **+10.1 points per question** `[+0.2, +21.8]` (`p = 0.0391`).
 - In the published LLM literature, irrelevant or distracting context degrades
@@ -423,7 +423,7 @@ live with the fixed `_cmd_classes`.
 - **The direction of practice 4's cost line** is unresolved: 17 questions got
   cheaper, 13 dearer, `p = 0.5847`.
 - **No customer-written context has been measured by this framework yet.** The
-  ladder in `docs/CASE_STUDY.md` used a public benchmark's own human
+  ladder in `docs/research/CASE_STUDY.md` used a public benchmark's own human
   annotations. That is the open item, and practice 2 is how it gets closed.
 
 ## 14. A semantic layer is not written business context. Measure its description share before trusting it.
@@ -438,7 +438,7 @@ join paths, and no meaning.
 scored on 102 questions it produced **+2.0 points, NOT PROVEN (p = 0.6875),
 safety MIXED** (4 fixed, 2 broke). By contrast, the committed hand-written
 rules round for the same dataset measured **+20.0 points** held out
-(`p = 0.0312`, `docs/WALKTHROUGH.md`). Full LookML output:
+(`p = 0.0312`, `docs/research/WALKTHROUGH.md`). Full LookML output:
 `examples/thelook/lookml-arm/round-2026-09-12.txt`.
 
 **Legacy 2022 schema mismatch caveat.** Looker's 2022-02-09 LookML project also

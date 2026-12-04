@@ -916,13 +916,13 @@ def test_secret_scan_handles_filenames_with_spaces_and_non_ascii(tmp_path):
 
 
 def test_security_doc_covers_v02_guardrails_and_uses_plain_prose():
-    doc = (ROOT / "docs" / "SECURITY-AND-DATA.md").read_text(encoding="utf-8")
+    doc = (ROOT / "docs" / "security.md").read_text(encoding="utf-8")
 
     # Zero em-dashes, zero en-dashes, zero emojis.
-    assert "\u2014" not in doc, "em-dash found in docs/SECURITY-AND-DATA.md"
-    assert "\u2013" not in doc, "en-dash found in docs/SECURITY-AND-DATA.md"
+    assert "\u2014" not in doc, "em-dash found in docs/security.md"
+    assert "\u2013" not in doc, "en-dash found in docs/security.md"
     assert not re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", doc), (
-        "emoji found in docs/SECURITY-AND-DATA.md"
+        "emoji found in docs/security.md"
     )
 
     for required in (
@@ -937,4 +937,4 @@ def test_security_doc_covers_v02_guardrails_and_uses_plain_prose():
         "contextlift scan",
         "git ls-files -z",
     ):
-        assert required in doc, f"docs/SECURITY-AND-DATA.md missing {required!r}"
+        assert required in doc, f"docs/security.md missing {required!r}"

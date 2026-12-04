@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security and data handling · contextlift</title>
+  <link rel="canonical" href="https://moutasemalakkad.github.io/context-lift/security.html">
+  <style>
+
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --border-soft: #21262d;
+      --ink: #e6edf3;
+      --muted: #9198a1;
+      --green: #3fb950;
+      --green-bg: rgba(63, 185, 80, 0.14);
+      --red: #f85149;
+      --red-bg: rgba(248, 81, 73, 0.14);
+      --blue: #58a6ff;
+      --code-bg: #161b22;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f6f8fa;
+        --border: #d0d7de;
+        --border-soft: #eaeef2;
+        --ink: #1f2328;
+        --muted: #59636e;
+        --green: #1a7f37;
+        --green-bg: rgba(26, 127, 55, 0.10);
+        --red: #cf222e;
+        --red-bg: rgba(207, 34, 46, 0.10);
+        --blue: #0969da;
+        --code-bg: #f6f8fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      background: var(--code-bg);
+      border: 1px solid var(--border-soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    pre {
+      margin: 16px 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      line-height: 1.5;
+    }
+    pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-size: 13px;
+    }
+    .topbar {
+      border-bottom: 1px solid var(--border-soft);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .topbar-brand img { height: 28px; width: auto; display: block; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover, .nav-links a.active { color: var(--ink); text-decoration: none; }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin: 16px 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td {
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border-soft);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .num { white-space: nowrap; }
+    .sub-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+    .badge-red { background: var(--red-bg); color: var(--red); }
+    .badge-muted { background: var(--surface); color: var(--muted); }
+    .doc-img, .card-img {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      display: block;
+    }
+    figure { margin: 20px 0; }
+    footer {
+      max-width: 1120px;
+      margin: 56px auto 0;
+      padding: 20px 24px 40px;
+      border-top: 1px solid var(--border-soft);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .doc-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 44px;
+    }
+    @media (max-width: 820px) {
+      .doc-shell { grid-template-columns: 1fr; gap: 24px; }
+    }
+    .sidebar { font-size: 13.5px; }
+    .side-group { margin-bottom: 20px; }
+    .side-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px;
+    }
+    .sidebar ul { list-style: none; margin: 0; padding: 0; }
+    .sidebar li { margin: 3px 0; }
+    .sidebar a {
+      display: block; padding: 4px 8px; border-radius: 5px; color: var(--muted);
+    }
+    .sidebar a:hover { color: var(--ink); background: var(--surface); text-decoration: none; }
+    .sidebar a.current { color: var(--ink); font-weight: 600; background: var(--surface); }
+    article { min-width: 0; max-width: 760px; }
+    article h1 { font-size: 28px; margin: 0 0 14px; letter-spacing: -0.4px; line-height: 1.25; }
+    article h2 { font-size: 20px; margin: 32px 0 10px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+    article h3 { font-size: 16px; margin: 22px 0 8px; }
+    article p { margin: 0 0 14px; }
+    article ul, article ol { margin: 0 0 16px; padding-left: 22px; }
+    article li { margin: 5px 0; }
+    .pager {
+      margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--border-soft);
+      display: flex; justify-content: space-between; gap: 16px; font-size: 14px; font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="index.html" aria-label="contextlift home">
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+        <img src="assets/wordmark-dark.svg" alt="contextlift">
+      </picture>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="quickstart.html">Quickstart</a>
+      <a href="how-it-works.html">How it works</a>
+      <a href="guides/ci.html">Guides</a>
+      <a href="reference/cli.html">Reference</a>
+      <a href="results.html">Results</a>
+      <a href="security.html" class="active">Security</a>
+      <a href="verdict.html">Live Verdict</a>
+      <a href="steward_review.html">Steward Pack</a>
+      <a href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
+    </nav>
+  </header>
+  <div class="doc-shell">
+    <aside class="sidebar" aria-label="Documentation">
+      <div class="side-group"><div class="side-title">Start</div><ul><li><a href="quickstart.html">Quickstart</a></li><li><a href="how-it-works.html">How it works</a></li></ul></div><div class="side-group"><div class="side-title">Guides</div><ul><li><a href="guides/ci.html">CI setup</a></li><li><a href="guides/connect.html">Warehouses and agents</a></li><li><a href="guides/questions.html">Building a gold set</a></li><li><a href="guides/semantic-layers.html">Semantic layers and MCP</a></li><li><a href="guides/extending.html">Extending contextlift</a></li></ul></div><div class="side-group"><div class="side-title">Reference</div><ul><li><a href="reference/cli.html">CLI reference</a></li><li><a href="reference/formats.html">File formats</a></li><li><a href="results.html">Empirical results</a></li><li><a href="security.html" class="current">Security</a></li></ul></div>
+    </aside>
+    <article>
+<h1 id="security-and-data-handling">Security and data handling</h1>
+<p>Written for a security reviewer who has not read the source. Every claim names the function or constant that implements it, and <code>tests/test_security_doc.py</code> fails if any cited symbol stops existing.</p>
+<h2 id="summary">Summary</h2>
+<div class="table-wrap"><table><thead><tr><th>Question</th><th>Answer</th></tr></thead><tbody><tr><td>Does <code>contextlift</code> write to your warehouse?</td><td><strong>No.</strong> Every SQL statement runs through <code>read_only_violation</code> before execution across all executors.</td></tr><tr><td>Can predicted SQL read local files off disk?</td><td><strong>No.</strong> Filesystem reader functions are refused by name, and <code>DuckDBExecutor</code> enforces <code>disabled_filesystems=&#x27;LocalFileSystem&#x27;</code> plus <code>lock_configuration=true</code>.</td></tr><tr><td>Does data leave your network?</td><td><strong>Only to the warehouse and model endpoint you configure.</strong> There is zero telemetry, analytics, or phone-home.</td></tr><tr><td>Does the optional LLM judge send raw result rows?</td><td><strong>No, not by default.</strong> <code>judge.py</code> sets <code>allow_rows=False</code> unless you opt in explicitly with <code>--judge-allow-rows</code>.</td></tr><tr><td>Where are artifacts stored?</td><td>Locally under <code>--workspace</code> (with <code>0o600</code> permissions on caches and ledgers, plus <code>--hash-only-cache</code> to keep raw rows off disk).</td></tr><tr><td>What is written into Knowledge Catalog?</td><td>Allowlisted hashes, timestamp, runner/model metadata, and gate outcomes only. No questions, SQL, or rows.</td></tr><tr><td>Does <code>serve-mcp</code> open a network port?</td><td><strong>No.</strong> <code>CertifiedContextMCPServer</code> communicates strictly over local stdio JSON-RPC 2.0.</td></tr></tbody></table></div>
+<h2 id="three-data-channels">Three data channels</h2>
+<ol><li><strong>Your warehouse (<code>executor.py</code>).</strong> <code>read_only_violation</code> runs before every query in <code>SQLiteExecutor</code>, <code>DuckDBExecutor</code>, <code>BigQueryExecutor</code>, <code>PostgresExecutor</code>, <code>SnowflakeExecutor</code>, and <code>DatabricksExecutor</code>. It strips comments, masks string literals first (so semicolons inside quoted values do not false-trigger), and rejects anything other than a single <code>SELECT</code> or <code>WITH</code> statement, any write keyword (including inside data-changing CTEs like <code>WITH t AS (DELETE ...)</code>), and external escape functions (<code>EXTERNAL_QUERY</code>, <code>COPY</code>, <code>PUT</code>, <code>GET</code>, <code>CALL</code>, and DuckDB filesystem functions such as <code>read_text</code>, <code>read_csv</code>, <code>read_parquet</code>, <code>read_blob</code>, <code>read_json</code>). <code>DuckDBExecutor</code> additionally opens <code>read_only=True</code>, sets <code>disabled_filesystems=&#x27;LocalFileSystem&#x27;</code>, and locks configuration. Pass <code>--db-role</code> to enforce read-only role scoping (<code>SET LOCAL ROLE</code> on Postgres, <code>role=</code> on Snowflake, caller role metadata on Databricks and BigQuery).</li><li><strong>Your model service (<code>runners/</code>).</strong> Sends table/column descriptions, authored rules, terms, worked examples, joins, and question text (for Google Cloud Conversational Analytics, assembled by <code>build_inline_context</code> in <code>runners/ca_api.py</code>). - <strong>SSRF guard (<code>_validate_base_url</code> in <code>runners/openai_compat.py</code>)</strong>: blocks cloud metadata (<code>169.254.0.0/16</code>, <code>metadata.google.internal</code>), IPv6 link-local (<code>fe80::/10</code>), <code>0.0.0.0</code>, and non-loopback RFC1918 private IPs by default while allowing loopback (<code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>) for local Ollama/vLLM. Pass <code>--allow-private-endpoint</code> only for trusted internal VPC proxies. - <strong>Command runners (<code>backends.py</code>)</strong>: <code>--backend command</code> / <code>--runner command</code> splits argv with <code>shlex.split</code> and invokes <code>subprocess.run(..., shell=False)</code> (never <code>shell=True</code>). - <strong>LLM judge (<code>judge.py</code>)</strong>: defaults to <code>allow_rows=False</code> (sending only SQL, row counts, and column types/names). Raw sample rows are sent only with <code>--judge-allow-rows</code>.</li><li><strong>Explicit export (<code>contextlift share</code>).</strong> Allowlist-first export in <code>share.py</code> followed by Unicode NFC case-folded leak scanning (<code>find_leaks</code>) that refuses the export if any customer identifier appears.</li></ol>
+<h2 id="spend-controls-and-confirmation-gates">Spend controls and confirmation gates</h2>
+<ul><li><strong>Forbidden projects</strong>: <code>CONTEXTLIFT_FORBIDDEN_PROJECTS</code> (checked by <code>refuse_forbidden_project</code> in <code>backends.py</code>) blocks billing against matching project prefixes before any call runs.</li><li><strong>Interactive confirmation</strong>: <code>confirm_paid</code> and <code>confirm_holdout_read</code> (<code>confirm.py</code>) prompt via <code>ask_tty</code>, which opens <code>/dev/tty</code> directly (separate <code>O_RDONLY</code>/<code>O_WRONLY</code> descriptors) so piped stdin (<code>echo RUN | contextlift ...</code>) and non-PTY shells cannot approve paid runs or second holdout reads. Zero, negative, <code>NaN</code>, and infinite <code>--budget</code> values are refused; explicit <code>$0.00</code> offline replays run without prompts.</li><li><strong>CI approval tokens</strong>: non-interactive pipelines can set <code>CONTEXTLIFT_APPROVAL_SECRET</code> (HMAC-SHA256 bound to <code>paid:&lt;budget&gt;</code> or <code>holdout:&lt;workspace&gt;</code>) or <code>CONTEXTLIFT_APPROVAL_EXPECTED</code> paired with <code>CONTEXTLIFT_APPROVAL_TOKEN</code>. When configured, <code>--yes</code> alone cannot bypass verification, and tokens are never written to manifests.</li><li><strong>Static report safety</strong>: <code>verdict.html</code> (<code>bundle.py</code>) contains zero <code>&lt;script&gt;</code> tags and zero inline event handlers (<code>onclick</code>, <code>javascript:</code>, <code>onerror</code>, <code>onload</code>).</li></ul>
+<h2 id="knowledge-catalog-provenance-allowlist-provenance-py">Knowledge Catalog provenance allowlist (<code>provenance.py</code>)</h2>
+<p>When running <code>contextlift catalog-push</code>, the provenance aspect is readable by any <code>catalogViewer</code> and by agents through <code>MCP</code>. Every field written by <code>Provenance</code> today:</p>
+<p><code>arm_control_hash</code>, <code>arm_treatment_hash</code>, <code>gates</code>, <code>k_repeats</code>, <code>measured_at</code>, <code>model_alias</code>, <code>overview_hash</code>, <code>queries_hash</code>, <code>round_id</code>, <code>runner</code>, <code>served_state</code>.</p>
+<p>Three controls bound that payload:</p>
+<ul><li><code>ALLOWED_KEYS</code> allows exactly <code>19</code> keys and drops anything else. It also permits <code>table_lift_pp</code>, <code>table_ci_low_pp</code>, <code>table_ci_high_pp</code>, <code>regressions</code>, <code>recall_misses</code>, <code>terms_hash</code>, <code>question_set_hash</code>, and <code>schema_hash</code> (none of which are set by <code>Provenance</code> today, but the allowlist is the real future bound).</li><li><code>MAX_STRING</code> is <code>80</code> characters to keep free-form prose, SQL, and questions out of catalog aspects.</li><li><code>check_payload</code> recursively inspects nested mappings/lists and refuses oversized values rather than truncating.</li></ul>
+<h2 id="workspace-hygiene-pii-redaction-and-secret-scanning">Workspace hygiene, PII redaction, and secret scanning</h2>
+<ul><li><code>protect_runs_from_git</code> (<code>workspace.py</code>) writes <code>*</code> to <code>runs/.gitignore</code>; fresh workspaces get a root <code>.gitignore</code> (<code>WORKSPACE_GITIGNORE</code>), and <code>git_exposure_warning</code> warns when an existing repo <code>.gitignore</code> leaves <code>index.json</code> or <code>contextlift.json</code> exposed.</li><li>Sensitive caches (<code>cache/golds.json</code>), checkpoints, and the atomic <code>fcntl.flock</code> holdout ledger (<code>holdout_ledger.json</code>) are created with POSIX <code>0o600</code> permissions. Pass <code>--hash-only-cache</code> to store canonical result SHA-256 digests instead of raw query rows.</li><li><code>ingest-failures</code> scrubs emails, SSNs, phone numbers, card numbers, and bearer tokens before writing <code>review.csv</code>.</li><li>Spreadsheet CSV exports apply <code>csv_safe_cell</code> (<code>csv_safe.py</code>) to neutralize Excel/Calc formula prefixes (<code>=</code>, <code>+</code>, <code>-</code>, <code>@</code>, <code>\t</code>, <code>\r</code>, <code>\n</code>).</li><li><code>contextlift scan</code> (<code>secret_scan.py</code>) scans staged diffs, commit ranges, full history, or all tracked files (via NUL-delimited <code>git ls-files -z</code> so paths with spaces or Unicode are never skipped).</li><li><code>attestation.json</code> (<code>attest.py</code>) provides deterministic hash chaining and symmetric HMAC-SHA256 integrity seals (with CI <code>signer</code> and <code>ci_run_url</code> metadata when run in GitHub Actions), not asymmetric PKI or hardware-backed signing.</li></ul>
+<h2 id="limits-what-this-does-not-do">Limits. What this does not do</h2>
+<ul><li><strong>It does not sandbox the model service.</strong> Table names, column descriptions, rules, and questions reach the model endpoint you configure; evaluating an agent requires talking to it.</li><li><strong>It does not encrypt the workspace at rest.</strong> It applies <code>0o600</code> permissions and offers <code>--hash-only-cache</code>, relying on your OS disk encryption beyond that.</li><li><strong><code>/dev/tty</code> does not stop a local process that can allocate a PTY.</strong> It stops piped stdin and non-PTY subshells, but a local agent allowed to spawn a PTY can write <code>RUN</code>. Enforce hard limits with <code>--budget</code>, <code>CONTEXTLIFT_APPROVAL_SECRET</code>, and cloud billing quotas.</li><li><strong><code>--yes</code> is a real bypass.</strong> It requires a positive finite <code>--budget</code> and is recorded as <code>waived</code> with argv in the manifest, and it remains a bypass unless <code>CONTEXTLIFT_APPROVAL_SECRET</code> is configured.</li><li><strong>The read-only rail is a text check, not a database privilege.</strong> Pair <code>read_only_violation</code> with a least-privilege read-only <code>--db-role</code> and database user.</li><li><strong>Beta cloud connectors (<code>PostgresExecutor</code>, <code>SnowflakeExecutor</code>, <code>DatabricksExecutor</code>).</strong> Verified offline with fail-closed SQL rails and mocked drivers; pair with a read-only database role in production.</li><li><strong>No third-party audit.</strong> Nobody outside this project has completed an independent formal security audit.</li></ul>
+<h2 id="iam-per-command-google-cloud">IAM, per command (Google Cloud)</h2>
+<p>Derived from the client calls each command makes. <strong>Not yet verified against a live estate for every row</strong>: rows marked <code>verified</code> ran on a real project; rows marked <code>derived</code> come from code inspection. Run <code>contextlift doctor --explain</code> to decode live refusals (including VPC Service Controls perimeter blocks).</p>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>Required roles</th><th>Status</th></tr></thead><tbody><tr><td><code>demo</code>, <code>doctor</code></td><td>None</td><td>verified</td></tr><tr><td><code>gate</code>, <code>score</code>, <code>round</code> on <code>bq://</code></td><td><code>roles/bigquery.jobUser</code> (billing), <code>roles/bigquery.dataViewer</code> (datasets)</td><td>verified</td></tr><tr><td><code>log</code></td><td><code>roles/bigquery.resourceViewer</code></td><td>verified</td></tr><tr><td><code>round</code> (<code>ca-api</code>)</td><td><code>roles/geminidataanalytics.dataAgentUser</code> + BigQuery roles above</td><td>verified</td></tr><tr><td><code>catalog-pull</code>, <code>catalog-list</code></td><td><code>roles/dataplex.catalogViewer</code></td><td>verified</td></tr><tr><td><code>catalog-push</code>, <code>catalog-rollback</code></td><td><code>roles/dataplex.catalogEditor</code>, <code>roles/dataplex.aspectTypeOwner</code> (once)</td><td>derived</td></tr><tr><td><code>sentinel</code></td><td><code>catalog-push</code> + <code>ca-api</code> roles</td><td>derived</td></tr><tr><td><code>eval-room</code></td><td><code>roles/bigquery.dataEditor</code> on the evaluation project only</td><td>derived</td></tr></tbody></table></div>
+      <nav class="pager" aria-label="Page navigation">
+        <div><a href="results.html">&larr; Empirical results</a></div>
+        <div></div>
+      </nav>
+    </article>
+  </div>
+  <footer>
+    <div>Apache-2.0 · Zero core dependencies · Copyright 2026 Moutasem Akkad</div>
+    <div>
+      <a href="index.html">Home</a> ·
+      <a href="llms.txt">llms.txt</a> ·
+      <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/security.md">Edit on GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>

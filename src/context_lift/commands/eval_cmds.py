@@ -1136,7 +1136,12 @@ def _cmd_round(args: argparse.Namespace) -> int:
         curate_gold_sql = [g.gold_sql for g in golds if g.id not in holdout_id_set]
         if getattr(args, "db", None):
             try:
-                lint_report = _lint_with_db(authored, gold_sql=curate_gold_sql, db=args.db)
+                lint_report = _lint_with_db(
+                    authored,
+                    gold_sql=curate_gold_sql,
+                    db=args.db,
+                    db_role=getattr(args, "db_role", None),
+                )
             except (OSError, ValueError, RuntimeError, ModuleNotFoundError):
                 lint_report = _lint(authored, curate_gold_sql)
                 lint_report.skipped.append(
@@ -2666,19 +2671,34 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     spec = _spec_for(args) if has_spec else None
     gold_sql = None
     if args.golds:
-        _require_file(args.golds, "the gold set CSV (--golds)")
-        gold_sql = [row["gold_sql"]
-                    for row in csv.DictReader(open(args.golds, newline=""))]
+        raw_argv = list(getattr(args, "_raw_argv", ()) or ())
+        golds_explicit = any(
+            tok == "--golds" or tok.startswith("--golds=") for tok in raw_argv
+        )
+        if golds_explicit or pathlib.Path(args.golds).is_file():
+            _require_file(args.golds, "the gold set CSV (--golds)")
+            gold_sql = [row["gold_sql"]
+                        for row in csv.DictReader(open(args.golds, newline=""))]
 
+    db_role = getattr(args, "db_role", None)
+    executor = _executor_for(args, None) if getattr(args, "db", None) else None
     if layers:
         report = lint_cross_layer(
             layers,
             spec=spec,
             gold_sql=gold_sql,
             db=getattr(args, "db", None),
+            db_role=db_role,
+            executor=executor,
         )
-    elif getattr(args, "db", None):
-        report = lint_with_db(spec, gold_sql=gold_sql, db=args.db)
+    elif executor is not None:
+        report = lint_with_db(
+            spec,
+            executor=executor,
+            gold_sql=gold_sql,
+            db=args.db,
+            db_role=db_role,
+        )
     else:
         report = lint(spec, gold_sql)
 

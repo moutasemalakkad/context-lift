@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import pathlib
+import re
 from dataclasses import dataclass
 
 from .csv_safe import csv_safe_row
@@ -30,6 +32,7 @@ class InitResult:
     candidates_path: str | None
     candidates_count: int
     next_commands: tuple[str, ...]
+    schemas_written: int = 0
 
 
 def _detect_local_db(root: pathlib.Path) -> str | None:
@@ -64,10 +67,106 @@ def _collect_sql_dir_candidates(sql_dir: pathlib.Path) -> list[tuple[str, str, s
     return found
 
 
+def _introspect_local_schemas(
+    root: pathlib.Path,
+    db_spec: str | None,
+    schema_dir: pathlib.Path,
+) -> int:
+    """Best-effort read-only schema introspection for local SQLite or DuckDB files.
+
+    Writes starter `spec/schema/<table>.json` files only when `schema/` has no
+    schema files yet. Fails quietly when the DB is remote, unreachable, or its
+    optional driver extra is not installed.
+    """
+    if not db_spec:
+        return 0
+    existing = [
+        p for p in schema_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".json", ".yaml", ".yml")
+    ] if schema_dir.is_dir() else []
+    if existing:
+        return 0
+
+    from .backends_db import describe_tables, make_executor, parse_db_spec
+
+    parsed = parse_db_spec(db_spec)
+    if parsed.kind not in ("sqlite", "duckdb"):
+        return 0
+
+    if parsed.kind == "duckdb":
+        raw = parsed.spec[len("duckdb://"):] if parsed.spec.startswith("duckdb://") else parsed.spec
+        while raw.startswith("//"):
+            raw = raw[1:]
+    else:
+        raw = parsed.spec
+
+    if not raw or raw == ":memory:":
+        return 0
+
+    candidate = pathlib.Path(raw)
+    if not candidate.is_absolute():
+        if (root / candidate).is_file():
+            candidate = (root / candidate).resolve()
+        elif candidate.is_file():
+            candidate = candidate.resolve()
+        else:
+            return 0
+    elif not candidate.is_file():
+        return 0
+
+    resolved_uri = f"duckdb://{candidate}" if parsed.kind == "duckdb" else str(candidate)
+    executor = None
+    try:
+        executor = make_executor(resolved_uri, timeout_seconds=10.0)
+        tables = describe_tables(executor)
+    except Exception:  # noqa: BLE001 - best-effort bootstrap
+        return 0
+    finally:
+        if executor is not None and hasattr(executor, "close"):
+            try:
+                executor.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    written = 0
+    bare_counts: dict[str, int] = {}
+    for tbl in tables:
+        bare_counts[tbl.name] = bare_counts.get(tbl.name, 0) + 1
+
+    for tbl in tables:
+        if tbl.name.startswith("sqlite_"):
+            continue
+        if (
+            parsed.kind == "duckdb"
+            and tbl.dataset
+            and tbl.dataset.lower() != "main"
+        ) or (tbl.dataset and bare_counts.get(tbl.name, 0) > 1):
+            stem = f"{tbl.dataset}.{tbl.name}"
+        else:
+            stem = tbl.name
+        if not stem or "/" in stem or "\\" in stem or ".." in stem or re.search(r"\s", stem):
+            continue
+        cols = {
+            c.name: {
+                "description": c.description or "",
+                **({"data_type": c.data_type} if c.data_type else {}),
+            }
+            for c in tbl.columns
+        }
+        payload = {
+            "description": tbl.description or "",
+            "columns": cols,
+        }
+        atomic_write_text(schema_dir / f"{stem}.json", json.dumps(payload, indent=2) + "\n")
+        written += 1
+    return written
+
+
 def run_init(
     directory: str | pathlib.Path = ".",
     *,
     db: str | None = None,
+    dbt: str | pathlib.Path | None = None,
     sql_dir: str | pathlib.Path | None = None,
     force: bool = False,
 ) -> InitResult:
@@ -76,11 +175,27 @@ def run_init(
     root.mkdir(parents=True, exist_ok=True)
 
     detected_db = db or _detect_local_db(root)
-    detected_dbt = (root / "dbt_project.yml").is_file()
+    dbt_target: pathlib.Path | None = None
+    dbt_cli_arg = "."
+    if dbt is not None:
+        cand = pathlib.Path(dbt)
+        if not cand.is_absolute() and not cand.exists() and (root / cand).exists():
+            cand = root / cand
+        if not cand.exists():
+            raise SystemExit(f"--dbt path does not exist: {dbt}")
+        detected_dbt = True
+        dbt_target = cand
+        dbt_cli_arg = str(dbt)
+    else:
+        detected_dbt = (root / "dbt_project.yml").is_file()
+        dbt_target = root if detected_dbt else None
+
     spec_rel = _detect_spec_dir(root)
     spec_dir = root / spec_rel
     (spec_dir / "rules").mkdir(parents=True, exist_ok=True)
     (spec_dir / "schema").mkdir(parents=True, exist_ok=True)
+
+    schemas_written = _introspect_local_schemas(root, detected_db, spec_dir / "schema")
 
     starter_rule = spec_dir / "rules" / "00-definitions.md"
     if not starter_rule.exists():
@@ -93,11 +208,11 @@ def run_init(
 
     # Bootstrap candidates from dbt project and/or --sql-dir
     candidates: list[tuple[str, str, str]] = []
-    if detected_dbt:
+    if detected_dbt and dbt_target is not None:
         try:
             from .semantic import read_dbt
 
-            dbt_model = read_dbt(root)
+            dbt_model = read_dbt(dbt_target)
             for idx, (q, sql) in enumerate(dbt_model.verified_queries, start=1):
                 candidates.append((f"dbt{idx:03d}", q, sql))
             for idx, (q, _metric) in enumerate(dbt_model.to_candidates()[:10], start=1):
@@ -151,7 +266,7 @@ def run_init(
 
     lint_cmd = (
         f"contextlift lint --spec {spec_rel}/"
-        + (" --dbt ." if detected_dbt else "")
+        + (f" --dbt {dbt_cli_arg}" if detected_dbt else "")
         + (f" --db {detected_db}" if detected_db else "")
     )
     review_cmd = (
@@ -174,4 +289,5 @@ def run_init(
         candidates_path=candidates_path,
         candidates_count=len(candidates),
         next_commands=(lint_cmd, review_cmd, round_cmd),
+        schemas_written=schemas_written,
     )

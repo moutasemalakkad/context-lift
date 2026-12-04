@@ -920,7 +920,7 @@ def test_release_workflow_creates_github_release_with_contents_write():
 
 
 def test_case_study_no_longer_claims_quickstart_was_deleted():
-    case_study = (REPO_ROOT / "docs" / "CASE_STUDY.md").read_text(encoding="utf-8")
-    assert (REPO_ROOT / "docs" / "QUICKSTART.md").is_file()
+    case_study = (REPO_ROOT / "docs" / "research" / "CASE_STUDY.md").read_text(encoding="utf-8")
+    assert (REPO_ROOT / "docs" / "quickstart.md").is_file()
     assert "when that file was deleted" not in case_study
     assert "QUICKSTART.md" in case_study

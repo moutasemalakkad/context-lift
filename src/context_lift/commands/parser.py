@@ -2057,6 +2057,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         help="also check every quoted enum literal in the rules against the live "
              "column values (SQLite, DuckDB or bq://). Off by default, so plain "
              "lint stays free and offline")
+    lint_p.add_argument(
+        "--db-role", default=None, metavar="ROLE",
+        help="Explicit warehouse caller role / identity for RLS & masking policy honoring "
+             "(Postgres SET ROLE, Snowflake role=, Databricks caller header, BigQuery metadata)")
     lint_p.add_argument("--json", action="store_true")
     lint_p.set_defaults(func=_cmd_lint)
 
@@ -2212,6 +2216,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     init_p.add_argument("--dir", default=".", metavar="DIR",
                         help="target project directory (default: current directory)")
     init_p.add_argument("--db", default=None, help=DB_HELP)
+    init_p.add_argument("--dbt", default=None, metavar="PATH",
+                        help="optional dbt project directory, schema/MetricFlow YAML, or target/manifest.json")
     init_p.add_argument("--sql-dir", default=None, metavar="DIR",
                         help="optional folder of .sql files to bootstrap initial gold candidates")
     init_p.add_argument("--force", action="store_true",

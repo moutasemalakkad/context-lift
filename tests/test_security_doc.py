@@ -20,7 +20,7 @@ import re
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DOC = ROOT / "docs" / "SECURITY-AND-DATA.md"
+DOC = ROOT / "docs" / "security.md"
 
 
 def flat(text: str) -> str:

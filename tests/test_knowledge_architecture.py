@@ -20,7 +20,7 @@ import pathlib
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DOC = ROOT / "docs" / "CONTEXT-SOURCES.md"
+DOC = ROOT / "docs" / "research" / "CONTEXT-SOURCES.md"
 ROUNDTRIP = ROOT / "docs" / "evidence" / "kc-roundtrip.txt"
 PROBE = ROOT / "docs" / "evidence" / "glossary-tiers.json"
 
@@ -122,7 +122,7 @@ def test_every_practice_the_decision_table_cites_actually_exists(doc):
     a practice number that does not exist reads as evidence and is not."""
     import re
 
-    practices = (ROOT / "docs" / "PRACTICES.md").read_text()
+    practices = (ROOT / "docs" / "research" / "PRACTICES.md").read_text()
     numbers = {int(n) for n in re.findall(r"^## (\d+)\.", practices, re.M)}
     assert numbers, "no numbered practices found to cite"
 

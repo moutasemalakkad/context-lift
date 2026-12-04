@@ -1745,6 +1745,7 @@ def lint_with_db(
     gold_sql: list[str] | None = None,
     *,
     db: str | None = None,
+    db_role: str | None = None,
     max_distinct: int = 200,
 ) -> LintReport:
     """Run free static `lint(spec, gold_sql)` plus live `--db` enum literal checks.
@@ -1755,7 +1756,7 @@ def lint_with_db(
     report = lint(spec, gold_sql)
     if executor is None and db:
         from .backends_db import make_executor
-        executor = make_executor(db)
+        executor = make_executor(db, db_role=db_role)
     if executor is None:
         report.skipped.append(
             "invalid enum literal: no database (--db) was given, so rule "
@@ -1792,6 +1793,7 @@ def lint_cross_layer(
     spec=None,
     gold_sql: list[str] | None = None,
     db: str | None = None,
+    db_role: str | None = None,
     executor=None,
     max_distinct: int = 200,
 ) -> LintReport:
@@ -1807,7 +1809,14 @@ def lint_cross_layer(
     combined_report = LintReport()
     if spec is not None:
         base_rep = (
-            lint_with_db(spec, executor=executor, gold_sql=gold_sql, db=db, max_distinct=max_distinct)
+            lint_with_db(
+                spec,
+                executor=executor,
+                gold_sql=gold_sql,
+                db=db,
+                db_role=db_role,
+                max_distinct=max_distinct,
+            )
             if (db or executor is not None)
             else lint(spec, gold_sql)
         )
@@ -1834,7 +1843,7 @@ def lint_cross_layer(
 
     if executor is None and db:
         from .backends_db import make_executor
-        executor = make_executor(db)
+        executor = make_executor(db, db_role=db_role)
 
     for layer_name, sem_model in layers:
         layer_spec = semantic_model_to_spec(sem_model, label=layer_name)

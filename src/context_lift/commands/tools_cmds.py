@@ -325,6 +325,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     res = run_init(
         getattr(args, "dir", ".") or ".",
         db=getattr(args, "db", None),
+        dbt=getattr(args, "dbt", None),
         sql_dir=getattr(args, "sql_dir", None),
         force=bool(getattr(args, "force", False)),
     )
@@ -335,8 +336,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print(f"  spec   : {res.spec_dir}")
     if res.detected_db:
         print(f"  db     : {res.detected_db}")
+    if res.schemas_written:
+        print(f"  schema : introspected {res.schemas_written} table(s) into {res.spec_dir}/schema/")
     if res.detected_dbt:
-        print("  dbt    : detected dbt_project.yml")
+        print("  dbt    : detected dbt project / semantic layer")
     if res.candidates_path:
         print(f"  golds  : bootstrapped {res.candidates_count} candidate(s) -> {res.candidates_path}")
     print("\nnext 3 steps:")

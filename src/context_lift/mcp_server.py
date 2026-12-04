@@ -20,7 +20,7 @@ import sys
 from typing import Any, BinaryIO
 
 from . import __version__
-from .attest import verify_attestation
+from .attest import attestation_spec_match, certification_status, verify_attestation
 from .export import Spec, build_arms
 from .runners import Arm
 
@@ -197,14 +197,24 @@ class CertifiedContextMCPServer:
 
         if name == "get_attestation_status":
             att = self.attestation or {}
-            att_arm = (att.get("arms") or {}).get("treatment_arm_id")
-            arm_matches = (att_arm == self.arm.arm_id) if att_arm else None
+            arm_matches, current_spec_sha, att_spec_sha, matched_arm_id = attestation_spec_match(
+                self.spec, self.arm.arm_id, self.attestation
+            )
+            certified, cert_reason = certification_status(
+                self.attestation,
+                arm_matches=arm_matches,
+                integrity_ok=self.attestation_verified,
+            )
             return {
-                "arm_id": self.arm.arm_id,
+                "arm_id": matched_arm_id,
                 "db_configured": bool(self.db),
                 "has_attestation": self.attestation is not None,
                 "attestation_verified": self.attestation_verified,
                 "attestation_arm_matches": arm_matches,
+                "spec_sha256": current_spec_sha,
+                "attested_spec_sha256": att_spec_sha,
+                "certified": certified,
+                "certification_reason": cert_reason,
                 "attestation_errors": self.attestation_errors,
                 "verdict": (att.get("metrics") or {}).get("verdict"),
                 "safety": (att.get("metrics") or {}).get("safety"),
@@ -279,8 +289,8 @@ class CertifiedContextMCPServer:
         out_stream: BinaryIO | None = None,
     ) -> int:
         """Serve MCP JSON-RPC 2.0 over stdio until EOF."""
-        reader = in_stream or sys.stdin.buffer
-        writer = out_stream or sys.stdout.buffer
+        reader = in_stream or getattr(sys.stdin, "buffer", None) or sys.__stdin__.buffer
+        writer = out_stream or getattr(sys.stdout, "buffer", None) or sys.__stdout__.buffer
         while True:
             line = reader.readline()
             if not line:

@@ -16,7 +16,7 @@ import pathlib
 import re
 from typing import Any
 
-from .attest import verify_attestation
+from .attest import attestation_spec_match, certification_status, verify_attestation
 from .export import Spec, build_arms
 from .io_atomic import atomic_write_text
 
@@ -124,22 +124,38 @@ def _extract_rule_metrics(spec: Spec) -> list[dict[str, str]]:
     return metrics
 
 
-def _header_lines(arm_id: str, target: str, attestation: dict[str, Any] | None) -> list[str]:
+def _header_lines(
+    arm_id: str,
+    target: str,
+    attestation: dict[str, Any] | None,
+    *,
+    integrity_ok: bool | None = None,
+    integrity_errors: list[str] | None = None,
+    certified: bool = False,
+    certification_reason: str = "no attestation provided",
+) -> list[str]:
     lines = [
         f"# Compiled by contextlift compile (--target {target})",
         f"# arm_id: {arm_id}",
     ]
     if attestation:
-        ok, errs = verify_attestation(attestation)
+        ok = integrity_ok
+        errs = list(integrity_errors or [])
+        if ok is None:
+            ok, errs = verify_attestation(attestation)
         m = attestation.get("metrics") or {}
         verdict = m.get("verdict") or "UNKNOWN"
         lift = m.get("lift_points")
         lift_str = f"{float(lift):+.1f} pts" if lift is not None else "n/a"
         sha = str(attestation.get("content_sha256") or "")[:16]
+        cert_text = "YES" if certified else f"NO ({certification_reason})"
         lines.append(
             f"# attestation: {verdict} ({lift_str}), sha256={sha}, "
-            f"integrity={'VERIFIED' if ok else 'INVALID (' + '; '.join(errs) + ')'}"
+            f"integrity={'VERIFIED' if ok else 'INVALID (' + '; '.join(errs) + ')'}, "
+            f"certified={cert_text}"
         )
+    else:
+        lines.append(f"# integrity=NONE, certified=NO ({certification_reason})")
     return lines
 
 
@@ -149,6 +165,7 @@ def compile_spec(
     *,
     out_path: str | pathlib.Path | None = None,
     attestation: dict[str, Any] | str | pathlib.Path | None = None,
+    sign_key: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Compile `spec` to `ossie`, `snowflake-yaml`, or `dbt-yaml`."""
     if target not in VALID_TARGETS:
@@ -161,10 +178,22 @@ def compile_spec(
         att_data = dict(attestation)
 
     _ctrl, treat = build_arms(spec)
-    arm_id = treat.arm_id
+    arm_matches, current_spec_sha, att_spec_sha, arm_id = attestation_spec_match(
+        spec, treat.arm_id, att_data
+    )
+    att_ok: bool | None = None
+    att_errs: list[str] = []
+    if att_data is not None:
+        att_ok, att_errs = verify_attestation(att_data, sign_key=sign_key)
+    certified, cert_reason = certification_status(
+        att_data, arm_matches=arm_matches, integrity_ok=att_ok
+    )
     rule_metrics = _extract_rule_metrics(spec)
 
-    proof_note = f"Certified contextlift arm {arm_id}"
+    if certified:
+        proof_note = f"Certified contextlift arm {arm_id}"
+    else:
+        proof_note = f"UNVERIFIED contextlift arm {arm_id} (not certified: {cert_reason})"
     if att_data:
         m = att_data.get("metrics") or {}
         proof_note += f" | verdict={m.get('verdict', 'UNKNOWN')} | sha256={str(att_data.get('content_sha256') or '')[:12]}"
@@ -302,7 +331,15 @@ def compile_spec(
     if is_json:
         rendered = json.dumps(doc, indent=2) + "\n"
     else:
-        header = _header_lines(arm_id, target, att_data)
+        header = _header_lines(
+            arm_id,
+            target,
+            att_data,
+            integrity_ok=att_ok,
+            integrity_errors=att_errs,
+            certified=certified,
+            certification_reason=cert_reason,
+        )
         rendered = "\n".join(header + _dump_yaml(doc)) + "\n"
 
     if out_path is not None:
@@ -314,5 +351,11 @@ def compile_spec(
         "tables": len(spec.schemas),
         "metrics": len(rule_metrics),
         "examples": len(spec.examples),
+        "certified": certified,
+        "certification_reason": cert_reason,
+        "attestation_verified": att_ok,
+        "attestation_arm_matches": arm_matches,
+        "spec_sha256": current_spec_sha,
+        "attested_spec_sha256": att_spec_sha,
         "out": str(out_path) if out_path else None,
     }

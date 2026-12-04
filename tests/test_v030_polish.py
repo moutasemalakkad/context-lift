@@ -403,15 +403,49 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
     assert server["name"] == "io.github.moutasemalakkad/contextlift"
     assert len(server["tools"]) == 6
 
-    # Verify all relative Markdown links and <img src=...> / <source srcset=...> in README.md exist
+    # Verify all relative Markdown links, <a href>, <img src>, and <source srcset> in README.md exist
     readme = (repo / "README.md").read_text(encoding="utf-8")
     rel_links = re.findall(r"\]\((?!https?://|#|mailto:)([^)#]+)", readme)
+    rel_hrefs = re.findall(r'href="(?!https?://|#|mailto:)([^"#]+)"', readme)
     rel_imgs = re.findall(r'(?:src|srcset)="(?!https?://)([^"]+)"', readme)
-    for rel in sorted(set(rel_links + rel_imgs)):
+    for rel in sorted(set(rel_links + rel_hrefs + rel_imgs)):
         target = repo / rel
         assert target.exists(), f"README.md broken relative path: {rel}"
 
-    # Verify GitHub Pages static site & GEO files exist
+    # Verify all 11 new user-facing docs exist and every relative link inside them resolves
+    new_docs = (
+        "docs/quickstart.md",
+        "docs/how-it-works.md",
+        "docs/guides/ci.md",
+        "docs/guides/connect.md",
+        "docs/guides/questions.md",
+        "docs/guides/semantic-layers.md",
+        "docs/guides/extending.md",
+        "docs/reference/cli.md",
+        "docs/reference/formats.md",
+        "docs/results.md",
+        "docs/security.md",
+    )
+    for doc_rel in new_docs:
+        doc_path = repo / doc_rel
+        assert doc_path.is_file(), f"missing user doc: {doc_rel}"
+        doc_txt = doc_path.read_text(encoding="utf-8")
+        for target_rel in re.findall(r"\]\((?!https?://|#|mailto:)([^)#]+)", doc_txt):
+            resolved = (doc_path.parent / target_rel).resolve()
+            assert resolved.exists(), f"{doc_rel} broken relative link: {target_rel}"
+
+    # Verify every verb documented in docs/reference/cli.md exists in _build_parser()
+    from context_lift.cli import _build_parser
+    known_verbs = set(_build_parser(show_all=True)._subparsers._group_actions[0].choices)
+    cli_doc = (repo / "docs" / "reference" / "cli.md").read_text(encoding="utf-8")
+    doc_verbs = set(re.findall(r"^\|\s*`([a-z][a-z0-9-]*)`\s*\|", cli_doc, re.M))
+    assert doc_verbs, "docs/reference/cli.md has no documented verbs in tables"
+    unknown_doc_verbs = sorted(doc_verbs - known_verbs)
+    assert not unknown_doc_verbs, f"docs/reference/cli.md names nonexistent verbs: {unknown_doc_verbs}"
+    missing_doc_verbs = sorted(known_verbs - doc_verbs)
+    assert not missing_doc_verbs, f"docs/reference/cli.md omitted CLI verbs: {missing_doc_verbs}"
+
+    # Verify GitHub Pages multi-page static site, brand SVGs, and GEO files exist
     for rel in (
         "llms.txt",
         "llms-full.txt",
@@ -421,14 +455,21 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
         "docs/site/llms.txt",
         "docs/site/verdict.html",
         "docs/site/steward_review.html",
-        "docs/assets/hero-dark.svg",
-        "docs/assets/hero-light.svg",
-        "docs/assets/bento-dark.svg",
-        "docs/assets/bento-light.svg",
-        "docs/assets/workflow-dark.svg",
-        "docs/assets/workflow-light.svg",
-        "docs/assets/results-dark.svg",
-        "docs/assets/results-light.svg",
+        "docs/site/quickstart.html",
+        "docs/site/how-it-works.html",
+        "docs/site/guides/ci.html",
+        "docs/site/guides/connect.html",
+        "docs/site/guides/questions.html",
+        "docs/site/guides/semantic-layers.html",
+        "docs/site/guides/extending.html",
+        "docs/site/reference/cli.html",
+        "docs/site/reference/formats.html",
+        "docs/site/results.html",
+        "docs/site/security.html",
+        "docs/assets/wordmark-dark.svg",
+        "docs/assets/wordmark-light.svg",
+        "docs/assets/verdicts-dark.svg",
+        "docs/assets/verdicts-light.svg",
         "docs/assets/pr-summary.png",
         "docs/assets/verdict-bundle.png",
         "docs/assets/steward-review.png",
@@ -440,19 +481,17 @@ def test_v030_marketplace_discovery_docs_links_and_writing_style():
     # Enforce human writing style (zero emojis, zero em-dashes, zero en-dashes) on new docs/assets
     for rel in (
         "README.md",
-        "docs/QUICKSTART.md",
+        *new_docs,
         "llms.txt",
         "llms-full.txt",
         "action.yml",
         ".pre-commit-hooks.yaml",
         "server.json",
         "docs/site/index.html",
-        "docs/assets/hero-dark.svg",
-        "docs/assets/hero-light.svg",
-        "docs/assets/bento-dark.svg",
-        "docs/assets/bento-light.svg",
-        "docs/assets/workflow-dark.svg",
-        "docs/assets/workflow-light.svg",
+        "docs/assets/wordmark-dark.svg",
+        "docs/assets/wordmark-light.svg",
+        "docs/assets/verdicts-dark.svg",
+        "docs/assets/verdicts-light.svg",
     ):
         txt = (repo / rel).read_text(encoding="utf-8")
         assert "\u2014" not in txt, f"em-dash found in {rel}"

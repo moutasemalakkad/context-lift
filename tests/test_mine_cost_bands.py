@@ -21,7 +21,7 @@ from context_lift.executor import bigquery_usd
 
 HERE = pathlib.Path(__file__).parent
 FIXTURE = HERE / "fixtures" / "mine_cost_bands.json"
-WALKTHROUGH = HERE.parent / "docs" / "WALKTHROUGH.md"
+WALKTHROUGH = HERE.parent / "docs" / "research" / "WALKTHROUGH.md"
 
 GB = 10 ** 9
 

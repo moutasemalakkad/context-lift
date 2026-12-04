@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How it works · contextlift</title>
+  <link rel="canonical" href="https://moutasemalakkad.github.io/context-lift/how-it-works.html">
+  <style>
+
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --border-soft: #21262d;
+      --ink: #e6edf3;
+      --muted: #9198a1;
+      --green: #3fb950;
+      --green-bg: rgba(63, 185, 80, 0.14);
+      --red: #f85149;
+      --red-bg: rgba(248, 81, 73, 0.14);
+      --blue: #58a6ff;
+      --code-bg: #161b22;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f6f8fa;
+        --border: #d0d7de;
+        --border-soft: #eaeef2;
+        --ink: #1f2328;
+        --muted: #59636e;
+        --green: #1a7f37;
+        --green-bg: rgba(26, 127, 55, 0.10);
+        --red: #cf222e;
+        --red-bg: rgba(207, 34, 46, 0.10);
+        --blue: #0969da;
+        --code-bg: #f6f8fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      background: var(--code-bg);
+      border: 1px solid var(--border-soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    pre {
+      margin: 16px 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      line-height: 1.5;
+    }
+    pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-size: 13px;
+    }
+    .topbar {
+      border-bottom: 1px solid var(--border-soft);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .topbar-brand img { height: 28px; width: auto; display: block; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover, .nav-links a.active { color: var(--ink); text-decoration: none; }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin: 16px 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td {
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border-soft);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .num { white-space: nowrap; }
+    .sub-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+    .badge-red { background: var(--red-bg); color: var(--red); }
+    .badge-muted { background: var(--surface); color: var(--muted); }
+    .doc-img, .card-img {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      display: block;
+    }
+    figure { margin: 20px 0; }
+    footer {
+      max-width: 1120px;
+      margin: 56px auto 0;
+      padding: 20px 24px 40px;
+      border-top: 1px solid var(--border-soft);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .doc-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 44px;
+    }
+    @media (max-width: 820px) {
+      .doc-shell { grid-template-columns: 1fr; gap: 24px; }
+    }
+    .sidebar { font-size: 13.5px; }
+    .side-group { margin-bottom: 20px; }
+    .side-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px;
+    }
+    .sidebar ul { list-style: none; margin: 0; padding: 0; }
+    .sidebar li { margin: 3px 0; }
+    .sidebar a {
+      display: block; padding: 4px 8px; border-radius: 5px; color: var(--muted);
+    }
+    .sidebar a:hover { color: var(--ink); background: var(--surface); text-decoration: none; }
+    .sidebar a.current { color: var(--ink); font-weight: 600; background: var(--surface); }
+    article { min-width: 0; max-width: 760px; }
+    article h1 { font-size: 28px; margin: 0 0 14px; letter-spacing: -0.4px; line-height: 1.25; }
+    article h2 { font-size: 20px; margin: 32px 0 10px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+    article h3 { font-size: 16px; margin: 22px 0 8px; }
+    article p { margin: 0 0 14px; }
+    article ul, article ol { margin: 0 0 16px; padding-left: 22px; }
+    article li { margin: 5px 0; }
+    .pager {
+      margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--border-soft);
+      display: flex; justify-content: space-between; gap: 16px; font-size: 14px; font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="topbar-brand" href="index.html" aria-label="contextlift home">
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+        <img src="assets/wordmark-dark.svg" alt="contextlift">
+      </picture>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="quickstart.html">Quickstart</a>
+      <a href="how-it-works.html" class="active">How it works</a>
+      <a href="guides/ci.html">Guides</a>
+      <a href="reference/cli.html">Reference</a>
+      <a href="results.html">Results</a>
+      <a href="security.html">Security</a>
+      <a href="verdict.html">Live Verdict</a>
+      <a href="steward_review.html">Steward Pack</a>
+      <a href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
+    </nav>
+  </header>
+  <div class="doc-shell">
+    <aside class="sidebar" aria-label="Documentation">
+      <div class="side-group"><div class="side-title">Start</div><ul><li><a href="quickstart.html">Quickstart</a></li><li><a href="how-it-works.html" class="current">How it works</a></li></ul></div><div class="side-group"><div class="side-title">Guides</div><ul><li><a href="guides/ci.html">CI setup</a></li><li><a href="guides/connect.html">Warehouses and agents</a></li><li><a href="guides/questions.html">Building a gold set</a></li><li><a href="guides/semantic-layers.html">Semantic layers and MCP</a></li><li><a href="guides/extending.html">Extending contextlift</a></li></ul></div><div class="side-group"><div class="side-title">Reference</div><ul><li><a href="reference/cli.html">CLI reference</a></li><li><a href="reference/formats.html">File formats</a></li><li><a href="results.html">Empirical results</a></li><li><a href="security.html">Security</a></li></ul></div>
+    </aside>
+    <article>
+<h1 id="how-it-works">How it works</h1>
+<p><code>contextlift</code> treats business context like application code. A change to a rule, dbt metric, semantic view, or worked example does not ship on intuition; it runs in a paired experiment against real SQL execution on a held-out question set.</p>
+<h2 id="two-arms-one-difference">Two arms, one difference</h2>
+<p>Every <code>spec/</code> repository compiles into two strict arms:</p>
+<div class="table-wrap"><table><thead><tr><th>Arm</th><th>Name</th><th>Contents</th></tr></thead><tbody><tr><td>Control</td><td><strong>Arm 0d</strong></td><td><code>spec/schema/</code> only: the physical table and column descriptions the estate already had.</td></tr><tr><td>Treatment</td><td><strong>Arm 1</strong></td><td><code>spec/schema/</code> plus authored context: <code>rules/</code>, <code>authored/</code>, <code>vocabulary/</code>, <code>examples/</code>, and <code>relationships.yaml</code>.</td></tr></tbody></table></div>
+<p>Because Arm 0d is a strict subset of Arm 1, any accuracy delta belongs exclusively to the authored context change. Giving Arm 0d zero schema descriptions would credit authored rules for baseline metadata the warehouse already carried.</p>
+<h2 id="execution-accuracy-as-ground-truth">Execution accuracy as ground truth</h2>
+<p><code>contextlift</code> never grades SQL by string similarity or by an uncalibrated LLM judge alone. Every predicted query and every gold query runs read-only against your real warehouse:</p>
+<ul><li>Result sets are compared as normalized multisets (bag semantics for unordered queries; ordered comparison when the gold query specifies <code>ORDER BY</code>).</li><li>Numeric values tolerate floating-point representation jitter (<code>1e-4</code> relative tolerance); column aliases do not cause false negatives.</li><li>Every query is bounded by <code>--timeout</code> (default <code>60</code> seconds) and <code>--row-cap</code> (default <code>500</code> rows).</li><li>Extra projected columns fail strict scoring (<code>MATCH</code> vs <code>MISMATCH</code>), while <code>--extra-columns tolerate</code> lets you inspect strict alongside projection-tolerant accuracy in <code>pr-summary</code>.</li></ul>
+<h2 id="the-sealed-holdout-firewall">The sealed holdout firewall</h2>
+<p>A gold set is split deterministically by hash (<code>split</code>) into two disjoint halves:</p>
+<ol><li><strong>Working set (<code>curate.csv</code>)</strong>: used for failure triage (<code>triage</code>), rule drafting (<code>draft-rules</code>), patch proposals (<code>suggest</code>), worked-example pooling (<code>curate-examples</code>), and lint coverage checks.</li><li><strong>Held-out set (<code>holdout.csv</code>)</strong>: never fed into <code>draft-rules</code>, <code>suggest</code>, <code>curate-examples</code>, or pre-round lint coverage. <code>round</code> evaluates both arms on the held-out set and records every scored holdout read in <code>.contextlift/holdout_ledger.json</code>. Reading the same holdout a second time triggers an interactive confirmation gate so teams cannot hill-climb on the exam.</li></ol>
+<h2 id="paired-statistics-mcnemar-and-tango">Paired statistics: McNemar and Tango</h2>
+<p>Every question is answered by both arms, creating paired binary outcomes:</p>
+<ul><li><strong>Fixed (<code>c</code>)</strong>: wrong in Arm 0d, right in Arm 1.</li><li><strong>Broke (<code>b</code>)</strong>: right in Arm 0d, wrong in Arm 1.</li><li><strong>Lift</strong>: <code>100 * (c - b) / n</code> percentage points (computed at the question level, never inflated by repeating the same question <code>K</code> times).</li></ul>
+<p><code>contextlift</code> computes two exact paired statistics:</p>
+<ol><li><strong>Exact two-sided McNemar p-value</strong> over discordant pairs <code>(b, c)</code> using the binomial distribution.</li><li><strong>95% paired Tango score interval</strong> (<code>metrics.paired_difference_interval</code>, Tango 1998 with continuity correction), which maintains nominal coverage even on small samples (<code>n = 20</code> to <code>100</code>) where unadjusted Wald intervals under-cover.</li></ol>
+<h2 id="verdict-words">Verdict words</h2>
+<p>Every completed round produces exactly one verdict word:</p>
+<div class="table-wrap"><table><thead><tr><th>Verdict</th><th>Meaning</th></tr></thead><tbody><tr><td><code>REAL GAIN</code></td><td>Statistically significant positive lift (<code>p &lt; 0.05</code> and <code>lift &gt; 0</code>) on held-out questions, with all validity gates passing.</td></tr><tr><td><code>REAL LOSS</code></td><td>Statistically significant negative lift (<code>p &lt; 0.05</code> and <code>lift &lt; 0</code>). The context actively harmed accuracy.</td></tr><tr><td><code>NOT PROVEN</code></td><td>Held-out set had enough statistical power to detect the target lift, but the observed difference is not significant (<code>p &gt;= 0.05</code>).</td></tr><tr><td><code>UNDERPOWERED</code></td><td>Held-out set is too small to resolve <code>--target-lift</code> cleanly; neither a gain nor a null can be claimed.</td></tr><tr><td><code>INVALID</code></td><td>A pre-flight or post-run validity gate failed (leakage, template twins, unwaived lint refusals, copied gold answers, or insufficient power).</td></tr></tbody></table></div>
+<h2 id="safety-badges">Safety badges</h2>
+<p>Positive average lift can hide regressions. Every verdict therefore carries an independent safety badge alongside the lift:</p>
+<div class="table-wrap"><table><thead><tr><th>Safety badge</th><th>Condition</th></tr></thead><tbody><tr><td><code>SAFE</code></td><td><code>0</code> held-out questions broke (<code>b == 0</code>). Every movement was an improvement or unchanged.</td></tr><tr><td><code>MIXED</code></td><td>Positive net lift, but at least one question that worked without context broke with it (<code>c &gt; b &gt; 0</code>). Broken question IDs are printed beside the badge.</td></tr><tr><td><code>UNSAFE</code></td><td>Context broke at least as many questions as it fixed (<code>b &gt;= c</code> with <code>b &gt; 0</code>).</td></tr></tbody></table></div>
+<h2 id="pre-flight-refusal-gates-fail-closed-at-0">Pre-flight refusal gates (fail closed at $0)</h2>
+<p>Before making the first paid model call, <code>round</code> runs six free checks and stops if any fail:</p>
+<ol><li><strong>Table coverage</strong>: confirms the arm exposes the tables named by the golds.</li><li><strong>Project match</strong>: catches cross-project BigQuery references before billing.</li><li><strong>Resolvable lift</strong>: refuses question sets too small to prove <code>--target-lift</code> (6 unanimous flips is the smallest exact McNemar result at <code>p &lt; 0.05</code>).</li><li><strong>Leakage &amp; template twins</strong>: refuses any context containing a held-out question, held-out SQL, or structurally identical worked-example template twin.</li><li><strong>Context lint</strong>: runs <code>lint</code> (including live <code>--db</code> enum literal checks when <code>--db</code> is set) and refuses on hard defects unless explicitly waived with <code>--allow-lint-refusals</code> (recorded in the manifest).</li><li><strong>Budget and confirmation</strong>: requires an explicit <code>--budget</code> ceiling on paid calls and interactive <code>/dev/tty</code> confirmation (or signed CI approval token).</li></ol>
+<h2 id="rule-attribution-and-bisection">Rule attribution and bisection</h2>
+<p>When a round fixes or breaks questions, <code>attribute</code> parses the SQL ASTs of baseline and treatment queries to score which specific rule lines or terms explain each flip. Suspect rules are leads rather than final proof; <code>bisect</code> confirms causality by binary-searching the rule set to isolate the exact offending rule.</p>
+<p>For the full statistical proofs and historical derivation, see <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/research/METHODOLOGY.md">docs/research/METHODOLOGY.md</a> and <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/research/ATTRIBUTION.md">docs/research/ATTRIBUTION.md</a>.</p>
+      <nav class="pager" aria-label="Page navigation">
+        <div><a href="quickstart.html">&larr; Quickstart</a></div>
+        <div><a href="guides/ci.html">CI setup &rarr;</a></div>
+      </nav>
+    </article>
+  </div>
+  <footer>
+    <div>Apache-2.0 · Zero core dependencies · Copyright 2026 Moutasem Akkad</div>
+    <div>
+      <a href="index.html">Home</a> ·
+      <a href="llms.txt">llms.txt</a> ·
+      <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/how-it-works.md">Edit on GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>

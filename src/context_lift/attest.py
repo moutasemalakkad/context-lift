@@ -248,6 +248,91 @@ def build_attestation(
     return body
 
 
+def certification_status(
+    attestation: dict[str, Any] | None,
+    *,
+    arm_matches: bool | None,
+    integrity_ok: bool | None,
+) -> tuple[bool, str]:
+    """Separate statistical certification from hash/HMAC integrity.
+
+    An attestation is statistically certified only when it is present, passes
+    integrity verification, matches the loaded spec/arm, recorded a `REAL GAIN`
+    verdict, and passed any configured merge policy.
+    """
+    if not attestation:
+        return False, "no attestation provided"
+    if integrity_ok is not True:
+        return False, "HMAC integrity check failed"
+    if arm_matches is not True:
+        return False, "spec modified since attestation"
+    metrics = attestation.get("metrics") or {}
+    verdict = str(metrics.get("verdict") or "UNKNOWN").strip()
+    if verdict.upper() != "REAL GAIN":
+        return False, f"verdict is {verdict} (requires REAL GAIN)"
+    policy = attestation.get("policy") or {}
+    if policy.get("passed") is False:
+        return False, "merge policy failed"
+    return True, "certified"
+
+
+def attestation_spec_match(
+    spec: Any,
+    default_arm_id: str,
+    attestation: dict[str, Any] | None,
+) -> tuple[bool | None, str | None, str | None, str]:
+    """Compare a loaded `Spec` against an attestation's arm_id and spec hash.
+
+    Returns `(arm_matches, current_spec_sha, attested_spec_sha, matched_arm_id)`.
+    """
+    from .export import build_arms
+
+    spec_root = getattr(spec, "root", None)
+    current_spec_sha = (
+        sha256_path(spec_root)
+        if spec_root is not None and pathlib.Path(spec_root).exists()
+        else None
+    )
+    if not attestation:
+        return None, current_spec_sha, None, default_arm_id
+
+    att_arm = (attestation.get("arms") or {}).get("treatment_arm_id") or None
+    att_model = (
+        (attestation.get("runner") or {}).get("model")
+        or (attestation.get("execution") or {}).get("model_id")
+        or None
+    )
+    att_spec_sha = (
+        (attestation.get("hashes") or {}).get("spec_sha256")
+        or (attestation.get("inputs") or {}).get("spec_sha256")
+        or None
+    )
+
+    candidate_ids: list[str] = []
+    if att_model:
+        candidate_ids.append(build_arms(spec, model_alias=str(att_model))[1].arm_id)
+        if ":" in str(att_model):
+            provider_prefix = str(att_model).split(":", 1)[0]
+            if provider_prefix:
+                candidate_ids.append(build_arms(spec, model_alias=provider_prefix)[1].arm_id)
+    if default_arm_id not in candidate_ids:
+        candidate_ids.append(default_arm_id)
+
+    matched_arm_id = candidate_ids[0] if candidate_ids else default_arm_id
+    if not att_arm:
+        return None, current_spec_sha, att_spec_sha, matched_arm_id
+
+    id_ok = att_arm in candidate_ids
+    if id_ok:
+        matched_arm_id = att_arm
+
+    sha_ok = True
+    if att_spec_sha and current_spec_sha:
+        sha_ok = hmac.compare_digest(str(current_spec_sha), str(att_spec_sha))
+
+    return bool(id_ok and sha_ok), current_spec_sha, att_spec_sha, matched_arm_id
+
+
 def write_attestation(attestation: dict[str, Any], path: str | pathlib.Path) -> pathlib.Path:
     return atomic_write_json(path, attestation, indent=2)
 

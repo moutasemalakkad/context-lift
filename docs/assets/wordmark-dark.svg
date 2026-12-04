@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 309 70" width="309" height="70" role="img" aria-label="contextlift">
+  <style>
+    .zero { stroke: #9198a1; stroke-width: 2; stroke-dasharray: 2.5 4.5; stroke-linecap: round; opacity: 0.75; }
+    .ci { stroke: #3fb950; stroke-width: 3.2; stroke-linecap: round; fill: none; stroke-dasharray: 1; stroke-dashoffset: 0; animation: cl-draw 0.34s cubic-bezier(0.22, 1, 0.36, 1) 0.20s backwards; }
+    .cap { stroke: #3fb950; stroke-width: 2.6; stroke-linecap: round; animation: cl-fade 0.22s ease-out 0.44s backwards; }
+    .dot { fill: #3fb950; transform-origin: 37px 35px; animation: cl-pop 0.38s cubic-bezier(0.34, 1.56, 0.64, 1) 0.06s backwards; }
+    .glyphs { fill: none; stroke: #e6edf3; stroke-width: 4.4; stroke-linecap: round; stroke-linejoin: round; animation: cl-fade 0.35s ease-out 0.28s backwards; }
+    .idot { fill: #e6edf3; stroke: none; animation: cl-fade 0.35s ease-out 0.28s backwards; }
+    @keyframes cl-pop { 0% { transform: scale(0); opacity: 0; } 75% { transform: scale(1.18); opacity: 1; } 100% { transform: scale(1); opacity: 1; } }
+    @keyframes cl-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+    @keyframes cl-fade { from { opacity: 0; } to { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+  </style>
+  <g aria-hidden="true">
+    <line class="zero" x1="14" y1="15" x2="14" y2="55"/>
+    <line class="ci" x1="37" y1="35" x2="22" y2="35" pathLength="1"/>
+    <line class="ci" x1="37" y1="35" x2="52" y2="35" pathLength="1"/>
+    <line class="cap" x1="22" y1="29.5" x2="22" y2="40.5"/>
+    <line class="cap" x1="52" y1="29.5" x2="52" y2="40.5"/>
+    <circle class="dot" cx="37" cy="35" r="5.4"/>
+  </g>
+  <g class="glyphs" aria-hidden="true">
+    <path d="M 87.43 32.93 A 11 11 0 1 0 87.43 47.07"/>
+    <circle cx="106" cy="40" r="11"/>
+    <path d="M 126 29 V 51 M 126 38 A 9 9 0 0 1 144 38 V 51"/>
+    <path d="M 156 19.5 V 44.5 A 6.5 6.5 0 0 0 162.5 51 H 164 M 151 29.5 H 162.5"/>
+    <path d="M 170.00 40.00 H 192.00 A 11 11 0 1 0 189.43 47.07"/>
+    <path d="M 200.5 29.5 L 216.5 51 M 216.5 29.5 L 200.5 51"/>
+    <path d="M 228 19.5 V 44.5 A 6.5 6.5 0 0 0 234.5 51 H 236 M 223 29.5 H 234.5"/>
+    <path d="M 246 17 V 51"/>
+    <path d="M 256.5 29.5 V 51"/>
+    <path d="M 277 17 H 275.5 A 6.5 6.5 0 0 0 269 23.5 V 51 M 264 29.5 H 275"/>
+    <path d="M 287 19.5 V 44.5 A 6.5 6.5 0 0 0 293.5 51 H 295 M 282 29.5 H 293.5"/>
+  </g>
+  <circle class="idot" cx="256.5" cy="19.5" r="2.6" aria-hidden="true"/>
+</svg>

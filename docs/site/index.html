@@ -3,17 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>contextlift: Context CI for AI SQL Agents</title>
-  <meta name="description" content="Prove whether business rules, dbt metrics, and semantic layers improve SQL execution. Zero-LLM Cross-Layer Conflict Radar, paired holdout evaluation, Steward review packs, and certified MCP runtime.">
+  <title>contextlift: CI for the context your SQL agent reads</title>
+  <meta name="description" content="Rules, dbt metrics, semantic views, LookML: every change gets a verdict on real SQL before it merges.">
   <link rel="canonical" href="https://moutasemalakkad.github.io/context-lift/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="contextlift: Context CI for AI SQL Agents">
-  <meta property="og:description" content="Test business rules, dbt metrics, and semantic layers like code against real SQL execution before merging.">
+  <meta property="og:title" content="contextlift: CI for the context your SQL agent reads">
+  <meta property="og:description" content="Lint cross-layer semantic conflicts, prove SQL lift on sealed holdouts, and serve certified context over MCP.">
   <meta property="og:url" content="https://moutasemalakkad.github.io/context-lift/">
   <meta property="og:image" content="https://moutasemalakkad.github.io/context-lift/assets/social-card.png">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="contextlift: Context CI for AI SQL Agents">
-  <meta name="twitter:description" content="Paired SQL execution diffs, Cross-Layer Conflict Radar, Steward sign-off packs, and certified MCP serving.">
+  <meta name="twitter:title" content="contextlift: CI for the context your SQL agent reads">
+  <meta name="twitter:description" content="Lint cross-layer conflicts, prove SQL lift on sealed holdouts, and serve certified context over MCP.">
   <meta name="twitter:image" content="https://moutasemalakkad.github.io/context-lift/assets/social-card.png">
   <script type="application/ld+json">
 {
@@ -25,168 +25,262 @@
   "url": "https://moutasemalakkad.github.io/context-lift/",
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "programmingLanguage": "Python",
-  "operatingSystem": "Cross-platform",
-  "keywords": [
-    "text-to-sql",
-    "context engineering",
-    "semantic layer",
-    "dbt",
-    "mcp server",
-    "sql evaluation",
-    "data engineering"
-  ]
+  "operatingSystem": "Cross-platform"
 }
   </script>
   <style>
+
     :root {
-      --bg: #0b1120;
-      --surface: #0d1117;
-      --surface-2: #161b22;
+      --bg: #0d1117;
+      --surface: #161b22;
       --border: #30363d;
-      --ink: #f0f6fc;
+      --border-soft: #21262d;
+      --ink: #e6edf3;
       --muted: #9198a1;
       --green: #3fb950;
       --green-bg: rgba(63, 185, 80, 0.14);
       --red: #f85149;
       --red-bg: rgba(248, 81, 73, 0.14);
       --blue: #58a6ff;
+      --code-bg: #161b22;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #ffffff;
+        --surface: #f6f8fa;
+        --border: #d0d7de;
+        --border-soft: #eaeef2;
+        --ink: #1f2328;
+        --muted: #59636e;
+        --green: #1a7f37;
+        --green-bg: rgba(26, 127, 55, 0.10);
+        --red: #cf222e;
+        --red-bg: rgba(207, 34, 46, 0.10);
+        --blue: #0969da;
+        --code-bg: #f6f8fa;
+      }
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      background: linear-gradient(180deg, #0b1120 0%, #0d1117 340px, #0d1117 100%);
+      background: var(--bg);
       color: var(--ink);
-      font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
     }
     a { color: var(--blue); text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .wrap { max-width: 1020px; margin: 0 auto; padding: 28px 22px 72px; }
-    nav {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 14px; padding-bottom: 20px; border-bottom: 1px solid #21262d; margin-bottom: 28px;
+    code {
+      background: var(--code-bg);
+      border: 1px solid var(--border-soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
-    .brand { font-size: 20px; font-weight: 700; color: var(--ink); letter-spacing: -0.4px; }
-    .brand span { color: var(--green); }
-    .nav-links { display: flex; flex-wrap: wrap; gap: 18px; font-size: 14px; }
-    .hero { text-align: center; margin-bottom: 36px; }
-    .hero img.banner { max-width: 100%; height: auto; border-radius: 14px; }
-    .hero p.lead {
-      max-width: 720px; margin: 16px auto 20px; font-size: 17px; color: #c9d1d9;
+    pre {
+      margin: 16px 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      line-height: 1.5;
     }
-    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-bottom: 24px; }
-    .btn {
-      display: inline-block; padding: 10px 18px; border-radius: 8px; font-weight: 600; font-size: 14px;
-      border: 1px solid var(--border); background: var(--surface-2); color: var(--ink);
+    pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-size: 13px;
     }
-    .btn-primary { background: #238636; border-color: #2ea043; color: #ffffff; }
-    .btn:hover { opacity: 0.92; text-decoration: none; }
-    .cmd-box {
-      display: inline-block; background: #161b22; border: 1px solid var(--border);
-      border-radius: 8px; padding: 9px 18px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px;
-      color: var(--green);
+    .topbar {
+      border-bottom: 1px solid var(--border-soft);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      max-width: 1120px;
+      margin: 0 auto;
     }
-    section { margin: 44px 0; }
-    h2 { font-size: 22px; margin: 0 0 10px; letter-spacing: -0.3px; }
-    p.sec-intro { color: var(--muted); margin: 0 0 18px; max-width: 760px; }
-    .card-img {
-      width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--border);
-      display: block;
+    .topbar-brand img { height: 28px; width: auto; display: block; }
+    .nav-links { display: flex; flex-wrap: wrap; gap: 16px; font-size: 14px; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover, .nav-links a.active { color: var(--ink); text-decoration: none; }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin: 16px 0;
     }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
-    .artifact-card {
-      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
-      padding: 18px; display: flex; flex-direction: column; gap: 12px;
-    }
-    .artifact-card h3 { margin: 0; font-size: 16px; }
-    .artifact-card p { margin: 0; color: var(--muted); font-size: 13.5px; }
-    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
     table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
-    th, td { padding: 11px 14px; border-bottom: 1px solid #21262d; text-align: left; vertical-align: top; }
-    th { background: var(--surface-2); color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
+    th, td {
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border-soft);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
     tr:last-child td { border-bottom: none; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .num { white-space: nowrap; }
     .sub-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
-    code { background: #1f242c; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
-    .badge-green { background: var(--green-bg); color: var(--green); border: 1px solid rgba(63, 185, 80, 0.35); }
-    .badge-red { background: var(--red-bg); color: var(--red); border: 1px solid rgba(248, 81, 73, 0.35); }
-    .badge-muted { background: rgba(139, 148, 158, 0.14); color: #8b949e; border: 1px solid rgba(139, 148, 158, 0.35); }
-    footer {
-      margin-top: 56px; padding-top: 20px; border-top: 1px solid #21262d;
-      color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px;
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
     }
+    .badge-green { background: var(--green-bg); color: var(--green); }
+    .badge-red { background: var(--red-bg); color: var(--red); }
+    .badge-muted { background: var(--surface); color: var(--muted); }
+    .doc-img, .card-img {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      display: block;
+    }
+    figure { margin: 20px 0; }
+    footer {
+      max-width: 1120px;
+      margin: 56px auto 0;
+      padding: 20px 24px 40px;
+      border-top: 1px solid var(--border-soft);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .wrap { max-width: 960px; margin: 0 auto; padding: 36px 24px 64px; }
+    .hero { text-align: center; margin: 12px 0 44px; }
+    .hero .wordmark { width: 340px; max-width: 90%; height: auto; display: block; margin: 0 auto 14px; }
+    .hero h1 { font-size: 26px; font-weight: 600; margin: 0 0 8px; letter-spacing: -0.3px; }
+    .hero p.lead { max-width: 640px; margin: 0 auto 24px; font-size: 16px; color: var(--muted); }
+    .verdicts-fig { margin: 28px 0 12px; }
+    .verdicts-fig img { width: 100%; height: auto; display: block; }
+    .verdicts-cap { font-size: 13px; color: var(--muted); margin: 0 0 24px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-bottom: 18px; }
+    .btn {
+      display: inline-block; padding: 9px 16px; border-radius: 6px; font-weight: 600; font-size: 14px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+    }
+    .btn-primary { background: #238636; border-color: #2ea043; color: #ffffff; }
+    .btn:hover { opacity: 0.92; text-decoration: none; }
+    .cmd-box {
+      display: inline-block; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 6px; padding: 8px 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13.5px;
+      color: var(--green);
+    }
+    section { margin: 48px 0; }
+    h2 { font-size: 20px; margin: 0 0 8px; letter-spacing: -0.2px; }
+    p.sec-intro { color: var(--muted); margin: 0 0 18px; max-width: 720px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+    .artifact-card {
+      border-top: 1px solid var(--border);
+      padding-top: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .artifact-card h3 { margin: 0; font-size: 16px; }
+    .artifact-card p { margin: 0; color: var(--muted); font-size: 13.5px; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <nav>
-      <div class="brand">context<span>lift</span></div>
-      <div class="nav-links">
-        <a href="#live-artifacts">Live Artifacts</a>
-        <a href="#benchmarks">What Context Works</a>
-        <a href="#workflow">Pipeline</a>
-        <a href="llms.txt">llms.txt</a>
-        <a href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
-      </div>
+  <header class="topbar">
+    <a class="topbar-brand" href="index.html" aria-label="contextlift home">
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+        <img src="assets/wordmark-dark.svg" alt="contextlift">
+      </picture>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="quickstart.html">Quickstart</a>
+      <a href="how-it-works.html">How it works</a>
+      <a href="guides/ci.html">Guides</a>
+      <a href="reference/cli.html">Reference</a>
+      <a href="results.html">Results</a>
+      <a href="security.html">Security</a>
+      <a href="verdict.html">Live Verdict</a>
+      <a href="steward_review.html">Steward Pack</a>
+      <a href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
     </nav>
-
+  </header>
+  <main class="wrap">
     <div class="hero">
-      <img class="banner" src="assets/hero-dark.svg" alt="contextlift: Context CI for AI SQL agents">
-      <p class="lead">
-        GitHub-native Context CI for AI SQL agents, dbt semantic layers, and enterprise warehouses.
-        Verify every rule edit against real SQL execution before it reaches production.
-      </p>
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+        <img class="wordmark" src="assets/wordmark-dark.svg" alt="contextlift">
+      </picture>
+      <h1>CI for the context your SQL agent reads.</h1>
+      <p class="lead">Rules, dbt metrics, semantic views, LookML: every change gets a verdict before it merges.</p>
+      <div class="verdicts-fig">
+        <picture>
+          <source media="(prefers-color-scheme: light)" srcset="assets/verdicts-light.svg">
+          <img src="assets/verdicts-dark.svg" alt="Three context changes, three verdicts: +23.1 REAL GAIN, +2.0 NOT PROVEN, -8.6 REAL LOSS.">
+        </picture>
+      </div>
+      <p class="verdicts-cap">Some context helps. Some does nothing. Some makes your agent worse. Every row is pinned by a test to a committed run.</p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="https://github.com/moutasemalakkad/context-lift">View on GitHub</a>
-        <a class="btn" href="verdict.html">Open Live Verdict Report</a>
-        <a class="btn" href="steward_review.html">Open Live Steward Pack</a>
+        <a class="btn btn-primary" href="quickstart.html">Read Quickstart</a>
+        <a class="btn" href="verdict.html">Live Verdict Report</a>
+        <a class="btn" href="steward_review.html">Live Steward Pack</a>
+        <a class="btn" href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
       </div>
       <div class="cmd-box">uvx contextlift demo</div>
     </div>
 
     <section id="live-artifacts">
-      <h2>Live interactive artifacts (built from real CLI output)</h2>
+      <h2>Live interactive artifacts</h2>
       <p class="sec-intro">
-        Click into the real zero-JS strict-CSP verdict bundle and offline Business Steward review pack generated directly from an Enterprise Finance DuckDB warehouse.
+        Generated from real CLI runs over an Enterprise Finance DuckDB warehouse. Open either report directly in your browser.
       </p>
-      <div style="margin-bottom: 18px;">
+      <div style="margin-bottom: 22px;">
         <img class="card-img" src="assets/pr-summary.png" alt="contextlift pr-summary pull request comment">
       </div>
       <div class="grid-2">
         <div class="artifact-card">
           <h3>Three-Band Verdict Bundle</h3>
-          <p>Held-out REAL GAIN headline, MIXED safety banner, non-leaking reserved regression breakdown, HMAC-SHA256 integrity seal card, and folded SQL diffs.</p>
-          <img class="card-img" src="assets/verdict-bundle.png" alt="verdict.html screenshot">
-          <div><a class="btn btn-primary" href="verdict.html">Inspect live verdict.html</a></div>
+          <p>Zero-JavaScript strict-CSP verdict report with held-out REAL GAIN headline, MIXED safety banner, HMAC-SHA256 integrity seal, and folded SQL diffs.</p>
+          <img class="card-img" src="assets/verdict-bundle.png" alt="verdict.html preview">
+          <div><a href="verdict.html">Inspect live verdict.html &rarr;</a></div>
         </div>
         <div class="artifact-card">
           <h3>Business Steward Review Pack</h3>
-          <p>Plain-English SQL contracts with FX and fiscal date-basis joins, non-inverted exclusions, and PII-masked 2-decimal currency previews for non-SQL reviewers.</p>
-          <img class="card-img" src="assets/steward-review.png" alt="steward_review.html screenshot">
-          <div><a class="btn btn-primary" href="steward_review.html">Inspect live steward_review.html</a></div>
+          <p>Offline HTML contract cards with plain-English filters, join date bases, and PII-masked currency previews for non-SQL business stewards.</p>
+          <img class="card-img" src="assets/steward-review.png" alt="steward_review.html preview">
+          <div><a href="steward_review.html">Inspect live steward_review.html &rarr;</a></div>
         </div>
       </div>
     </section>
 
     <section id="benchmarks">
-      <h2>What context works: living empirical benchmarks</h2>
+      <h2>Every published result</h2>
       <p class="sec-intro">
-        Generated straight from <code>docs/assets/results.json</code>. Every row names a committed run file and recomputes per-question 95% paired Tango intervals and exact McNemar p-values.
+        Generated straight from <code>docs/assets/results.json</code>. Intervals are per-question 95% paired Tango score intervals with exact McNemar p-values. See <a href="results.html">Empirical results</a> for the full breakdown and retraction record.
       </p>
-      <div style="margin-bottom: 18px;">
-        <img class="card-img" src="assets/results-dark.svg" alt="Diverging forest plot of measured contextlift runs">
-      </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Experiment</th>
+              <th>Context change</th>
               <th>Questions</th>
-              <th>Per-question lift (95% CI)</th>
+              <th>Lift, points (95% CI)</th>
               <th>McNemar p</th>
-              <th>Ruling</th>
+              <th>Verdict</th>
             </tr>
           </thead>
           <tbody>
@@ -201,27 +295,17 @@
         </table>
       </div>
     </section>
+  </main>
 
-    <section id="workflow">
-      <h2>Capabilities &amp; pipeline</h2>
-      <p class="sec-intro">
-        Pure Python stdlib core over SQLite, with optional extras for DuckDB, BigQuery, and beta PostgreSQL, Snowflake, and Databricks connectors plus local stdio-only <code>serve-mcp</code>.
-      </p>
-      <div style="margin-bottom: 18px;">
-        <img class="card-img" src="assets/bento-dark.svg" alt="Six contextlift capabilities">
-      </div>
-      <img class="card-img" src="assets/workflow-dark.svg" alt="Context CI pipeline">
-    </section>
-
-    <footer>
-      <div>Apache-2.0 · Zero core dependencies · Copyright 2026 Moutasem Akkad</div>
-      <div>
-        <a href="https://github.com/moutasemalakkad/context-lift">Repository</a> ·
-        <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/QUICKSTART.md">Quickstart</a> ·
-        <a href="https://github.com/moutasemalakkad/context-lift/blob/main/docs/CASE_STUDY.md">Case Study</a> ·
-        <a href="llms.txt">llms.txt</a>
-      </div>
-    </footer>
-  </div>
+  <footer>
+    <div>Apache-2.0 · Zero core dependencies · Copyright 2026 Moutasem Akkad</div>
+    <div>
+      <a href="quickstart.html">Quickstart</a> ·
+      <a href="reference/cli.html">CLI Reference</a> ·
+      <a href="security.html">Security</a> ·
+      <a href="llms.txt">llms.txt</a> ·
+      <a href="https://github.com/moutasemalakkad/context-lift">GitHub</a>
+    </div>
+  </footer>
 </body>
 </html>
