@@ -132,15 +132,19 @@ def _arm_material(workspace: pathlib.Path, index: dict, arm: dict) -> dict:
         if db_sha:
             db_hashes.add(db_sha)
     context_text = None
+    context_file = ""
     first = _manifest(workspace, arm["generate_runs"][0])
     context_record = first["inputs"].get("context")
     if context_record and context_record.get("copy"):
         context_text = (workspace / "runs" / first["run_id"]
                         / context_record["copy"]).read_text()
+    if context_record and context_record.get("path"):
+        context_file = pathlib.Path(context_record["path"]).name
     on_holdout = any(runs[rid]["on_holdout"] for rid in arm["generate_runs"])
     return {"arm": arm, "score_runs": score_runs, "reports": reports,
             "predictions": predictions, "db_hashes": db_hashes,
-            "context_text": context_text, "on_holdout": on_holdout,
+            "context_text": context_text, "context_file": context_file,
+            "on_holdout": on_holdout,
             "retrieval": _retrieval_of(workspace, first, predictions)}
 
 
@@ -724,13 +728,34 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
                 for i, preds in enumerate(material["predictions"])
                 for qid, (_q, _g, pred) in preds.items()}
 
+    questions_by_obs = {
+        f"{qid}#rep{i}": qtext
+        for i, preds in enumerate(cand["predictions"])
+        for qid, (qtext, _g, _p) in preds.items()
+    }
+    failure_details_by_obs = {
+        f"{result.id}#rep{i}": result.detail or ""
+        for i, report in enumerate(cand["reports"])
+        for result in report.results
+    }
+
     attribution = None
     suspects: dict[str, list[str]] = {}
     credited: dict[str, list[tuple[str, int]]] = {}
-    rules = parse_rules(cand["context_text"]) if cand["context_text"] else []
+    rules = (
+        parse_rules(cand["context_text"], source_file=cand.get("context_file") or "")
+        if cand["context_text"]
+        else []
+    )
     if rules:
-        attribution = attribute(ablation, sql_by_observation(base),
-                                sql_by_observation(cand), rules)
+        attribution = attribute(
+            ablation,
+            sql_by_observation(base),
+            sql_by_observation(cand),
+            rules,
+            questions=questions_by_obs,
+            failure_details=failure_details_by_obs,
+        )
         for impact in attribution.impacts:
             for qid, _n in impact.broke:
                 suspects.setdefault(qid, []).append(impact.rule.id)
@@ -820,17 +845,48 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
     review_run = answer_key_review(index["runs"])
     answer_key = None
     if review_run:
-        agent_models = [arm["model"] for arm in (arms[baseline], arms[candidate])
-                        if arm.get("backend") != "command" and arm.get("model")]
+        agent_models = [
+            arm["model"]
+            for arm in (arms[baseline], arms[candidate])
+            if arm.get("backend") != "command"
+            and arm.get("model")
+            and not (arm.get("model") == "LATEST_GA_MODEL" and arm.get("backend") != "ca_api")
+        ]
         answer_key = {"run_id": review_run["run_id"], **review_run["summary"],
                       "caveat": answer_key_caveat(review_run["summary"], agent_models)}
     rule_lines = []
-    id_by_line = {r.line_no: r.id for r in rules}
+    rule_by_line = {r.line_no: r for r in rules}
+    source_marker_re = re.compile(
+        r"^<!--\s*([^\s<>]+\.(?:md|txt|ya?ml|json))\s*-->$",
+        re.IGNORECASE,
+    )
+    current_source_file = cand.get("context_file") or ""
+    current_file_line = 0
     for number, line in enumerate((cand["context_text"] or "").splitlines(), start=1):
+        marker = source_marker_re.match(line.strip())
+        if marker:
+            current_source_file = marker.group(1).strip()
+            current_file_line = 0
+            continue
+        current_file_line += 1
         if line.startswith("- "):
-            rule_lines.append({"line_no": number, "text": line,
-                               "parsed": number in id_by_line,
-                               "id": id_by_line.get(number)})
+            matched_rule = rule_by_line.get(number)
+            rule_lines.append({
+                "line_no": number,
+                "source_file": (
+                    matched_rule.source_file
+                    if (matched_rule and matched_rule.source_file)
+                    else current_source_file
+                ),
+                "source_line": (
+                    matched_rule.source_line
+                    if (matched_rule and matched_rule.source_line)
+                    else (current_file_line if current_source_file else number)
+                ),
+                "text": line,
+                "parsed": matched_rule is not None,
+                "id": matched_rule.id if matched_rule is not None else None,
+            })
     runs_by_id = {r["run_id"]: r for r in index["runs"]}
     forensics = {
         "baseline": _arm_forensics(workspace, runs_by_id, arms[baseline], base["score_runs"]),
@@ -846,6 +902,7 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
         "identity": identity,
         "n_holdout": n_holdout,
         "answer_key": answer_key,
+        "context_file": cand.get("context_file") or "",
         "rule_lines": rule_lines,
         "retrieval": cand["retrieval"],
         "p_text": {"defended": fmt_p(p_defended), "pooled": fmt_p(ablation.mcnemar.p_value),
@@ -1134,6 +1191,33 @@ def _retrieval_html(retrieval: dict) -> str:
             "the retriever and its documents.</div>")
 
 
+def _rule_fallback_file(verdict: dict) -> str:
+    """Best-known filename for the candidate's rules file, or empty string."""
+    ctx_file = str(verdict.get("context_file") or "").strip()
+    if ctx_file:
+        return ctx_file
+    label = str((verdict.get("candidate") or {}).get("label") or "").strip()
+    if label:
+        first = label.split(" + ", 1)[0].split(" (", 1)[0].strip()
+        if first.endswith((".md", ".txt", ".yaml", ".yml", ".json")):
+            return pathlib.Path(first).name
+    return ""
+
+
+def _rule_source_files(verdict: dict) -> list[str]:
+    """Distinct rule source filenames referenced in `rule_lines` or candidate metadata."""
+    seen: list[str] = []
+    for line in verdict.get("rule_lines") or []:
+        fname = str(line.get("source_file") or line.get("file") or "").strip()
+        if fname and fname not in seen:
+            seen.append(fname)
+    if not seen:
+        fallback = _rule_fallback_file(verdict)
+        if fallback:
+            seen.append(fallback)
+    return seen
+
+
 def _rules_html(verdict: dict) -> str:
     lines = verdict.get("rule_lines") or []
     if not lines and verdict.get("retrieval"):
@@ -1143,9 +1227,11 @@ def _rules_html(verdict: dict) -> str:
                 "(a rule line starts with: - \"phrase\" -&gt; TABLE.COLUMN)</div>")
     attribution = verdict["attribution"] or {}
     impacts = {i["rule"]["id"]: i for i in attribution.get("impacts", [])}
+    fallback_file = _rule_fallback_file(verdict)
+    source_files = _rule_source_files(verdict)
     rows = []
     for line in lines:
-        impact = impacts.get(line["id"], {"broke": [], "fixed": []})
+        impact = impacts.get(line.get("id"), {"broke": [], "fixed": []})
         broke = ", ".join(f"{_e(q)} in {n} run{'s' if n != 1 else ''}" for q, n in impact["broke"])
         fixed = ", ".join(f"{_e(q)} in {n} run{'s' if n != 1 else ''}" for q, n in impact["fixed"])
         note = ""
@@ -1153,10 +1239,27 @@ def _rules_html(verdict: dict) -> str:
             note = f"<span class='red'>broke {broke}</span>"
         if fixed:
             note += (" &middot; " if note else "") + f"<span class='green'>fixed {fixed}</span>"
-        if not line["parsed"]:
+        if not line.get("parsed"):
             note = "<span class='dim'>not in the rule format, so it cannot be credited or blamed</span>"
-        rows.append(f"<tr><td class='mono'>{_e(line['id'] or '')}</td>"
-                    f"<td class='mono'>{_e(line['text'])}</td>"
+        fname = str(line.get("source_file") or line.get("file") or fallback_file).strip()
+        lno = line.get("source_line") or line.get("line_no")
+        if fname and lno:
+            loc = f"{fname}:{lno}"
+        elif fname:
+            loc = fname
+        elif lno:
+            loc = f"line {lno}"
+        else:
+            loc = ""
+        rid = str(line.get("id") or "").strip()
+        if rid and loc:
+            id_cell = f"{_e(rid)} <span class='dim'>{_e(loc)}</span>"
+        elif rid:
+            id_cell = _e(rid)
+        else:
+            id_cell = f"<span class='dim'>{_e(loc)}</span>"
+        rows.append(f"<tr><td class='mono'>{id_cell}</td>"
+                    f"<td class='mono'>{_e(line.get('text') or '')}</td>"
                     f"<td>{note or '<span class=dim>no traced effect</span>'}</td></tr>")
     unattributed = ""
     if attribution.get("unattributed_broke") or attribution.get("unattributed_fixed"):
@@ -1167,9 +1270,15 @@ def _rules_html(verdict: dict) -> str:
                         + (f"broke {broke}" if broke else "")
                         + (" &middot; " if broke and fixed else "")
                         + (f"fixed {fixed}" if fixed else "") + "</div>")
+    files_note = (
+        " Source: " + ", ".join(f"<code>{_e(f)}</code>" for f in source_files) + "."
+        if source_files
+        else ""
+    )
     return ("<div class='dim' style='margin-bottom:8px'>Each line maps a business phrase to a table and column. "
-            "A line is credited when the model's SQL for a changed question uses that column.</div>"
-            + _scroll("<table><tr><th>line</th><th>rule</th><th>what it changed (question, runs)</th></tr>"
+            "A line is credited when the model's SQL for a changed question uses that column "
+            f"(rules can overlap multiple questions).{files_note}</div>"
+            + _scroll("<table><tr><th>id / location</th><th>rule</th><th>what it changed (question, runs)</th></tr>"
                       + "".join(rows) + "</table>") + unattributed)
 
 
@@ -1342,6 +1451,15 @@ PLAIN_WORD = {
 }
 
 
+def _latest_holdout_reading(verdict: dict) -> dict | None:
+    """Return the newest ablate reading over the reserved (holdout) questions, if any."""
+    readings = [
+        r for r in (verdict.get("holdout_readings") or [])
+        if isinstance(r, dict) and r.get("word") and r.get("without_text") and r.get("with_text")
+    ]
+    return readings[-1] if readings else None
+
+
 def _holdout_badge(verdict: dict, on_holdout: bool) -> tuple[str, str, str]:
     """(class, short label, sentence) for the holdout audit card."""
     looks = verdict["holdout_looks"]
@@ -1357,14 +1475,24 @@ def _holdout_badge(verdict: dict, on_holdout: bool) -> tuple[str, str, str]:
         return ("red", "No reserved questions",
                 "Nothing was set aside, so there is no honest test yet. Run "
                 "<code>contextlift split</code> before writing more context.")
+    hr = _latest_holdout_reading(verdict)
     if looks == 0:
         return ("amber", "Training score",
                 f"Measured on the working questions the rules were written from. The {n} "
                 "reserved questions are still sealed: not read yet. They are the honest test.")
     if looks == 1:
+        if hr:
+            return ("green", f"Reserved: {hr['lift_text']}",
+                    f"The {n} reserved questions were read once: {hr['without_text']} to "
+                    f"{hr['with_text']} ({hr['lift_text']}). This is the headline number to report.")
         return ("amber", "Training score",
                 f"Measured on the working questions. The {n} reserved questions were read once; "
                 "that reading, in the steward view, is the number to report.")
+    if hr:
+        return ("red", f"Read {_times(looks)}",
+                f"The {n} reserved questions ({hr['without_text']} to {hr['with_text']}, "
+                f"{hr['lift_text']}) were read {_times(looks)}, so no honest test is left. "
+                "Reserve new questions.")
     return ("red", "Training score",
             f"Measured on the working questions, and the {n} reserved questions were read "
             f"{_times(looks)}, so no honest test is left. Reserve new questions.")
@@ -1378,6 +1506,51 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
     sentences += [_reader_words(s) for s in (verdict.get("verdict_sentences") or [])]
     sentence_html = "".join(f"<div class='dim' style='margin-top:6px'>{_prose(s)}</div>"
                             for s in sentences)
+
+    holdout_panel = ""
+    if not ctx["on_holdout"]:
+        hr = _latest_holdout_reading(verdict)
+        if hr:
+            hr_word = hr["word"]
+            hr_class = {"REAL GAIN": "green", "REAL LOSS": "red", "NOT PROVEN": "amber"}.get(hr_word, "grey")
+            looks = verdict.get("holdout_looks") or 0
+            if looks > 1:
+                hr_status = f"Read {_times(looks)}: training score now"
+                hr_status_class = "red"
+            else:
+                hr_status = "Read once: headline number to report"
+                hr_status_class = "green"
+            hr_range = (
+                f"95% range {_e(hr['lift_interval_text'])}"
+                if hr.get("lift_interval_text")
+                else ""
+            )
+            holdout_panel = (
+                f"<div class='verdict v-{hr_class}'>"
+                f"<div class='eyebrow'>Reserved (holdout) questions &middot; "
+                f"<span class='{hr_status_class}'>{_e(hr_status)}</span></div>"
+                f"<div class='word {hr_class}'>{_e(hr_word)}</div>"
+                f"<div class='plain'>{_e(PLAIN_WORD.get(hr_word, ''))}</div>"
+                f"<div class='dim'>On <b>{hr['n_questions']} reserved questions</b>, each asked "
+                f"{_times(hr.get('n_reps', 1))}: "
+                f"<span class='green'>{hr['fixed']} fixed</span>, "
+                f"<span class='red'>{hr['broke']} broke</span>.</div>"
+                "<div class='figs'>"
+                "<div class='fig'><div class='dim'>reserved without context</div>"
+                f"<div class='n'>{_e(hr['without_text'])}</div></div>"
+                f"<div class='fig'><div class='dim'>reserved with {_e(ctx['cand_label'])}</div>"
+                f"<div class='n'>{_e(hr['with_text'])}</div></div>"
+                "<div class='fig'><div class='dim'>reserved lift</div>"
+                f"<div class='n'>{_e(hr['lift_text'])}</div>"
+                f"<div class='dim'>{hr_range}</div></div>"
+                "</div></div>"
+            )
+
+    working_eyebrow = (
+        "<div class='eyebrow'>Working questions (training)</div>"
+        if holdout_panel
+        else ("<div class='eyebrow'>Reserved (holdout) questions</div>" if ctx["on_holdout"] else "")
+    )
     figs = (
         "<div class='figs'>"
         f"<div class='fig'><div class='dim'>without context</div>"
@@ -1392,6 +1565,7 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
         "</div>")
     verdict_card = (
         f"<div class='verdict v-{ctx['word_class']}'>"
+        f"{working_eyebrow}"
         f"<div class='word {ctx['word_class']}'>{_e(word)}</div>"
         f"<div class='plain'>{_e(PLAIN_WORD.get(word, ''))}</div>"
         f"<div>{ctx['luck_line']}</div>{sentence_html}{figs}</div>")
@@ -1408,7 +1582,7 @@ def _summary_band_html(verdict: dict, ctx: dict) -> str:
         f"<div class='card v-{badge_class}'><div class='k'>Holdout audit</div>"
         f"<div class='v {badge_class}'>{_e(badge_label)}</div><div>{badge_text}</div></div>"
         "</div>")
-    return verdict_card + cards
+    return holdout_panel + verdict_card + cards
 
 
 # --- band 2: the steward view -------------------------------------------------
@@ -1524,11 +1698,17 @@ def _rule_health_html(verdict: dict) -> str:
     quiet = sum(1 for line in citable
                 if not (impacts.get(line["id"]) or {}).get("fixed")
                 and not (impacts.get(line["id"]) or {}).get("broke"))
-    text = (f"<b>{len(lines)}</b> rule line{'' if len(lines) == 1 else 's'}. "
+    source_files = _rule_source_files(verdict)
+    source_note = (
+        " in " + ", ".join(f"<code>{_e(f)}</code>" for f in source_files)
+        if source_files
+        else ""
+    )
+    text = (f"<b>{len(lines)}</b> rule line{'' if len(lines) == 1 else 's'}{source_note}. "
             f"<b>{len(citable)}</b> name a table and column, so an answer can be traced to "
             f"them: <span class='green'>{credited} credited with a fix</span>, "
             f"<span class='red'>{blamed} blamed for a break</span>, {quiet} with no traced "
-            "effect on these questions.")
+            "effect on these questions (rules can overlap multiple questions).")
     if uncitable:
         text += (f" <b>{uncitable}</b> {'is' if uncitable == 1 else 'are'} not in the rule "
                  "format, so no answer can be traced to "
@@ -1707,6 +1887,33 @@ def _forensics_band_html(verdict: dict, ctx: dict) -> str:
     return "\n".join(parts)
 
 
+_OFFLINE_BACKENDS = frozenset({
+    "csv", "csv_files", "csv-files", "csv-predictions",
+    "offline", "custom", "import",
+})
+
+
+def _render_who(cand: dict) -> tuple[str, bool]:
+    """Format the runner/model label without leaking synthetic LATEST_GA_MODEL."""
+    backend = str(cand.get("backend") or "").strip().lower()
+    model = str(cand.get("model") or "").strip()
+    if backend == "command":
+        return (
+            f"agent: {cand.get('runner_version') or 'no --runner-version given'} "
+            "(your own runner, via --backend command)",
+            True,
+        )
+    if backend in _OFFLINE_BACKENDS:
+        if not model or model == "LATEST_GA_MODEL":
+            return ("custom / offline predictions", False)
+        return (f"model {model}", False)
+    if model == "LATEST_GA_MODEL" and backend != "ca_api":
+        return ("custom / offline predictions", False)
+    if not model:
+        return ("custom / offline predictions", False)
+    return (f"model {model}", False)
+
+
 def render(verdict: dict) -> str:
     ab = verdict["ablation"]
     counts = {"fixed": 0, "broke": 0, "unstable": 0, "unchanged": 0}
@@ -1774,7 +1981,8 @@ def render(verdict: dict) -> str:
         "NO CHANGE": f"{cand_label} changed nothing.",
         "INVALID": f"{cand_label}: a check failed, so there is no verdict.",
     }.get(word, f"{cand_label} is not proven to help yet.")
-    lead = (f"On the <b>{n_q} working questions</b>, each asked <b>{_times(n_reps)}</b> "
+    question_set_label = "reserved (holdout) questions" if cand["on_holdout"] else "working questions"
+    lead = (f"On the <b>{n_q} {question_set_label}</b>, each asked <b>{_times(n_reps)}</b> "
             f"({_reps_phrase(n_reps)}), the model got "
             f"<b>{ab['without_context']['k']} of {ab['without_context']['n']}</b> answers right with no "
             f"context and <b>{ab['with_context']['k']} of {ab['with_context']['n']}</b> with "
@@ -1857,14 +2065,11 @@ def render(verdict: dict) -> str:
     # the customer's own agent answered, through --backend command: the model
     # option is argparse's default and names nothing; the runner version does,
     # and its spend never passed through contextlift
-    if cand.get("backend") == "command":
-        who = (f"agent: {cand.get('runner_version') or 'no --runner-version given'} "
-               "(your own runner, via --backend command)")
+    who, is_command_backend = _render_who(cand)
+    if is_command_backend:
         caveats.append("<li>Model spend: the agent's cost is its own; contextlift only counted "
                        "its calls.</li>")
     else:
-        who = f"model {cand['model'] or 'unknown (imported predictions)'}"
-
         def spend(arm: dict) -> str:
             # None means nothing measured it, which is not the same as free
             return "not measured" if arm["cost_usd"] is None else f"${arm['cost_usd']:.4f}"

@@ -61,6 +61,66 @@ def _signed_usd(value: float | None) -> str:
     return f"+${value:.4f}"
 
 
+_HTML_TAG_OR_COMMENT_RE = re.compile(r"<!--|-->|<[A-Za-z/!?]")
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+_SQL_COMPARISON_SNIPPET_RE = re.compile(
+    r"(?:"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}(?:\([^()<>]*\))?)"
+    r"\s*(?:>=|<=|<>|!=|(?<=\s)[<>](?=\s+(?:-?\d|'[^']*'|[A-Za-z_])))"
+    r"\s*(?:'(?:''|[^'])*'|\\'(?:[^'\\]|\\\\.)*\\'|-?\d+(?:\.\d+)?|"
+    r"[A-Za-z_][A-Za-z0-9_.]*(?:\([^()<>]*\))?)"
+    r"|"
+    r"(?:>=|<=|<>|!=)"
+    r")"
+)
+_BARE_LINE_REF_RE = re.compile(r"^line\s+\d+$", re.IGNORECASE)
+_VALID_IDENT_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GENERIC_VOCAB_NAMES = frozenset({
+    "terms", "glossary", "vocabulary", "domain", "org", "common", "shared",
+    "default", "index", "definitions", "rules",
+})
+_NON_SCHEMA_PROSE_WORDS = frozenset({
+    # Articles, conjunctions, prepositions, pronouns, auxiliaries
+    "a", "an", "the", "this", "that", "these", "those", "it", "its",
+    "is", "are", "was", "were", "be", "been", "being", "am",
+    "do", "does", "did", "done", "have", "has", "had",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "and", "or", "nor", "but", "not", "no", "yes", "if", "then", "else",
+    "when", "where", "while", "whereas", "although", "though", "because",
+    "since", "unless", "until", "before", "after", "during", "for", "of",
+    "in", "on", "at", "to", "from", "by", "with", "without", "into", "onto",
+    "over", "under", "between", "among", "through", "across", "about",
+    "above", "below", "up", "down", "out", "off", "per", "via", "vs",
+    "etc", "eg", "ie", "all", "any", "each", "every", "both", "either",
+    "neither", "some", "many", "most", "more", "less", "few", "other",
+    "another", "same", "such", "only", "just", "also", "always", "never",
+    "often", "usually", "sometimes", "still", "already", "yet", "ever",
+    "here", "there", "now", "what", "which", "who", "how", "why", "than",
+    "instead", "rather", "however", "therefore", "within", "upon",
+    # Rule-prose verbs and generic meta-words
+    "use", "uses", "using", "used", "filter", "filters", "filtering", "filtered",
+    "exclude", "excludes", "excluding", "excluded", "include", "includes",
+    "including", "included", "require", "requires", "requiring", "required",
+    "define", "defines", "defined", "means", "mean", "meaning", "refers",
+    "refer", "apply", "applies", "applied", "compute", "computed", "computing",
+    "calculate", "calculated", "calculating", "convert", "converted", "converting",
+    "conversion", "join", "joins", "joined", "joining", "select", "selects",
+    "group", "order", "having", "limit", "offset", "distinct", "case", "end",
+    "as", "null", "true", "false", "like", "ilike", "exists", "cast",
+    "extract", "union", "intersect", "except", "inner", "left", "right",
+    "outer", "cross", "sum", "avg", "count", "min", "max", "coalesce",
+    "nullif", "round", "lower", "upper", "trim", "substr", "substring",
+    "countif", "row", "rows", "record", "records", "table", "tables",
+    "column", "columns", "field", "fields", "value", "values", "data",
+    "query", "queries", "report", "reports", "reporting", "metric", "metrics",
+    "rule", "rules", "term", "terms", "definition", "definitions", "default",
+    "standard", "general", "business", "example", "examples", "note", "notes",
+    "usd", "eur", "gbp", "cents", "dollars", "percent", "percentage",
+    # Common file extensions
+    "md", "csv", "json", "yaml", "yml", "sql", "txt", "py", "html",
+})
+
+
 def _escape_markdown(text: Any) -> str:
     """Escape HTML tags/comments, GitHub @mentions, and line breaks for Markdown."""
     raw = str(text or "")
@@ -73,6 +133,63 @@ def _escape_markdown(text: Any) -> str:
 def _escape_cell(text: Any) -> str:
     """Escape a Markdown table cell against HTML, comments, @mentions, and pipes."""
     return _escape_markdown(text).replace("|", "\\|")
+
+
+def _escape_cell_fragment(text: str) -> str:
+    """Escape a table-cell fragment without stripping boundary whitespace."""
+    raw = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    raw = _AT_MENTION_RE.sub("@\u200b", raw)
+    return raw.replace("|", "\\|")
+
+
+def _escape_sql_cell(text: Any) -> str:
+    """Escape a Markdown table cell while rendering SQL comparisons in clean backticks.
+
+    Wraps SQL comparison snippets (`>=`, `<=`, `!=`, `<>`, `col > 0`, `col < 10`)
+    in inline backticks so GitHub renders them readably instead of `&gt;=`/`&lt;=`
+    walls, while unconditionally neutralizing HTML tags (`<script>`, `<img`, etc.),
+    HTML comment markers (`<!--`, `-->`), GitHub `@mentions`, newlines, and table
+    pipes (`|`).
+    """
+    raw = str(text or "")
+    raw = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    if not raw:
+        return ""
+
+    def _format_plain_segment(segment: str) -> str:
+        out: list[str] = []
+        last = 0
+        for match in _SQL_COMPARISON_SNIPPET_RE.finditer(segment):
+            start, end = match.span()
+            snippet = match.group(0)
+            if _HTML_TAG_OR_COMMENT_RE.search(snippet):
+                continue
+            if start > last:
+                out.append(_escape_cell_fragment(segment[last:start]))
+            safe_code = _AT_MENTION_RE.sub("@\u200b", snippet).replace("|", "\\|")
+            out.append(f"`{safe_code}`")
+            last = end
+        if last < len(segment):
+            out.append(_escape_cell_fragment(segment[last:]))
+        return "".join(out)
+
+    parts: list[str] = []
+    pos = 0
+    for span in _BACKTICK_SPAN_RE.finditer(raw):
+        start, end = span.span()
+        inner = span.group(1)
+        if start > pos:
+            parts.append(_format_plain_segment(raw[pos:start]))
+        if _HTML_TAG_OR_COMMENT_RE.search(inner):
+            # Never emit raw HTML tags or comment markers even inside backticks.
+            parts.append(_escape_cell_fragment(span.group(0)))
+        else:
+            safe_inner = _AT_MENTION_RE.sub("@\u200b", inner).replace("|", "\\|")
+            parts.append(f"`{safe_inner}`")
+        pos = end
+    if pos < len(raw):
+        parts.append(_format_plain_segment(raw[pos:]))
+    return "".join(parts).strip()
 
 
 def _extract_rate(value: Any) -> float | None:
@@ -271,23 +388,233 @@ def _normalize_cost(cost: Mapping[str, Any] | None) -> dict[str, float | int | N
     }
 
 
-def _normalize_conflicts(conflicts: Sequence[Any] | None) -> list[dict[str, str]]:
+def _infer_domain_from_text(*texts: Any) -> str:
+    """Infer a concrete domain label from paths or vocabulary references."""
+    for raw in texts:
+        text = str(raw or "")
+        if not text:
+            continue
+        m = re.search(r"\bdomains/([A-Za-z0-9_-]+)(?:/|$|\b)", text)
+        if m and m.group(1).lower() not in ("domain", "org"):
+            return m.group(1)
+        m = re.search(
+            r"\bvocabulary/([A-Za-z0-9_-]+)\.(?:ya?ml|json)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m and m.group(1).lower() not in _GENERIC_VOCAB_NAMES:
+            return m.group(1)
+        m = re.search(r"\bvocabulary:([A-Za-z0-9_-]+)/", text)
+        if m and m.group(1).lower() not in ("domain", "org"):
+            return m.group(1)
+    return ""
+
+
+def _clean_literal_domain_label(text: str, inferred: str) -> str:
+    """Replace confusing literal `domain 'domain'` labels with a concrete domain or clear tier name."""
+    if not text:
+        return ""
+    out = text
+    if inferred:
+        out = re.sub(r"\bdomain\s+'domain'", f"domain '{inferred}'", out, flags=re.IGNORECASE)
+        out = re.sub(r'\bdomain\s+"domain"', f'domain "{inferred}"', out, flags=re.IGNORECASE)
+        out = re.sub(r"\bin\s+scope\s+'domain'", f"in scope '{inferred}'", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bvocabulary:domain/", f"vocabulary:{inferred}/", out, flags=re.IGNORECASE)
+        out = re.sub(r"\(\s*org\s+vs\s+domain\s*\)", f"(org vs {inferred})", out, flags=re.IGNORECASE)
+        out = re.sub(r"\(\s*domain\s+vs\s+", f"({inferred} vs ", out, flags=re.IGNORECASE)
+        out = re.sub(r"\s+vs\s+domain\s*\)", f" vs {inferred})", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bvs\s+domain=", f"vs {inferred}=", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bpeer\s+domains\s+domain\b", f"peer domains {inferred}", out, flags=re.IGNORECASE)
+        out = re.sub(r"\(\s*domain\s*\(", f"({inferred} (", out, flags=re.IGNORECASE)
+    else:
+        out = re.sub(r"\bdomain\s+'domain'", "domain-tier vocabulary", out, flags=re.IGNORECASE)
+        out = re.sub(r'\bdomain\s+"domain"', "domain-tier vocabulary", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bin\s+scope\s+'domain'", "in domain-tier scope", out, flags=re.IGNORECASE)
+        out = re.sub(r"\(\s*org\s+vs\s+domain\s*\)", "(org vs domain-tier)", out, flags=re.IGNORECASE)
+    return out
+
+
+def _normalize_conflicts(
+    conflicts: Sequence[Any] | None,
+    *,
+    domain: str | None = None,
+) -> list[dict[str, str]]:
+    explicit_dom = str(domain or "").strip()
+    if explicit_dom.lower() == "domain":
+        explicit_dom = ""
     items: list[dict[str, str]] = []
     for raw in conflicts or []:
         plain = _to_plain(raw)
         if not isinstance(plain, Mapping):
             continue
+        where = str(plain.get("where") or "")
+        detail = str(plain.get("detail") or "")
+        inferred = _infer_domain_from_text(
+            where,
+            detail,
+            plain.get("file"),
+            plain.get("path"),
+            plain.get("source"),
+            plain.get("domain"),
+        ) or explicit_dom
+        where = _clean_literal_domain_label(where, inferred)
+        detail = _clean_literal_domain_label(detail, inferred)
         items.append({
             "check": str(plain.get("check") or "conflict"),
             "severity": str(plain.get("severity") or "WARN"),
-            "where": str(plain.get("where") or ""),
-            "detail": str(plain.get("detail") or ""),
+            "where": where,
+            "detail": detail,
             "basis": str(plain.get("basis") or ""),
         })
     return items
 
 
-def _normalize_rule_diffs(rule_diffs: Sequence[Any] | None) -> list[dict[str, Any]]:
+def _clean_rule_source_path(raw_path: Any) -> str:
+    """Normalize a rule source path while preserving relative paths and `:line` suffixes."""
+    val = str(raw_path or "").strip()
+    if not val:
+        return ""
+    if val.startswith(("/", "~")) or re.match(r"^[A-Za-z]:[\\/]", val):
+        match = re.match(r"^(.*?)(:\d+)$", val)
+        if match:
+            return pathlib.Path(match.group(1)).name + match.group(2)
+        return pathlib.Path(val).name
+    return val
+
+
+def _resolve_rule_file(
+    plain: Mapping[str, Any],
+    raw_rule: Mapping[str, Any] | None,
+    default_file: str = "",
+) -> str:
+    """Resolve `filename:line` from impact/rule metadata without dropping the filename."""
+    candidates: list[Any] = [
+        plain.get("file"),
+        plain.get("source_file"),
+        plain.get("path"),
+        plain.get("source"),
+        plain.get("where"),
+    ]
+    if raw_rule is not None:
+        candidates.extend([
+            raw_rule.get("file"),
+            raw_rule.get("source_file"),
+            raw_rule.get("path"),
+            raw_rule.get("source"),
+            raw_rule.get("where"),
+        ])
+    if default_file:
+        candidates.append(default_file)
+
+    src = ""
+    for cand in candidates:
+        cleaned = _clean_rule_source_path(cand)
+        if not cleaned or _BARE_LINE_REF_RE.match(cleaned):
+            continue
+        src = cleaned
+        break
+
+    line_candidates: list[Any] = []
+    if raw_rule is not None:
+        line_candidates.extend([
+            raw_rule.get("source_line"),
+            plain.get("source_line"),
+            plain.get("line_no"),
+            plain.get("line"),
+            raw_rule.get("line_no"),
+            raw_rule.get("line"),
+        ])
+    else:
+        line_candidates.extend([
+            plain.get("source_line"),
+            plain.get("line_no"),
+            plain.get("line"),
+        ])
+
+    line_no: int | None = None
+    for cand_line in line_candidates:
+        if cand_line is None or isinstance(cand_line, bool) or str(cand_line).strip() == "":
+            continue
+        try:
+            parsed = int(cand_line)
+            if parsed > 0:
+                line_no = parsed
+                break
+        except (TypeError, ValueError):
+            continue
+
+    if src:
+        if line_no is not None and not re.search(r":\d+$", src):
+            return f"{src}:{line_no}"
+        return src
+    if line_no is not None:
+        return f"line {line_no}"
+    if raw_rule is not None and raw_rule.get("id"):
+        return str(raw_rule.get("id"))
+    return ""
+
+
+def _is_valid_schema_token(token: str) -> bool:
+    """True when `token` looks like a genuine SQL schema/table/column identifier."""
+    cleaned = token.strip().strip("`\"'[]")
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+    parts = cleaned.split(".")
+    if len(parts) > 3:
+        return False
+    for part in parts:
+        if len(part) < 2:
+            return False
+        if not _VALID_IDENT_SEG_RE.match(part):
+            return False
+        if part.lower() in _NON_SCHEMA_PROSE_WORDS:
+            return False
+    return True
+
+
+def _dedupe_schema_tokens(
+    tokens: Sequence[Any],
+    *,
+    exclude_lower: set[str] | None = None,
+) -> list[str]:
+    """Filter non-schema prose words and deduplicate identifiers case-insensitively.
+
+    Prefers lowercase/mixed-case spelling over ALL-CAPS when both appear
+    (e.g., `fx_rates_daily` wins over `FX_RATES_DAILY` in either order).
+    """
+    out: list[str] = []
+    idx_by_lower: dict[str, int] = {}
+    skip = exclude_lower or set()
+    for raw in tokens:
+        tok = str(raw or "").strip().strip("`\"'[]")
+        if not _is_valid_schema_token(tok):
+            continue
+        key = tok.lower()
+        if key in skip:
+            continue
+        if key in idx_by_lower:
+            prev_idx = idx_by_lower[key]
+            if out[prev_idx].isupper() and not tok.isupper():
+                out[prev_idx] = tok
+            continue
+        idx_by_lower[key] = len(out)
+        out.append(tok)
+    return out
+
+
+def _flip_rep_count(refs: Sequence[str]) -> int:
+    total = 0
+    for ref in refs:
+        match = re.search(r"\sx(\d+)$", str(ref))
+        total += int(match.group(1)) if match else 1
+    return total
+
+
+def _normalize_rule_diffs(
+    rule_diffs: Sequence[Any] | None,
+    *,
+    default_file: str = "",
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for raw in rule_diffs or []:
         plain = _to_plain(raw)
@@ -305,11 +632,7 @@ def _normalize_rule_diffs(rule_diffs: Sequence[Any] | None) -> list[dict[str, An
                 or raw_rule.get("id")
                 or ""
             )
-            line_no = raw_rule.get("line_no")
-            file_val = str(
-                plain.get("file")
-                or (f"line {line_no}" if line_no else raw_rule.get("id") or "")
-            )
+            file_val = _resolve_rule_file(plain, raw_rule, default_file=default_file)
             default_action = (
                 "regressed"
                 if broke
@@ -317,36 +640,46 @@ def _normalize_rule_diffs(rule_diffs: Sequence[Any] | None) -> list[dict[str, An
             )
             action_val = str(plain.get("action") or default_action)
 
-            tables = [str(x) for x in (plain.get("tables") or [])]
-            columns = [str(x) for x in (plain.get("columns") or [])]
-            if not tables and not columns:
-                seen_t: list[str] = []
-                seen_c: list[str] = []
+            raw_tables = list(plain.get("tables") or [])
+            raw_columns = list(plain.get("columns") or [])
+            if not raw_tables and not raw_columns:
                 raw_idents = list(raw_rule.get("identifiers") or []) + list(
                     plain.get("introduced") or []
                 )
                 for ident in raw_idents:
-                    parts = [p.strip() for p in str(ident).strip("`").split(".") if p.strip()]
+                    cleaned_ident = str(ident or "").strip().strip("`\"'[]")
+                    parts = [p.strip().strip("`\"'[]") for p in cleaned_ident.split(".") if p.strip()]
                     if len(parts) >= 2:
                         tbl, col = parts[-2], parts[-1]
-                        if tbl not in seen_t:
-                            seen_t.append(tbl)
-                        if col not in seen_c:
-                            seen_c.append(col)
-                    elif len(parts) == 1 and parts[0] not in seen_t:
-                        seen_t.append(parts[0])
-                tables = seen_t
-                columns = seen_c
+                        raw_tables.append(tbl)
+                        raw_columns.append(col)
+                    elif len(parts) == 1:
+                        raw_tables.append(parts[0])
+            tables = _dedupe_schema_tokens(raw_tables)
+            columns = _dedupe_schema_tokens(raw_columns)
+            # Drop single-token bare tables that only duplicate an extracted column
+            # when introduced tokens echoed a table or column in uppercase.
+            col_lowers = {c.lower() for c in columns}
+            if raw_tables and not plain.get("tables"):
+                tbl_lowers_from_pairs = {
+                    str(ident or "").strip().strip("`\"'[]").split(".")[-2].lower()
+                    for ident in (raw_rule.get("identifiers") or [])
+                    if "." in str(ident or "")
+                }
+                tables = [
+                    t for t in tables
+                    if t.lower() not in col_lowers or t.lower() in tbl_lowers_from_pairs
+                ]
             ast_impact = str(
                 plain.get("ast_impact")
                 or ", ".join(str(s) for s in (plain.get("signals") or []))
             )
         else:
-            file_val = str(plain.get("file") or "")
+            file_val = _resolve_rule_file(plain, None, default_file=default_file)
             action_val = str(plain.get("action") or "changed")
             rule_text = str(raw_rule or "")
-            tables = [str(x) for x in (plain.get("tables") or [])]
-            columns = [str(x) for x in (plain.get("columns") or [])]
+            tables = _dedupe_schema_tokens(plain.get("tables") or [])
+            columns = _dedupe_schema_tokens(plain.get("columns") or [])
             ast_impact = str(plain.get("ast_impact") or "")
 
         items.append({
@@ -359,6 +692,18 @@ def _normalize_rule_diffs(rule_diffs: Sequence[Any] | None) -> list[dict[str, An
             "columns": columns,
             "ast_impact": ast_impact,
         })
+
+    items.sort(
+        key=lambda item: (
+            -len(item["broke"]),
+            -_flip_rep_count(item["broke"]),
+            -len(item["fixed"]),
+            -_flip_rep_count(item["fixed"]),
+            item["file"].lower(),
+            item["action"].lower(),
+            item["rule"].lower(),
+        )
+    )
     return items
 
 
@@ -743,7 +1088,7 @@ def build_pr_summary(
             "strict": strict_pair,
             "tolerate": tolerate_pair,
         },
-        "conflicts": _normalize_conflicts(conflicts),
+        "conflicts": _normalize_conflicts(conflicts, domain=domain),
         "cost": _normalize_cost(cost),
         "rule_diffs": _normalize_rule_diffs(rule_diffs),
     }
@@ -876,8 +1221,8 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
             lines.append(
                 f"| {_escape_cell(item.get('severity'))} "
                 f"| {_escape_cell(item.get('check'))} "
-                f"| {_escape_cell(item.get('where'))} "
-                f"| {_escape_cell(item.get('detail'))} |"
+                f"| {_escape_sql_cell(item.get('where'))} "
+                f"| {_escape_sql_cell(item.get('detail'))} |"
             )
     else:
         lines.append("No same-domain or cross-domain conflicts detected.")
@@ -919,12 +1264,14 @@ def _render_markdown(payload: Mapping[str, Any]) -> str:
         for diff in rule_diffs:
             fixed_txt = ", ".join(diff.get("fixed") or []) or "none"
             broke_txt = ", ".join(diff.get("broke") or []) or "none"
-            schema_bits = list(diff.get("tables") or []) + list(diff.get("columns") or [])
+            schema_bits = _dedupe_schema_tokens(
+                list(diff.get("tables") or []) + list(diff.get("columns") or [])
+            )
             schema_txt = ", ".join(schema_bits) if schema_bits else "none"
             lines.append(
                 f"| {_escape_cell(diff.get('file'))} "
                 f"| {_escape_cell(diff.get('action'))} "
-                f"| {_escape_cell(diff.get('rule'))} "
+                f"| {_escape_sql_cell(diff.get('rule'))} "
                 f"| fixed: {_escape_cell(fixed_txt)}; broke: {_escape_cell(broke_txt)} "
                 f"| {_escape_cell(schema_txt)} |"
             )
@@ -1103,13 +1450,33 @@ def load_pr_summary_inputs(
             if ho.get("with_correct") is not None:
                 cost_data.setdefault("with_correct", int(ho["with_correct"]))
 
-    rule_diffs = (
+    raw_rule_diffs = (
         attr_data.get("rule_diffs")
         or attr_data.get("impacts")
         or attr_data.get("rules")
         or attr_data.get("suspects")
         or []
     )
+    default_rule_file = str(
+        attr_data.get("context")
+        or attr_data.get("context_file")
+        or attr_data.get("source_file")
+        or attr_data.get("file")
+        or ""
+    ).strip()
+    if default_rule_file and isinstance(raw_rule_diffs, list):
+        rule_diffs = _normalize_rule_diffs(raw_rule_diffs, default_file=default_rule_file)
+    else:
+        rule_diffs = raw_rule_diffs
+
+    resolved_domain = domain
+    if not resolved_domain:
+        lint_dom = str(lint_data.get("domain") or "").strip()
+        if lint_dom and lint_dom.lower() != "domain":
+            resolved_domain = lint_dom
+    if conflicts:
+        conflicts = _normalize_conflicts(conflicts, domain=resolved_domain)
+
     return build_pr_summary(
         verdict=report or None,
         safety=safety_data or None,
