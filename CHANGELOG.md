@@ -12,8 +12,52 @@ themselves rather than a story about them.
 
 ## [Unreleased]
 
-Prepared as 0.2.0: `pyproject.toml` and `context_lift.__version__` say
-0.2.0, and nothing is tagged or published until a person decides to release.
+## [0.2.1] - 2026-12-03
+
+Polish release on PyPI: <https://pypi.org/project/contextlift/0.2.1/>
+
+### Fixed
+
+- `DuckDBExecutor` reuses a thread-local cursor over a lazily initialized,
+  per-path serialized read-only sandbox connection, speeding up single-worker
+  execution by more than 20x and eliminating concurrent same-file `LocalFileSystem`
+  initialization races on DuckDB 2.0.1 while keeping fail-closed lockdown and
+  timeout eviction intact.
+- `review --html` Steward contracts extract `JOIN ... ON` constant and SCD-2
+  date-as-of join predicates, expand multi-CTE formulas inline without truncating
+  steps, preserve arithmetic parentheses inside `*`/`/`, surface inner grouping
+  entities on single-CTE counts, format IEEE-754 float tails cleanly in previews,
+  show semantic human decision badges on rejections, and fail closed with a clear
+  warning when `--domain` matches zero rows.
+- `pr-summary` preserves `filename:line` across repeated normalization passes
+  (passing `--context` filenames through `attribute --json`), deduplicates
+  `Referenced Schema` tokens case-insensitively without prose words, formats
+  Conflict Radar SQL comparisons cleanly inside backticks, and eliminates literal
+  `domain 'domain'` labels (also fixed in `lint.load_domain_spec`).
+- `attribute` stops blaming unrelated metric rules via shared lookup tables or
+  `company_code`, stops extracting dotted prose tokens, and matches negative
+  phrase polarity (`non-carcinogenic`, `not active`, `exclude ...`).
+- `verdict.html` surfaces headline reserved/holdout rate and lift directly on
+  Band 1, aligns Band 1 Safety with reserved holdout regressions (`MIXED` or
+  `REGRESSION` instead of green `SAFE`), suppresses false standalone-ablate
+  warnings on `round`-populated workspaces, omits synthetic `LATEST_GA_MODEL` on
+  offline/CSV/DuckDB/SQLite runs, and shows rule filenames with overlap notes.
+- `compare` keeps exact `int` IDs and `Decimal` currency cents strict while
+  allowing benign IEEE-754 float drift; `gate` handles positional tuple/list rows
+  safely alongside dict rows.
+- `leakage` flattens single-use CTE wrappers (including `FROM cte JOIN ...`) and
+  normalizes single-value `IN (...)` to `=`, keeping 0 prefix false positives.
+
+### Added
+
+- Top-level `contextlift --version` / `-V`, `generate --checkpoint PATH`,
+  unambiguous `attribute --without` / `--with` aliases, an interactive TTY warning
+  when running without `--budget`, and automatic GitHub Release creation in
+  `.github/workflows/release.yml` on `v*` tags.
+
+## [0.2.0] - 2026-12-03
+
+Published on PyPI: <https://pypi.org/project/contextlift/0.2.0/>
 
 ### Changed
 
