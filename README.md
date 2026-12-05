@@ -8,9 +8,7 @@
 
 <p align="center">Rules, dbt metrics, semantic views, LookML: every change gets a verdict before it merges.</p>
 
-<p align="center"><a href="docs/quickstart.md">Quickstart</a> &nbsp;&middot;&nbsp; <a href="https://moutasemalakkad.github.io/context-lift/">Docs &amp; live verdict</a> &nbsp;&middot;&nbsp; <a href="docs/how-it-works.md">How it decides</a> &nbsp;&middot;&nbsp; <a href="#install">Install</a></p>
-
-<br>
+<p align="center"><a href="docs/quickstart.md">Quickstart</a> &nbsp;&middot;&nbsp; <a href="https://moutasemalakkad.github.io/context-lift/">Docs &amp; live demos</a> &nbsp;&middot;&nbsp; <a href="docs/how-it-works.md">How it decides</a> &nbsp;&middot;&nbsp; <a href="#try-it-and-install">Install</a></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/verdicts-dark.svg">
@@ -18,17 +16,33 @@
 </picture>
 
 <p align="center"><b>Some context helps. Some does nothing. Some makes your agent worse.</b><br>
-<sub>Each row is a paired run: same model, same questions, one context change. Every number is pinned by a test to a committed run.</sub></p>
+<sub>End-to-end loop: init &amp; lint ($0) -&gt; build &amp; approve questions -&gt; paired SQL proof &amp; PR gate -&gt; serve via MCP or compile.</sub></p>
 
-<br>
+## Try it and install
 
 ```sh
-uvx contextlift demo    # no key, no cloud: canned answers, real SQL, the real paired test
+uvx contextlift demo                    # 5-sec offline demo: no key, no cloud, real SQL + stats
+pip install contextlift                 # core (zero dependencies: SQLite, lint, stats, MCP)
+pip install "contextlift[duckdb,yaml]"  # extras: [bigquery] [postgres] [snowflake] [databricks] [lookml]
 ```
 
-## 1 &nbsp; Lint what you already have
+## 1 &nbsp; Set up &amp; lint your context
 
-`2 minutes` &nbsp; `$0` &nbsp; `no questions needed`
+`2 minutes` &nbsp; `$0` &nbsp; `no test questions needed`
+
+Start in your data/dbt repo (or any folder) and initialize a workspace against your database:
+
+```sh
+contextlift init --db warehouse.duckdb   # creates contextlift.yaml, spec/schema/, and spec/rules/
+```
+
+Write your business definitions in `spec/rules/00-finance.md` (or point straight at existing dbt, Snowflake Semantic Views, Apache Ossie, or LookML):
+
+```text
+- "Active ARR" -> SUM(subscriptions.mrr_usd) * 12 WHERE subscriptions.status = 'active'
+```
+
+Now run `lint` to catch contradictions across layers and invalid column values against your live database before calling any model:
 
 ```console
 $ contextlift lint --spec spec/ --dbt dbt/ --db warehouse.duckdb
@@ -39,8 +53,43 @@ $ contextlift lint --spec spec/ --dbt dbt/ --db warehouse.duckdb
 2 refusal(s). Fix these before paying for a round: each one was measured to cost more than it takes to fix.
 ```
 
-Your rule says `'ACTIVE'`, the warehouse holds `'active'`, and dbt counts trials as Active ARR while your spec does not. No model was called.
-`lint` reads Markdown rules, dbt, Snowflake Semantic Views, Apache Ossie and LookML. Run it as the `contextlift-lint` pre-commit hook, or on every pull request:
+Your rule says `'ACTIVE'`, the database holds `'active'`, and dbt counts trials as Active ARR while your Markdown rule does not. Zero LLM calls.
+
+## 2 &nbsp; Build &amp; approve your test questions (`golds.csv`)
+
+`5 minutes` &nbsp; `no need to hand-write 100 queries`
+
+Pick how to collect candidate questions and reference SQL:
+
+| Starting from... | Command |
+|---|---|
+| Saved `.sql` queries | `contextlift init --db warehouse.duckdb --sql-dir queries/` |
+| Failed production agent chats | `contextlift ingest-failures --input failures.jsonl --out review/review.csv` *(PII-redacted)* |
+| BigQuery query history | `contextlift log --db bq://PROJECT ... && contextlift mine --write-questions ...` |
+| Your own starter CSV | `id,question,gold_sql` (~30 questions with `--target-lift 50`; default +6.9 needs ~60 reserved) |
+
+Need non-SQL stakeholders (Finance, Ops) to sign off ground truth? Run `contextlift review --sheet review/review.csv --html --db warehouse.duckdb` to build an offline HTML pack ([live example](https://moutasemalakkad.github.io/context-lift/steward_review.html)) with plain-English answer contracts, PII-masked preview rows, and SHA-256-bound approvals that refuse post-approval SQL tampering, then export `golds.csv` ([Building a gold set](docs/guides/questions.md)).
+
+## 3 &nbsp; Prove a change on real SQL &amp; gate PRs
+
+`10 minutes` &nbsp; `your warehouse` &nbsp; `any agent`
+
+Run your questions twice (without context vs. with context), execute both SQL answers read-only, and get a statistical verdict with separate regression counts:
+
+```sh
+export OPENAI_API_KEY="your-key"                                        # or score two CSVs offline ($0)
+export CONTEXTLIFT_SIGN_KEY="$(openssl rand -hex 32)"                   # signs .contextlift/attestation.json
+contextlift round --runner openai:gpt-4.1 --target-lift 50 --budget 5 \
+  --out round.json --attestation-out .contextlift/attestation.json      # two arms, one verdict
+contextlift bundle                                                      # .contextlift/verdict.html
+contextlift pr-summary --report round.json                              # the PR comment below
+```
+
+<img alt="The pull-request comment: verdict, held-out lift with its interval, questions fixed and broken, Conflict Radar, cost per correct answer, and the rule lines that moved each answer." src="docs/assets/pr-summary.png" width="100%">
+
+Swap in `anthropic:MODEL`, `gemini`, Ollama/vLLM (`--base-url`), your own agent (`--runner command`), or offline CSVs (all queries run read-only with `--db-role` scoping on Postgres/Snowflake). Enforce merge gates via `policy:` in `contextlift.yaml` (`min_lift`, `max_regressions: 0`, `require_holdout`), export OTLP metrics via `export-otel`, or isolate broken rules with `attribute`, `bisect`, `classes`, and holdout-safe `suggest`.
+
+Run `lint` and `round` automatically on every pull request (or locally via the `contextlift-lint` pre-commit hook):
 
 ```yaml
 # .github/workflows/context.yml
@@ -55,70 +104,30 @@ jobs:
         with: { spec-dir: spec/, dbt-dir: dbt/ }
 ```
 
-## 2 &nbsp; Prove a change on real SQL
-
-`10 minutes` &nbsp; `your warehouse` &nbsp; `any agent`
-
-Write down what the agent should know, and what a right answer looks like:
-
-```text
-# spec/rules/00-finance.md
-- "Active ARR" -> SUM(subscriptions.mrr_usd) * 12 WHERE subscriptions.status = 'active'
-
-# golds.csv: a few dozen questions your users really ask, with the SQL that answers each
-id,question,gold_sql
-q1,What is active ARR?,SELECT SUM(mrr_usd) * 12 FROM subscriptions WHERE status = 'active'
-q2,How many trials are running?,SELECT COUNT(*) FROM subscriptions WHERE status = 'trial'
-```
-
-Don't hand-write `golds.csv`: bootstrap candidates from saved `.sql` folders (`init --sql-dir`), failed production chats (`ingest-failures`, PII-redacted), or BigQuery query history (`log` + `mine`).
-For ground-truth sign-off with no SQL required, `contextlift review --html` builds a self-contained offline HTML pack ([live example](https://moutasemalakkad.github.io/context-lift/steward_review.html)) with plain-English answer contracts, PII-masked preview rows, and SHA-256-bound approvals that refuse post-approval SQL tampering ([Building a gold set](docs/guides/questions.md)).
-
-Then run the same questions twice, once without the context and once with it:
-
-```sh
-export OPENAI_API_KEY="your-key"                                        # or score two CSVs offline ($0)
-export CONTEXTLIFT_SIGN_KEY="$(openssl rand -hex 32)"                   # signs .contextlift/attestation.json
-contextlift init --db warehouse.duckdb                                  # writes contextlift.yaml + schema/
-contextlift round --runner openai:gpt-4.1 --target-lift 50 --budget 5 \
-  --out round.json --attestation-out .contextlift/attestation.json      # two arms, one verdict
-contextlift bundle                                                      # .contextlift/verdict.html
-contextlift pr-summary --report round.json                              # the comment below
-```
-
-Swap in `anthropic:MODEL`, `gemini`, any OpenAI-compatible server (`--base-url`: Ollama, vLLM) or your own agent (`--runner command`), or score two CSVs of answers you already have.
-Every query runs read-only and row-capped (with `--db-role` scoping on Postgres and Snowflake). A question set too small to decide is refused before the first paid call (~30 questions with `--target-lift 50`; default +6.9 needs ~60 reserved).
-
-<img alt="The pull-request comment: verdict, held-out lift with its interval, questions fixed and broken, Conflict Radar, cost per correct answer, and the rule lines that moved each answer." src="docs/assets/pr-summary.png" width="100%">
-
-Enforce merge thresholds with a `policy:` block in `contextlift.yaml` (`min_lift`, `max_regressions: 0`, `require_holdout`) and export OTLP metrics via `export-otel` (Datadog, Braintrust, MLflow, Langfuse).
-When a round finds regressions, `attribute` and `bisect` isolate the exact rule line that broke an answer, `classes` prices each context layer, and `suggest` proposes lint- and leak-screened patches strictly from working-set failures.
-
-## 3 &nbsp; Serve what you proved
+## 4 &nbsp; Hand proven context to your agent
 
 `1 command`
 
-```sh
-contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature
-```
+Once a round passes, ship that exact verified context to your agent instead of copy-pasting stale prompts:
 
-A local stdio MCP server for Claude Code, Cursor or any MCP client: six tools over your spec, from `get_metric` to `get_attestation_status`, which verifies the round's sealed HMAC integrity and spec hash binding. Or compile the spec into the layer you already run:
-
-```sh
-contextlift compile --spec spec/ --target snowflake-yaml --attestation .contextlift/attestation.json    # or dbt-yaml, ossie
-```
+- **Claude Code, Cursor, or any MCP client:** serve verified metrics and rules live (refusing unverified or tampered specs):
+  `contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature`
+- **Snowflake Cortex, dbt Semantic Layer, or Apache Ossie:** export verified YAML stamped with the round's proof:
+  `contextlift compile --spec spec/ --target snowflake-yaml --attestation .contextlift/attestation.json  # or dbt-yaml, ossie`
 
 <details>
-<summary><b>Three results that changed what we build</b>, and every number behind the chart</summary>
+<summary><b>Benchmark evidence &amp; reproducibility</b>: Three results that changed what we build (click to inspect every number behind the chart)</summary>
 <br>
 
-**Sending everything beat perfect retrieval.** Giving each question only its own sentence instead of all 22 KB scored -2.2 points across 450 questions (NOT PROVEN) and -8.6 points [-17.0, -0.8] on Toxicology: 7 fixed, 19 broke, p = 0.0290, REAL LOSS. [Run](docs/evidence/blob-vs-selection.txt)
+**Plain-English guide to these runs:** We tested `contextlift` on public SQL benchmarks - **BIRD** (multi-database text-to-SQL benchmark), **BEAVER** (a 97-table enterprise warehouse), **thelook** (public e-commerce schema), and **Toxicology** (multi-table scientific database). `REAL GAIN` / `REAL LOSS` means the accuracy shift was statistically unlikely by luck (`p < 0.05`); `NOT PROVEN` means the difference could just be noise. Every number below is recomputed from committed run files in CI.
 
-**A BI model with no descriptions is not context.** LookML read straight into rules: +2.0 points over 102 questions, p = 0.6875, NOT PROVEN. Looker's public project also says `orders.id` where the warehouse has `orders.order_id`. [Run](examples/thelook/lookml-arm/round-2026-09-12.txt)
+**1. Sending everything beat perfect retrieval.** Giving each question only its own sentence instead of all 22 KB scored -2.2 points across 450 questions (NOT PROVEN) and -8.6 points [-17.0, -0.8] on Toxicology: 7 fixed, 19 broke, p = 0.0290, REAL LOSS. [Run](docs/evidence/blob-vs-selection.txt)
 
-**Models almost never ask for more.** Told to answer INSUFFICIENT rather than guess: 2 of 139 questions escalated, 1.4%. The run had no positive control, so it cannot tell a model that will not escalate from a prompt it ignores. [Run](docs/evidence/self-route.txt)
+**2. A BI model with no descriptions is not context.** LookML read straight into rules: +2.0 points over 102 questions, p = 0.6875, NOT PROVEN. Looker's public project also says `orders.id` where the warehouse has `orders.order_id`. [Run](examples/thelook/lookml-arm/round-2026-09-12.txt)
 
-The headline row, recomputed offline from committed predictions with `make example-bird` (no key, no network):
+**3. Models almost never ask for more.** Told to answer INSUFFICIENT rather than guess: 2 of 139 questions escalated, 1.4%. The run had no positive control, so it cannot tell a model that will not escalate from a prompt it ignores. [Run](docs/evidence/self-route.txt)
+
+Recompute the headline row offline from committed predictions with `make example-bird` (no key, no network):
 
 <!-- headline:example-bird -->
 ```
@@ -148,16 +157,9 @@ Every published result:
 
 On BEAVER the worked examples came after hand-written rules scored -0.7 on the working set. Intervals are paired score intervals. [results.json](docs/assets/results.json) names the committed file and the test behind every row.
 
-**WITHDRAWN:** an earlier worked-examples penalty on thelook was one schema, one model, one run, and a scoring bug: `_cmd_classes` graded 22 stored-answer hits as errors. Raw run in [docs/evidence/classes-thelook-cost.txt](docs/evidence/classes-thelook-cost.txt), postmortem in [docs/how-it-works.md#results](docs/how-it-works.md#results).
+**WITHDRAWN (transparency record):** an earlier worked-examples penalty on thelook was one schema, one model, one run, and a scoring bug: `_cmd_classes` graded 22 stored-answer hits as errors. We keep the raw run in [docs/evidence/classes-thelook-cost.txt](docs/evidence/classes-thelook-cost.txt) and the full postmortem in [docs/how-it-works.md#results](docs/how-it-works.md#results) rather than erasing mistakes.
 
 </details>
-
-## Install
-
-```sh
-pip install contextlift                 # zero dependencies: SQLite, lint, the stats, the verdict
-pip install "contextlift[duckdb,yaml]"  # or [postgres] [snowflake] [databricks] [bigquery] [lookml]
-```
 
 **Warehouses** &nbsp; DuckDB, SQLite, BigQuery. Postgres, Snowflake and Databricks in beta.<br>
 **Context** &nbsp; Markdown rules, dbt `schema.yml` and `manifest.json`, Snowflake Semantic Views, Apache Ossie, LookML.<br>
