@@ -164,3 +164,5 @@ Eight verbs complete one measurement: `demo` `doctor` `gate` `split` `lint` `rou
 [Quickstart](docs/quickstart.md) &middot; [How it works](docs/how-it-works.md) &middot; [CI setup](docs/guides/ci.md) &middot; [Warehouses &amp; agents](docs/guides/connect.md) &middot; [CLI reference](docs/reference/cli.md) &middot; [Security](docs/security.md) &middot; [Contributing](CONTRIBUTING.md)
 
 <sub>`src/context_lift/` is the package: 8 core verbs, every number on this page pinned by `tests/` to a run in `docs/evidence/` or `examples/`. `make test` runs green from a fresh clone, no credentials. Apache-2.0.</sub>
+
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24849679.svg)](https://doi.org/10.5281/zenodo.24849679)
