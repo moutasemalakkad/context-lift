@@ -14,7 +14,7 @@ contextlift init --db warehouse.duckdb --sql-dir analytics/saved_queries/
 
 ### From production agent failures
 
-Turn failed production chats (JSONL logs with question, predicted SQL, and optional error/feedback) into a PII-redacted Steward review sheet. Re-running on an existing `review.csv` preserves already-reviewed rows by `id` unless `--force` is passed:
+Turn failed production chats (JSONL records carrying `id`, `question`, and `pred_sql`, plus optional `user_feedback`, `thumbs_down`, `expected_note`, `warehouse_dialect`, and `timestamp`) into a PII-redacted Steward review sheet. Re-running on an existing `review.csv` preserves already-reviewed rows by `id` unless `--force` is passed:
 
 ```sh
 contextlift ingest-failures --input prod_failures.jsonl --out review/review.csv --db warehouse.duckdb
@@ -32,7 +32,7 @@ contextlift mine --db bq://BILLING --queries log.csv --datasets finance,sales \
   --out candidates.csv --write-questions
 ```
 
-Datasets with more than 50 jobs per account per day are usually scheduled pipelines under personal credentials; exclude those accounts with `--exclude-accounts`.
+Datasets with more than 50 jobs per account per day are usually scheduled pipelines under personal credentials; exclude those accounts with `--exclude-accounts`. `mine --write-questions` uses your configured LLM (`--model`, `--budget`, and provider API key); pass `--no-spread` to disable cross-dataset spreading.
 
 ## 2. Business Steward review (no SQL required)
 
@@ -74,6 +74,8 @@ contextlift split \
   --out-curate curate_ids.txt \
   --out-holdout holdout_ids.txt
 ```
+
+If you omit `--out-curate` and `--out-holdout` while `workspace: .contextlift` (or `--workspace .contextlift`) is set, `split` writes the ID lists under `.contextlift/runs/<ts>-split/outputs/`, which `round` discovers automatically.
 
 ## 5. Iterate strictly on the working set (`suggest`)
 

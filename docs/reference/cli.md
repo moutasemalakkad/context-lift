@@ -18,7 +18,7 @@ Eight verbs complete one end-to-end measurement:
 | `gate` | Audit a gold answer key against 16 defect classes and 4 warnings; save `golds_clean.csv` (`--clean-out`). |
 | `split` | Create a deterministic hash-based `curate.csv` / `holdout.csv` split and ID lists. |
 | `lint` | Refuse written context defects, live enum mismatches (`--db`, `--db-role`), and cross-layer conflicts (`--dbt`, `--snowflake-semantic`, `--ossie`, `--lookml`) at `$0`. |
-| `round` | Run a paired control-vs-treatment evaluation with pre-flight power/leak/lint gates, sealed holdout tracking, merge policy enforcement, and signed `attestation.json`. |
+| `round` | Run a paired control-vs-treatment evaluation with pre-flight power/leak/lint gates, sealed holdout tracking, merge policy enforcement, and signed `attestation.json` (`--dry-run` previews gates without spend; `--positive-control` allows intentional gold-SQL replay). |
 | `bundle` | Build a self-contained, zero-JavaScript `verdict.html` report for the pinned comparison. |
 | `next` | Inspect `--workspace` and print the single next command to run with resolved paths. |
 

@@ -67,6 +67,7 @@ jobs:
 | `predictions-control`, `predictions-treatment` | Offline baseline and candidate CSVs for `$0` CI rounds. |
 | `runner`, `budget`, `target-lift` | Optional live LLM runner, USD ceiling, and resolvable-lift target. |
 | `sign-key`, `attestation-out`, `otel-out` | HMAC-SHA256 signing key and paths for `attestation.json` and OTLP JSON export. |
+| `extras` | Pip extras to install (default `duckdb,yaml`; set e.g. `bigquery,lookml,yaml` for BigQuery + LookML). |
 | `post-comment`, `fail-on-refusal` | Toggle idempotent paginated PR commenting and exit-code gating. |
 
 ## Pre-commit hooks

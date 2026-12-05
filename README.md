@@ -5,21 +5,19 @@
 </picture></p>
 
 <h3 align="center">CI for the context your SQL agent reads.</h3>
-
-<p align="center">Rules, dbt metrics, semantic views, LookML: every change gets a verdict before it merges.</p>
-
-<p align="center"><a href="docs/quickstart.md">Quickstart</a> &nbsp;&middot;&nbsp; <a href="https://moutasemalakkad.github.io/context-lift/">Docs &amp; live demos</a> &nbsp;&middot;&nbsp; <a href="docs/how-it-works.md">How it decides</a> &nbsp;&middot;&nbsp; <a href="#try-it-and-install">Install</a></p>
+<p align="center">Rules, dbt metrics, semantic views, LookML: every change gets a verdict before it merges.<br>
+<a href="docs/quickstart.md">Quickstart</a> &nbsp;&middot;&nbsp; <a href="https://moutasemalakkad.github.io/context-lift/">Docs &amp; live demos</a> &nbsp;&middot;&nbsp; <a href="docs/how-it-works.md">How it decides</a> &nbsp;&middot;&nbsp; <a href="#try-it-and-install">Install</a></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/verdicts-dark.svg">
-  <img alt="Three context changes, three verdicts. Definitions written by people: +23.1 points, REAL GAIN. BI metadata scraped from LookML: +2.0 points, NOT PROVEN. Perfect retrieval instead of the full 22 KB: -8.6 points, REAL LOSS." src="docs/assets/verdicts-light.svg" width="100%">
+  <img alt="Three context changes, three verdicts. Definitions written by people: +23.1 points, REAL GAIN (39-Q 1-run BIRD pilot; replicated at +18.5 across 11 DBs). BI metadata scraped from LookML: +2.0 points, NOT PROVEN (102 Qs). Perfect retrieval instead of the full 22 KB: -8.6 points on Toxicology, REAL LOSS (-2.2 pooled across 450 Qs, NOT PROVEN)." src="docs/assets/verdicts-light.svg" width="100%">
 </picture>
 
 <p align="center"><b>Some context helps. Some does nothing. Some makes your agent worse.</b><br>
-<sub>End-to-end loop: init &amp; lint ($0) -&gt; build &amp; approve questions -&gt; paired SQL proof &amp; PR gate -&gt; serve via MCP or compile.</sub></p>
+<sub>Loop: init &amp; lint ($0) -&gt; build, approve &amp; lock golds -&gt; paired SQL proof &amp; PR gate -&gt; serve via MCP or compile.<br>
+Chart scope: +23.1 (39 Qs, 1 run, CI +1.2 to +43.6; replicated at +18.5 across 11 DBs, p=0.0044) &middot; +2.0 LookML (102 Qs) &middot; -8.6 Toxicology subset (-2.2 pooled across 450 Qs, NOT PROVEN).</sub></p>
 
 ## Try it and install
-
 ```sh
 uvx contextlift demo                    # 5-sec offline demo: no key, no cloud, real SQL + stats
 pip install contextlift                 # core (zero dependencies: SQLite, lint, stats, MCP)
@@ -27,70 +25,65 @@ pip install "contextlift[duckdb,yaml]"  # extras: [bigquery] [postgres] [snowfla
 ```
 
 ## 1 &nbsp; Set up &amp; lint your context
-
 `2 minutes` &nbsp; `$0` &nbsp; `no test questions needed`
 
-Start in your data/dbt repo (or any folder) and initialize a workspace against your database:
-
+In your data/dbt repo (or any folder), initialize against your database (`--dbt` is optional):
 ```sh
-contextlift init --db warehouse.duckdb   # creates contextlift.yaml, spec/schema/, and spec/rules/
+contextlift init --db warehouse.duckdb --dbt .  # creates contextlift.yaml, spec/schema/, spec/rules/00-definitions.md
 ```
-
-Write your business definitions in `spec/rules/00-finance.md` (or point straight at existing dbt, Snowflake Semantic Views, Apache Ossie, or LookML):
-
+Add a business rule in `spec/rules/00-definitions.md` (or point at existing dbt, Snowflake Semantic Views, Apache Ossie, or LookML):
 ```text
-- "Active ARR" -> SUM(subscriptions.mrr_usd) * 12 WHERE subscriptions.status = 'active'
+- "Active ARR" -> SUM(subscriptions.mrr_usd) * 12 WHERE subscriptions.status = 'ACTIVE'
 ```
-
-Now run `lint` to catch contradictions across layers and invalid column values against your live database before calling any model:
-
+Run `lint` to catch cross-layer conflicts and invalid column values against your live database before any model call:
 ```console
-$ contextlift lint --spec spec/ --dbt dbt/ --db warehouse.duckdb
+$ contextlift lint --spec spec/ --dbt . --db warehouse.duckdb   # or --ossie, --snowflake-semantic, --lookml
 
-  [REFUSE] invalid enum literal: 00-finance:1
+  [REFUSE] invalid enum literal: 00-definitions:1
   [REFUSE] cross-layer metric conflict: Active ARR (dbt vs spec)
 
-2 refusal(s). Fix these before paying for a round: each one was measured to cost more than it takes to fix.
+2 refusal(s). Fix these before paying for an evaluation round: each one was measured to cost more than it takes to fix.
 ```
+Your rule says `'ACTIVE'`, the database holds `'active'`, and dbt counts trials as Active ARR while your rule does not. Zero LLM calls. Fix the literal and reconcile the duplicate metric (keep one authoritative layer or match expression text across layers; see [Warehouses &amp; agents](docs/guides/connect.md)), then re-run `lint` until it exits `0`.
 
-Your rule says `'ACTIVE'`, the database holds `'active'`, and dbt counts trials as Active ARR while your Markdown rule does not. Zero LLM calls.
-
-## 2 &nbsp; Build &amp; approve your test questions (`golds.csv`)
-
+## 2 &nbsp; Build, approve &amp; lock your test questions (`golds.csv`)
 `5 minutes` &nbsp; `no need to hand-write 100 queries`
-
-Pick how to collect candidate questions and reference SQL:
 
 | Starting from... | Command |
 |---|---|
-| Saved `.sql` queries | `contextlift init --db warehouse.duckdb --sql-dir queries/` |
-| Failed production agent chats | `contextlift ingest-failures --input failures.jsonl --out review/review.csv` *(PII-redacted)* |
-| BigQuery query history | `contextlift log --db bq://PROJECT ... && contextlift mine --write-questions ...` |
-| Your own starter CSV | `id,question,gold_sql` (~30 questions with `--target-lift 50`; default +6.9 needs ~60 reserved) |
+| Saved `.sql` queries | `contextlift init --db warehouse.duckdb --sql-dir queries/` *(adds `review/review.csv`; keeps config)* |
+| Failed production chats | `contextlift ingest-failures --input failures.jsonl --out review/review.csv` *(PII-redacted)* |
+| BigQuery query history | `contextlift log --db bq://PROJECT --days 90 --out log.csv && contextlift mine --db bq://PROJECT --queries log.csv --datasets finance --out candidates.csv --write-questions` |
+| Your own starter CSV | Write `golds.csv` with `id,question,gold_sql` (~30 Qs for a quick pilot, ~60+ for smaller shifts) |
 
-Need non-SQL stakeholders (Finance, Ops) to sign off ground truth? Run `contextlift review --sheet review/review.csv --html --db warehouse.duckdb` to build an offline HTML pack ([live example](https://moutasemalakkad.github.io/context-lift/steward_review.html)) with plain-English answer contracts, PII-masked preview rows, and SHA-256-bound approvals that refuse post-approval SQL tampering, then export `golds.csv` ([Building a gold set](docs/guides/questions.md)).
-
-## 3 &nbsp; Prove a change on real SQL &amp; gate PRs
-
-`10 minutes` &nbsp; `your warehouse` &nbsp; `any agent`
-
-Run your questions twice (without context vs. with context), execute both SQL answers read-only, and get a statistical verdict with separate regression counts:
-
+Have Finance/Ops approve ground truth in an offline HTML pack ([live Steward pack](https://moutasemalakkad.github.io/context-lift/steward_review.html) with plain-English contracts, PII-masked previews, and SHA-256 tamper-bound approvals) or start at `gate` if you already have `golds.csv` ([Building a gold set](docs/guides/questions.md)):
 ```sh
-export OPENAI_API_KEY="your-key"                                        # or score two CSVs offline ($0)
-export CONTEXTLIFT_SIGN_KEY="$(openssl rand -hex 32)"                   # signs .contextlift/attestation.json
-contextlift round --runner openai:gpt-4.1 --target-lift 50 --budget 5 \
-  --out round.json --attestation-out .contextlift/attestation.json      # two arms, one verdict
-contextlift bundle                                                      # .contextlift/verdict.html
-contextlift pr-summary --report round.json                              # the PR comment below
+# Optional Steward review (skip if you already have golds.csv):
+contextlift review --sheet review/review.csv --html --db warehouse.duckdb
+contextlift review --sheet review/review.csv --import-decisions decisions.json && contextlift review --sheet review/review.csv --out golds.csv
+# Audit golds for broken SQL and lock a sealed holdout split:
+contextlift gate --db warehouse.duckdb --golds golds.csv --clean-out golds_clean.csv
+contextlift split --golds golds_clean.csv   # writes curate/holdout IDs to .contextlift/runs/<ts>-split/outputs/ (auto-read by round)
 ```
 
+## 3 &nbsp; Prove a change on real SQL &amp; gate PRs
+`10 minutes` &nbsp; `your warehouse` &nbsp; `any agent`
+
+Run your questions twice (without context vs. with context), execute both SQL answers read-only, and get a statistical verdict with separate regression counts ([live verdict report](https://moutasemalakkad.github.io/context-lift/verdict.html)):
+```sh
+export OPENAI_API_KEY="your-key"                              # or drop --runner and pass --predictions-control/--predictions-treatment ($0)
+export CONTEXTLIFT_SIGN_KEY="$(openssl rand -hex 32)"         # save in .env or CI secrets to verify in Step 4
+contextlift round --db warehouse.duckdb --spec spec/ --golds golds_clean.csv \
+  --runner openai:gpt-4.1 --target-lift 50 --budget 5 \
+  --out round.json --attestation-out .contextlift/attestation.json  # 50-pt pilot floor, $5 cap; each holdout is single-use
+contextlift bundle                                            # writes .contextlift/verdict.html
+contextlift pr-summary --report round.json                    # prints the PR comment below
+```
 <img alt="The pull-request comment: verdict, held-out lift with its interval, questions fixed and broken, Conflict Radar, cost per correct answer, and the rule lines that moved each answer." src="docs/assets/pr-summary.png" width="100%">
 
-Swap in `anthropic:MODEL`, `gemini`, Ollama/vLLM (`--base-url`), your own agent (`--runner command`), or offline CSVs (all queries run read-only with `--db-role` scoping on Postgres/Snowflake). Enforce merge gates via `policy:` in `contextlift.yaml` (`min_lift`, `max_regressions: 0`, `require_holdout`), export OTLP metrics via `export-otel`, or isolate broken rules with `attribute`, `bisect`, `classes`, and holdout-safe `suggest`.
+Swap in `anthropic:MODEL`, `gemini`, Ollama/vLLM (`--base-url`), your own agent (`--runner command`), or offline prediction CSVs. Enforce merge gates via `policy:` in `contextlift.yaml` (`min_lift`, `max_regressions: 0`, `require_holdout`), export OTLP metrics (`export-otel`), or isolate broken rules (`attribute`, `bisect`, `classes`, holdout-safe `suggest`).
 
-Run `lint` and `round` automatically on every pull request (or locally via the `contextlift-lint` pre-commit hook):
-
+Run `lint` automatically on every PR for $0 (pass `db-path`, `golds-csv`, `runner`, and your model API secret to run `gate` and `round` too; see [CI setup](docs/guides/ci.md), or use the `contextlift-lint` pre-commit hook):
 ```yaml
 # .github/workflows/context.yml
 on: pull_request
@@ -101,18 +94,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: moutasemalakkad/context-lift@v0.3.2   # lints, comments on the PR, fails on a refusal
-        with: { spec-dir: spec/, dbt-dir: dbt/ }
+        with: { spec-dir: spec/, dbt-dir: . }
 ```
 
 ## 4 &nbsp; Hand proven context to your agent
-
 `1 command`
 
-Once a round passes, ship that exact verified context to your agent instead of copy-pasting stale prompts:
-
-- **Claude Code, Cursor, or any MCP client:** serve verified metrics and rules live (refusing unverified or tampered specs):
-  `contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature`
-- **Snowflake Cortex, dbt Semantic Layer, or Apache Ossie:** export verified YAML stamped with the round's proof:
+Once a round passes, ship that exact verified context (with the same `CONTEXTLIFT_SIGN_KEY` set) instead of stale prompts:
+- **Claude Code, Cursor, or any MCP client:** serve verified metrics and rules live (refusing unsigned, tampered, or uncertified specs on startup):
+  `contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature --require-certified`
+- **Snowflake Cortex, dbt Semantic Layer, Apache Ossie, or BigQuery Knowledge Catalog:** export verified YAML stamped with the round's proof (or push with `spec-push`):
   `contextlift compile --spec spec/ --target snowflake-yaml --attestation .contextlift/attestation.json  # or dbt-yaml, ossie`
 
 <details>
@@ -161,11 +152,12 @@ On BEAVER the worked examples came after hand-written rules scored -0.7 on the w
 
 </details>
 
+**Privacy &amp; safety** &nbsp; Read-only SQL (`--db-role`), zero telemetry, and no warehouse rows leave your environment to model APIs (only schema, rules, and questions; [Security](docs/security.md)).<br>
 **Warehouses** &nbsp; DuckDB, SQLite, BigQuery. Postgres, Snowflake and Databricks in beta.<br>
 **Context** &nbsp; Markdown rules, dbt `schema.yml` and `manifest.json`, Snowflake Semantic Views, Apache Ossie, LookML.<br>
-**Agents** &nbsp; OpenAI, Anthropic, Gemini, Ollama or vLLM, your own CLI agent, or answers in a CSV.
+**Agents** &nbsp; OpenAI, Anthropic, Gemini, Ollama or vLLM, your own CLI agent, or offline prediction CSVs.
 
-Eight verbs complete one measurement: `demo` `doctor` `gate` `split` `lint` `round` `bundle` `next`. `contextlift --help` lists those eight. `contextlift --help-all` lists the rest, grouped.
+Core measurement verbs: `demo` `doctor` `gate` `split` `lint` `round` `bundle` `next`. `contextlift --help` lists those eight. `contextlift --help-all` adds setup, review, MCP, and compile commands.
 
 [Quickstart](docs/quickstart.md) &middot; [How it works](docs/how-it-works.md) &middot; [Building a gold set](docs/guides/questions.md) &middot; [CI setup](docs/guides/ci.md) &middot; [Warehouses &amp; agents](docs/guides/connect.md) &middot; [Extending](docs/guides/extending.md) &middot; [CLI reference](docs/reference/cli.md) &middot; [Formats](docs/reference/formats.md) &middot; [Security](docs/security.md) &middot; [Contributing](CONTRIBUTING.md)
 

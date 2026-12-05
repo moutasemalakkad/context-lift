@@ -24,7 +24,7 @@ contextlift lint --spec spec/ --db "postgresql://ro@db.internal:5432/analytics" 
 contextlift round --db "snowflake://svc@acct/PROD/FINANCE?warehouse=EVAL_WH" --db-role ANALYST_RO ...
 ```
 
-BigQuery and Databricks do not support SQL session role switching from a client driver, so both executors fail closed with a clear error if `--db-role` is passed instead of silently ignoring it. On BigQuery, run `--estimate-only` before paid scoring and keep `--max-bytes` capped (default `1 GB`).
+BigQuery and Databricks do not support SQL session role switching from a client driver, so both executors fail closed with a clear error if `--db-role` is passed instead of silently ignoring it. On BigQuery, run `gate --estimate-only` (or `round --dry-run`) before paid scoring, keep `--max-bytes` capped (default `1 GB`), authenticate via GCP Application Default Credentials (`gcloud auth application-default login`), and see [IAM roles per command](../security.md#iam-per-command-google-cloud). To introspect BigQuery schemas into `spec/schema/`, run `contextlift spec-schema --project BILLING_PROJECT --tables DATA_PROJECT.DATASET.TABLE --out spec/schema/`.
 
 ## Agent runners (`--runner`)
 
@@ -62,15 +62,15 @@ For security, `runner.command` and `clarifier_cmd` inside a repo's `contextlift.
 
 ### Offline CSV replay ($0) and Google Cloud Conversational Analytics
 
-Already have baseline and candidate predictions? Score both CSVs (`id,question,gold_sql,pred_sql`) offline with zero LLM calls:
+Already have baseline and candidate predictions? Score both CSVs (`id,pred_sql` or `id,question,gold_sql,pred_sql`) offline with zero LLM calls (pass `--target-lift 50` for ~30-question pilots, and `--positive-control` for intentional gold-SQL replay sanity checks):
 
 ```sh
 contextlift round --db warehouse.duckdb --spec spec/ --golds golds.csv \
   --predictions-control arms/baseline.csv --predictions-treatment arms/candidate.csv \
-  --yes --out round.json --attestation-out .contextlift/attestation.json
+  --target-lift 50 --yes --out round.json --attestation-out .contextlift/attestation.json
 ```
 
-For Google Cloud Conversational Analytics, install `contextlift[bigquery,ca]` and pass `--runner ca-api --project BILLING_PROJECT`.
+For Google Cloud Conversational Analytics, install `contextlift[bigquery,ca]` and pass `--runner ca-api --project BILLING_PROJECT` (and use `contextlift spec-push` or `contextlift catalog-push` to push verified context to Knowledge Catalog).
 
 ## Semantic layers, Conflict Radar, and compilation
 
@@ -93,6 +93,8 @@ contextlift lint \
 | Snowflake Semantic View | `--snowflake-semantic PATH` | Semantic View YAML or JSON (`tables`, `metrics`, `relationships`, `verified_queries`) | `[yaml]` (or core for `.json`) |
 | Apache Ossie | `--ossie PATH` | Ossie semantic model YAML or JSON | `[yaml]` (or core for `.json`) |
 | LookML | `--lookml PATH` | LookML project directory (`*.model.lkml`, `*.view.lkml`, `*.explore.lkml`) | `[lookml]` |
+
+**Reconciling cross-layer conflicts:** Conflict Radar compares normalized metric expressions and filters across every semantic layer you pass to `lint`. Resolve a reported conflict by keeping one authoritative layer for that metric (removing the duplicate definition from secondary layers) or by matching the SQL expression and filter text across layers, then re-run `lint` until it exits `0`.
 
 Compile proven specs back into downstream semantic layers with honest certification headers (`--sign-key` / `CONTEXTLIFT_SIGN_KEY` required for signed certification; pass `--require-signature` to fail closed):
 
