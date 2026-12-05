@@ -1,10 +1,8 @@
 <!-- mcp-name: io.github.moutasemalakkad/contextlift -->
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
-    <img alt="contextlift" src="docs/assets/wordmark-light.svg" width="400">
-  </picture>
-</p>
+<p align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
+  <img alt="contextlift" src="docs/assets/wordmark-light.svg" width="400">
+</picture></p>
 
 <h3 align="center">CI for the context your SQL agent reads.</h3>
 
@@ -73,6 +71,9 @@ q1,What is active ARR?,SELECT SUM(mrr_usd) * 12 FROM subscriptions WHERE status 
 q2,How many trials are running?,SELECT COUNT(*) FROM subscriptions WHERE status = 'trial'
 ```
 
+Don't hand-write `golds.csv`: bootstrap candidates from saved `.sql` folders (`init --sql-dir`), failed production chats (`ingest-failures`, PII-redacted), or BigQuery query history (`log` + `mine`).
+For ground-truth sign-off with no SQL required, `contextlift review --html` builds a self-contained offline HTML pack ([live example](https://moutasemalakkad.github.io/context-lift/steward_review.html)) with plain-English answer contracts, PII-masked preview rows, and SHA-256-bound approvals that refuse post-approval SQL tampering ([Building a gold set](docs/guides/questions.md)).
+
 Then run the same questions twice, once without the context and once with it:
 
 ```sh
@@ -89,6 +90,9 @@ Swap in `anthropic:MODEL`, `gemini`, any OpenAI-compatible server (`--base-url`:
 Every query runs read-only and row-capped (with `--db-role` scoping on Postgres and Snowflake). A question set too small to decide is refused before the first paid call (~30 questions with `--target-lift 50`; default +6.9 needs ~60 reserved).
 
 <img alt="The pull-request comment: verdict, held-out lift with its interval, questions fixed and broken, Conflict Radar, cost per correct answer, and the rule lines that moved each answer." src="docs/assets/pr-summary.png" width="100%">
+
+Enforce merge thresholds with a `policy:` block in `contextlift.yaml` (`min_lift`, `max_regressions: 0`, `require_holdout`) and export OTLP metrics via `export-otel` (Datadog, Braintrust, MLflow, Langfuse).
+When a round finds regressions, `attribute` and `bisect` isolate the exact rule line that broke an answer, `classes` prices each context layer, and `suggest` proposes lint- and leak-screened patches strictly from working-set failures.
 
 ## 3 &nbsp; Serve what you proved
 
@@ -161,7 +165,7 @@ pip install "contextlift[duckdb,yaml]"  # or [postgres] [snowflake] [databricks]
 
 Eight verbs complete one measurement: `demo` `doctor` `gate` `split` `lint` `round` `bundle` `next`. `contextlift --help` lists those eight. `contextlift --help-all` lists the rest, grouped.
 
-[Quickstart](docs/quickstart.md) &middot; [How it works](docs/how-it-works.md) &middot; [CI setup](docs/guides/ci.md) &middot; [Warehouses &amp; agents](docs/guides/connect.md) &middot; [CLI reference](docs/reference/cli.md) &middot; [Security](docs/security.md) &middot; [Contributing](CONTRIBUTING.md)
+[Quickstart](docs/quickstart.md) &middot; [How it works](docs/how-it-works.md) &middot; [Building a gold set](docs/guides/questions.md) &middot; [CI setup](docs/guides/ci.md) &middot; [Warehouses &amp; agents](docs/guides/connect.md) &middot; [Extending](docs/guides/extending.md) &middot; [CLI reference](docs/reference/cli.md) &middot; [Formats](docs/reference/formats.md) &middot; [Security](docs/security.md) &middot; [Contributing](CONTRIBUTING.md)
 
 <sub>`src/context_lift/` is the package: 8 core verbs, every number on this page pinned by `tests/` to a run in `docs/evidence/` or `examples/`. `make test` runs green from a fresh clone, no credentials. Apache-2.0.</sub>
 
