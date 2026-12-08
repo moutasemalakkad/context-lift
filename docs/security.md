@@ -37,7 +37,7 @@ Written for a security reviewer who has not read the source. Every claim names t
 - **`/dev/tty` does not stop a local process that can allocate a PTY.** It stops piped stdin and non-PTY subshells, but a local agent allowed to spawn a PTY can write `RUN`. Enforce hard limits with `--budget`, `CONTEXTLIFT_APPROVAL_SECRET`, and cloud billing quotas.
 - **`--yes` is a real bypass.** It requires a positive finite `--budget` and is recorded as `waived` with argv in the manifest, and it remains a bypass unless `CONTEXTLIFT_APPROVAL_SECRET` is configured.
 - **The read-only rail is a text check, not a database privilege.** Pair `read_only_violation` with a least-privilege read-only `--db-role` and database user.
-- **Beta cloud connectors (`PostgresExecutor`, `SnowflakeExecutor`, `DatabricksExecutor`).** Verified offline with fail-closed SQL rails and mocked drivers; pair with a read-only database role in production.
+- **Experimental cloud connectors (`PostgresExecutor`, `SnowflakeExecutor`, `DatabricksExecutor`).** Verified offline with fail-closed SQL rails and mocked drivers (not yet verified against live cloud accounts); pair with a read-only database role in production.
 - **No third-party audit.** Nobody outside this project has completed an independent formal security audit.
 
 ## Appendix: Google Cloud Dataplex provenance and IAM

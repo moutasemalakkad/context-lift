@@ -206,6 +206,13 @@ verdict: REAL GAIN
 
 Seven written lines. Six held-out questions fixed, none broken.
 
+> Note on holdout accounting (added in v0.3): in this 2026-09-10 walkthrough,
+> Round 1 and Round 2 scored the same 30 held-out questions twice without a
+> persisted holdout ledger (so the CLI printed `"and they were read once"` on
+> Round 2). Re-scoring the same held-out split weakens the nominal
+> `p = 0.0312` reading; current `--workspace` runs persist
+> `.contextlift/holdout_ledger.json` automatically to detect and gate re-reads.
+
 ## Read the gap before you celebrate
 
 ```

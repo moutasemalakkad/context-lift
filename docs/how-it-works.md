@@ -71,11 +71,11 @@ make example-bird-enterprise
 make example-thelook
 ```
 
-### Three findings that shaped `contextlift`
+### Three observations that shaped `contextlift`
 
-1. **Sending everything beat perfect retrieval.** Giving each question only its oracle-selected sentence instead of the full 22 KB bundle scored -2.2 points across 450 questions (`NOT PROVEN`) and -8.6 points `[-17.0, -0.8]` on Toxicology (7 fixed, 19 broke, `p = 0.0290`, `REAL LOSS`). ([Run](evidence/blob-vs-selection.txt))
-2. **A BI model with no written descriptions is not context.** Reading LookML straight into rules without human business descriptions scored +2.0 points over 102 held-out questions (`p = 0.6875`, `NOT PROVEN`), and carried a silent schema mismatch (`orders.id` vs BigQuery `orders.order_id`). ([Run](../examples/thelook/lookml-arm/round-2026-09-12.txt))
-3. **Models almost never ask for more context.** Instructed to reply `INSUFFICIENT` rather than guess, the model escalated on only 2 of 139 questions (1.4%, with no positive control). ([Run](evidence/self-route.txt))
+1. **Full 22 KB bundle vs. oracle retrieval (pooled NOT PROVEN; exploratory Toxicology subset).** Giving each question only its oracle-selected sentence instead of the full 22 KB bundle scored -2.2 points across 450 questions (`NOT PROVEN`) and -8.6 points `[-17.0, -0.8]` on Toxicology (7 fixed, 19 broke, nominal `p = 0.0290`, `REAL LOSS`; Holm-adjusted `p = 0.087` across the 3 databases; raw file prints `-7.7%` per-answer vs `-8.6` per-question). ([Run](evidence/blob-vs-selection.txt))
+2. **Undescribed BI model (NOT PROVEN, confounded by schema mismatch).** Reading LookML straight into rules without human business descriptions scored +2.0 points over 102 held-out questions (`p = 0.6875`, `NOT PROVEN`), and carried a silent schema mismatch (`orders.id` vs BigQuery `orders.order_id`). ([Run](../examples/thelook/lookml-arm/round-2026-09-12.txt))
+3. **Escalation prompt without control (single observation).** Instructed to reply `INSUFFICIENT` rather than guess, the model escalated on only 2 of 139 questions (1.4%, with no positive control to separate refusal from prompt ignoring). ([Run](evidence/self-route.txt))
 
 On the 97-table BEAVER warehouse, hand-written rules scored -0.7 points on the working set; switching to leak-checked verified-query worked examples (3 template twins banned) delivered +10.1 points `[+0.2, +21.8]` (`p = 0.0391`, `REAL GAIN`, 1 regression `dw_247`).
 

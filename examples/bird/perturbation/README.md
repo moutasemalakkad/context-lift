@@ -48,8 +48,9 @@ indistinguishable from a harness too blunt to detect anything. **If it ever
 stops showing a large loss, no other row here means anything.**
 
 It is also the same claim as the headline lift, measured backwards: adding
-this evidence is worth **+30.8 points** on 39 questions (p = 0.0075); removing
-it costs **−17.0** on 450 questions x 3 reps (p = 0.0000).
+this evidence is worth **+23.1 points** on 39 questions (p = 0.0352,
+`examples/bird/run.py`); removing it costs **-17.0** on 450 questions x 3 reps
+(p = 0.0000).
 
 ## The row that changed the tool
 

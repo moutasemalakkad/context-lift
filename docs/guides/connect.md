@@ -11,9 +11,11 @@ Every built-in executor runs `read_only_violation()` before execution, enforces 
 | SQLite | core (0 deps) | `warehouse.sqlite` or `sqlite:///warehouse.sqlite` | n/a (read-only file URI) | GA |
 | DuckDB | `contextlift[duckdb]` | `warehouse.duckdb` or `duckdb://warehouse.duckdb` | n/a (`read_only=True`, locked FS) | GA |
 | BigQuery | `contextlift[bigquery]` | `bq://BILLING_PROJECT[/DATA_PROJECT.DATASET]` | Refused (use IAM principal) | GA |
-| PostgreSQL | `contextlift[postgres]` | `postgresql://user:pass@host:5432/db` | Enforced (`SET LOCAL ROLE`) | Beta |
-| Snowflake | `contextlift[snowflake]` | `snowflake://user:pass@account/db/schema?warehouse=WH` | Enforced (`role=` connection param) | Beta |
-| Databricks | `contextlift[databricks]` | `databricks://token@host/sql/1.0/warehouses/<id>?catalog=<cat>&schema=<sch>` | Refused (use scoped PAT/SP) | Beta |
+| PostgreSQL | `contextlift[postgres]` | `postgresql://ro_user@host:5432/db` | Enforced (`SET LOCAL ROLE`) | Experimental (mock-tested) |
+| Snowflake | `contextlift[snowflake]` | `snowflake://svc_user@account/db/schema?warehouse=WH&authenticator=externalbrowser` | Enforced (`role=` connection param) | Experimental (mock-tested) |
+| Databricks | `contextlift[databricks]` | `databricks://token@host/sql/1.0/warehouses/<id>?catalog=<cat>&schema=<sch>` | Refused (use scoped PAT/SP) | Experimental (mock-tested) |
+
+Note: `PostgresExecutor`, `SnowflakeExecutor`, and `DatabricksExecutor` are currently verified offline against mocked drivers only (zero live cloud runs are committed yet). Snowflake deprecated password-only sign-in in 2026; use `?authenticator=` (such as `externalbrowser`) or wrap a custom `Executor` for OAuth or key-pair auth.
 
 ### Role scoping (`--db-role`)
 

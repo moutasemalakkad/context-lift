@@ -318,9 +318,9 @@ def lint_gate(report, allow: bool = False) -> Gate:
                     f"{len(refusals)} refusal(s) waived by --allow-lint-refusals: "
                     f"{named}{more}. The waiver is recorded with the round")
     return Gate("lint", False,
-                f"{len(refusals)} refusal(s): {named}{more}. Each was measured to "
-                "cost more than it takes to fix. Fix them (`contextlift lint` names "
-                "each one), or pass --allow-lint-refusals to record a waiver and run")
+                f"{len(refusals)} refusal(s): {named}{more}. Fix these zero-cost "
+                "drift or literal defects (`contextlift lint` names each one), "
+                "or pass --allow-lint-refusals to record a waiver and run")
 
 
 def free_gates(golds: list[Gold], treatment: Arm,

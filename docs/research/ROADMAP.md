@@ -11,14 +11,16 @@ accurate?** Every decision below is downstream of keeping that question sharp.
 
 ## Wanted
 
-**More warehouses.** SQLite, DuckDB and BigQuery ship today. PostgreSQL is the
-obvious next one and is genuinely wanted — the reason it has not happened is
-that testing it needs a running server, which is a real cost, not a lack of
-interest. Snowflake, Databricks, Redshift and Fabric are all reasonable.
-`docs/AUTHORING.md` has the shape; the interface is one method.
+**More warehouses.** SQLite, DuckDB, and BigQuery ship as GA today; PostgreSQL,
+Snowflake, and Databricks ship as experimental mock-tested executors (live cloud
+integration tests are welcome). Redshift, Fabric, and other SQL engines fit the
+same `Executor` protocol. [docs/guides/extending.md](../guides/extending.md)
+has the shape; the interface is one method.
 
-**More agents.** The Conversational Analytics API and a CSV replay runner ship
-today. Any agent that turns a question plus a context into SQL fits.
+**More agents.** Direct `openai:*`, `anthropic:*`, `gemini`, OpenAI-compatible
+local servers (Ollama/vLLM via `--base-url`), `--runner command` external CLI
+agents, offline CSV replay, and Google Cloud Conversational Analytics (`ca-api`)
+ship today. Any agent that turns a question plus a context into SQL fits.
 
 **Better refusals.** The most valuable thing here is the set of things the tool
 declines to do: refuse a round the gold set cannot resolve, refuse to pair arms
@@ -70,9 +72,9 @@ These need something that does not exist yet rather than a decision:
 - **A production feedback loop** — joining a real thumbs-down back to a gold
   question. Needs a production serving surface to join against.
 - **A second corpus for the research claim.** Every measurement in
-  `docs/CASE_STUDY.md` is one model on a handful of databases, and one of them
-  does most of the work. A second corpus is what would make any of it a
-  finding rather than an observation.
+  [docs/research/CASE_STUDY.md](CASE_STUDY.md) is one model on a handful of
+  databases, and one of them does most of the work. A second corpus is what
+  would make any of it a finding rather than an observation.
 - **A bigger gold set.** The thelook set resolves a lift above about 18 points
   at its default split. Smaller real gains read NOT PROVEN, which is not the
   same as no gain. Growing it is about sixteen hours of somebody writing SQL.

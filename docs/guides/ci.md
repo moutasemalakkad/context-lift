@@ -40,6 +40,8 @@ jobs:
 
 Swap `predictions-control`/`predictions-treatment` for `runner: openai:gpt-4.1`, `budget: "5"`, and `target-lift: "20"` (with `OPENAI_API_KEY` in `env:`) to run a live model round directly in CI. On fork PRs where `GITHUB_TOKEN` lacks write permission, the action logs a clean warning and still returns the real gate exit code.
 
+**CI regression checks vs. single-use release certifications:** `action.yml` runs `round --yes` inside an ephemeral `.contextlift-ci/ws` workspace, so per-PR runs act as regression checks rather than single-use release certifications. For release certifications, persist `holdout_ledger.json` across runs and configure `CONTEXTLIFT_APPROVAL_SECRET` so `--yes` cannot bypass spend or re-read gates.
+
 ### Reusable workflow (`workflow_call`)
 
 Call `.github/workflows/contextlift-pr-gate.yml` across multiple domain repositories (installs `contextlift[duckdb,yaml]` from PyPI and supports file paths as well as `duckdb://`, `postgresql://`, `snowflake://`, `databricks://`, and `bq://` URIs):
@@ -124,4 +126,4 @@ contextlift pr-summary --report round.json --lint lint.json --format markdown --
 contextlift export-otel --input .contextlift/attestation.json --out otel_metrics.json --service-name finance-context-ci
 ```
 
-`export-otel` also accepts `round.json` and `ablate.json` directly, emitting OTLP error status (`code=2`) on `INVALID`, `REAL LOSS`, `OVERFIT`, regressions, or policy failures. `attestation.json` is an HMAC-SHA256 integrity seal, not asymmetric PKI; see [Security](../security.md).
+`export-otel` also accepts `round.json` and `ablate.json` directly, emitting OTLP error status (`code=2`) on `INVALID`, `REAL LOSS`, `OVERFIT`, regressions, or policy failures. `attestation.json` uses a shared HMAC-SHA256 key (not asymmetric PKI), and `certified: true` carries no built-in absolute accuracy floor beyond your declared `policy:`; see [Security](../security.md).

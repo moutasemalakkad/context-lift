@@ -26,7 +26,7 @@ Four rules, each tracking a fact about SQL:
 | compare the **full** result set | a first-N sample produces false MISMATCH when both queries return many rows in different orders | sampling rows |
 | **column order ignored** (search real column permutations, pruned by per-column value multisets, after a cheap per-row-sorted rejection filter) | `SELECT a, b` and `SELECT b, a` denote the same answer; O(c log c) per row | enumerating O(c!) column permutations |
 | **multiset** semantics, switching to **positional** when the gold has `ORDER BY` | an unordered query is a set; an ordered query is a sequence | always-set (misses a broken `ORDER BY`/`LIMIT`); always-positional (false MISMATCH on unordered queries) |
-| **floats rounded to 4 decimals** | `AVG`/`STDDEV` jitter across engines and across runs | exact float equality |
+| **1e-4 relative float tolerance (exact integers and non-float Decimals stay exact)** | `AVG`/`STDDEV` jitter across engines and across runs without losing INT64 or Decimal precision | exact float equality |
 
 NULL is carried as a sentinel string so rows sort and hash cleanly; `NULL` is not
 equal to `0` or to empty string.
@@ -569,7 +569,7 @@ class SpannerExecutor:
             return ExecResult(error=str(exc))
 ```
 
-Three things every backend must get right, learned from the two that ship:
+Three things every backend must get right, learned from the core SQLite/BigQuery/DuckDB executors (and carried into the experimental Postgres, Snowflake, and Databricks executors):
 
 **Never raise.** An engine error is a result the harness records, not an
 exception that kills a run. `BigQueryExecutor` catches everything and returns it

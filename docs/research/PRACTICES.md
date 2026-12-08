@@ -422,9 +422,11 @@ live with the fixed `_cmd_classes`.
   live re-run with the fixed `_cmd_classes`.
 - **The direction of practice 4's cost line** is unresolved: 17 questions got
   cheaper, 13 dearer, `p = 0.5847`.
-- **No customer-written context has been measured by this framework yet.** The
-  ladder in `docs/research/CASE_STUDY.md` used a public benchmark's own human
-  annotations. That is the open item, and practice 2 is how it gets closed.
+- **No customer-written context has produced a committed REAL GAIN in this repository yet.**
+  The single unarchived estate run noted in `docs/research/ONBOARDING.md` moved
+  `+6.5` points (4 fixed, 0 broke, `p = 0.125`, `NOT PROVEN`), and the ladder in
+  `docs/research/CASE_STUDY.md` used a public benchmark's own human annotations.
+  That is the open item, and practice 2 is how it gets closed.
 
 ## 14. A semantic layer is not written business context. Measure its description share before trusting it.
 

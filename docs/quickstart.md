@@ -90,7 +90,7 @@ contextlift round \
   --attestation-out .contextlift/attestation.json
 ```
 
-For small pilot sets (~30 questions with `--target-lift 50`), declare the target effect explicitly; the default +6.9 point floor needs ~60 reserved questions before `round` allows paid model calls.
+Small ~30-question pilots with `--target-lift 50` are smoke checks for regression counts and triage (expect `UNDERPOWERED` on single-digit lifts); ~60 held-out questions resolve at best `+10.0` points at the 6-flip floor, and the default +6.9 point floor needs ~87 held-out questions before `round` allows paid model calls.
 
 Generate the static verdict report and pull-request summary:
 
@@ -107,7 +107,7 @@ Serve the verified spec directly to Claude Code, Cursor, or any MCP client over 
 contextlift serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature
 ```
 
-`get_attestation_status` verifies the HMAC-SHA256 signature and spec SHA-256 hash binding, returning `certified: true` only when the attestation is signed, valid, matches the live `spec/`, achieved `REAL GAIN`, and passed every merge policy.
+`get_attestation_status` verifies the shared-key HMAC-SHA256 signature (not asymmetric PKI) and spec SHA-256 hash binding, returning `certified: true` only when the attestation is signed, valid, matches the live `spec/`, achieved `REAL GAIN`, and passed every merge policy (note there is no built-in absolute accuracy floor beyond your declared `policy:`).
 
 Or compile the spec back into your semantic layer:
 

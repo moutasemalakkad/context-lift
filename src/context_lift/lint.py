@@ -126,8 +126,8 @@ class LintReport:
         lines.append("")
         if self.refusals:
             lines.append(f"{len(self.refusals)} refusal(s). Fix these before "
-                         "paying for a round: each one was measured to cost "
-                         "more than it takes to fix.")
+                         "paying for a round: each check catches a zero-cost "
+                         "drift or literal defect.")
         else:
             lines.append("no refusals. The warnings are judgement calls; read "
                          "them and decide.")

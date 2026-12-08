@@ -7,11 +7,13 @@ make example-bird-enterprise
 ```
 
 That dependency-free receipt tour shows the newer 11-database, three-repetition
-study: a targeted expert-evidence and catalog policy raised fresh-holdout
-accuracy from **37.4% to 56.9%** (**+19.5 points**, paired 95% interval +12.1
-to +26.9). It also prints the 25.4% coverage boundary, three stable
-regressions, and the oracle-routing qualification. The full methodology and
-source-pinned reproduction are in
+study: a targeted expert-evidence and catalog policy raised per-question
+fresh-holdout accuracy by **+18.5 points** (Tango 95% interval +4.6 to +32.7,
+15 fixed and 3 broke of 65 targeted questions; exact unanimous McNemar
+`p = 0.0075`, recorded majority-vote `p = 0.0044`; per-answer rate moved from
+37.4% to 56.9%, +19.5 points over 195 answers). It also prints the 25.4%
+coverage boundary, three stable regressions, and the oracle-routing
+qualification. The full methodology and source-pinned reproduction are in
 [`ENTERPRISE_RUNBOOK.md`](ENTERPRISE_RUNBOOK.md).
 
 The original small walkthrough remains useful when you want to execute five
@@ -57,21 +59,21 @@ evidence** for one failure shape.
 ```
 round                     rate   ladder   vs prev   vs base  note
 round 0: no context     30.8%   30.8%     +0.0%     +0.0%
-round 1: top bucket     66.7%   66.7%    +35.9%    +35.9%
-round 2: all rules      61.5%   66.7%     -5.1%    +30.8%  REGRESSED: broke 3, fixed 1
+round 1: top bucket     61.5%   61.5%    +30.8%    +30.8%
+round 2: all rules      53.8%   61.5%     -7.7%    +23.1%  REGRESSED: broke 3, fixed 0
 ```
 
 ```
 paired ablation on 39 questions (execution accuracy)
   without context :  30.8%  [18.6%, 46.4%]
-  with context    :  61.5%  [45.9%, 75.1%]
-  lift            : +30.8%  [+11.8%, +49.8%]   (the two rates subtracted; 95% interval on the paired difference)
+  with context    :  53.8%  [38.6%, 68.4%]
+  lift            : +23.1%  [+1.2%, +43.6%]   (the two rates subtracted; 95% interval on the paired difference)
 
-  context fixed   : 15 questions
+  context fixed   : 12 questions
   context broke   : 3 questions
-  McNemar p       : 0.0075   significant at 0.05
+  McNemar p       : 0.0352   significant at 0.05
   one repetition per arm: a single sample, not a measurement; run each arm again before quoting this
-  answers changed at 35 of 39 pairs; 18 changed the verdict, 17 moved without changing it
+  answers changed at 35 of 39 pairs; 15 changed the verdict, 20 moved without changing it
 ```
 
 (The real report ends with a plain-words key to every term; one run per
@@ -85,11 +87,11 @@ Four things in that table, and the third one is why the loop exists:
 2. **Round 1 curated only the largest triage bucket.** That is the method:
    measure, find the biggest failure shape, write the rules for it, re-measure.
 
-3. **Round 2 added rules for everything and got WORSE.** 66.7% down to 61.5%,
-   broke 3 and fixed 1. Targeted curation beat blanket curation on real data.
+3. **Round 2 added rules for everything and got WORSE.** 61.5% down to 53.8%,
+   broke 3 and fixed 0. Targeted curation beat blanket curation on real data.
    That was not designed into the example; it is what the run produced.
 
-4. **The ladder held at 66.7% through the regression.** It only rises on a gain
+4. **The ladder held at 61.5% through the regression.** It only rises on a gain
    larger than the noise floor, so a bad round cannot lower the reported number
    and a lucky one cannot inflate it.
 
@@ -105,8 +107,9 @@ actually compute it. Without the one-column rule a model with the right answer
 gets marked wrong for picking different columns than the gold author did — on a
 first attempt that was 5 of 12 failures and it hid the signal entirely.
 
-Across all 11 BIRD dev databases the same setup gives **+23.1 points, 44 fixed,
-10 broken, p < 0.0001 on 147 questions** (`run_full_dev.py`).
+A separate all-11-database single-column filtered `run_full_dev.py` run
+(not committed as offline predictions) gave **+23.1 points, 44 fixed, 10
+broken, p < 0.0001 on 147 questions**.
 
 ## Files
 
