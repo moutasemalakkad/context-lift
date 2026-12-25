@@ -35,10 +35,12 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
+from .backends_db import quote_bq_ident, quote_literal, quote_sqlite_literal
 from .gate import _TABLE_NAME
 from .executor import strip_comments
+from .io_atomic import atomic_write_text
 
 # The categories, in the order a person should read them. A table that is gone
 # makes every other finding about it moot, and a silently redefined view is
@@ -245,11 +247,11 @@ def lines(drifts: list[Drift], unchanged: list[str], total: int,
 
 
 def save(manifest: dict, path) -> None:
-    pathlib.Path(path).write_text(json.dumps(manifest, indent=1, sort_keys=True))
+    atomic_write_text(path, json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
 
 
 def load(path) -> dict:
-    return json.loads(pathlib.Path(path).read_text())
+    return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
 
 
 # --- reading the CURRENT shape out of a live database ----------------------
@@ -287,7 +289,8 @@ def _sqlite_view_columns(executor, view: str) -> list[tuple[str, str]]:
     # the PRAGMA form comes back "rejected: statement is not read-only" -- the
     # rail working exactly as designed, and the reason this reads as a SELECT.
     result = executor.execute(
-        f"SELECT name, type FROM pragma_table_info('{view}')")
+        f"SELECT name, type FROM pragma_table_info({quote_sqlite_literal(view)})"
+    )
     if not result.ok:
         return []
     return [(str(row.get("name", "")), str(row.get("type", "") or ""))
@@ -302,10 +305,22 @@ def _bigquery_view_sql(executor, datasets: list[str]) -> dict[str, str]:
     on an unrelated dataset must not silence the whole check.
     """
     found: dict[str, str] = {}
+    own_dataset = getattr(executor, "dataset", None) or ""
+    own_project = getattr(executor, "project", None) or ""
     for dataset in datasets:
+        ds = str(dataset or "").strip().strip("`")
+        if not ds:
+            continue
+        if "." not in ds:
+            if own_dataset and ds == own_dataset.rpartition(".")[2]:
+                ds = own_dataset
+            elif own_project:
+                ds = f"{own_project}.{ds}"
+        views_ref = quote_bq_ident(f"{ds}.INFORMATION_SCHEMA.VIEWS")
         result = executor.execute(
             "SELECT table_schema, table_name, view_definition "
-            f"FROM `{dataset}.INFORMATION_SCHEMA.VIEWS`")
+            f"FROM {views_ref}"
+        )
         if not result.ok:
             continue
         for row in (result.rows or []):
@@ -361,11 +376,11 @@ def _duckdb_view_sql(executor) -> dict[str, str]:
 
 def _duckdb_view_columns(executor, schema: str, view: str) -> list[tuple[str, str]]:
     """Columns of a DuckDB view from information_schema.columns."""
-    s_lit = schema.replace("'", "''")
-    v_lit = view.replace("'", "''")
+    s_lit = quote_literal(schema.lower(), "duckdb")
+    v_lit = quote_literal(view.lower(), "duckdb")
     result = executor.execute(
         "SELECT column_name, data_type FROM information_schema.columns "
-        f"WHERE lower(table_schema) = '{s_lit}' AND lower(table_name) = '{v_lit}' "
+        f"WHERE lower(table_schema) = {s_lit} AND lower(table_name) = {v_lit} "
         "ORDER BY ordinal_position"
     )
     if not result.ok:

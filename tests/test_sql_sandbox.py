@@ -29,9 +29,7 @@ from context_lift.executor import (
     ExecResult,
     NOT_READ_ONLY,
     SQLiteExecutor,
-    is_read_only,
     read_only_violation,
-    strip_comments_and_mask_literals,
 )
 from context_lift.generate import clean_sql
 from context_lift.profile import profile_values
@@ -347,7 +345,7 @@ def test_structural_cte_substatement_and_multi_statement_writes_blocked(sql):
 # ---------------------------------------------------------------------------
 
 def test_duckdb_executor_locks_down_file_and_memory_databases(tmp_path):
-    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("duckdb")
     from context_lift.executor import DuckDBExecutor
 
     db_path = _seed_duckdb(tmp_path)

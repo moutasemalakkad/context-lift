@@ -18,10 +18,12 @@ the BigQuery client is imported inside BigQueryExecutor only.
 from __future__ import annotations
 
 import csv
+import io
 import re
 from dataclasses import dataclass
 
 from .backends import refuse_forbidden_project
+from .io_atomic import atomic_write_text
 from .executor import (
     DEFAULT_MAX_RESULT_BYTES,
     DEFAULT_ROW_CAP,
@@ -66,6 +68,45 @@ def quote_bq_literal(value: str) -> str:
         .replace("\r", "\\r")
     )
     return f"'{escaped}'"
+
+
+def quote_ident(name: str, dialect: str | None = None) -> str:
+    """Quote a single SQL identifier according to the target warehouse dialect."""
+    d = (dialect or "").strip().lower()
+    if d == "bigquery":
+        return quote_bq_ident(name)
+    if d == "databricks":
+        return "`" + str(name).replace("`", "``") + "`"
+    return quote_sqlite_ident(name)
+
+
+def quote_literal(value: str, dialect: str | None = None) -> str:
+    """Quote a SQL string literal according to the target warehouse dialect."""
+    d = (dialect or "").strip().lower()
+    if d == "bigquery":
+        return quote_bq_literal(value)
+    if d in ("databricks", "snowflake"):
+        escaped = (
+            str(value)
+            .replace("\\", "\\\\")
+            .replace("'", "''")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+        )
+        return f"'{escaped}'"
+    return quote_sqlite_literal(value)
+
+
+def quote_table_name(qualified: str, dialect: str | None = None) -> str:
+    """Quote a (possibly dot-qualified) table identifier for the target dialect."""
+    d = (dialect or "").strip().lower()
+    raw = str(qualified or "").strip()
+    if d == "bigquery":
+        return quote_bq_ident(raw.strip("`"))
+    parts = [part.strip('`"[]') for part in raw.split(".") if part.strip('`"[]')]
+    if not parts:
+        return quote_ident(raw, d)
+    return ".".join(quote_ident(part, d) for part in parts)
 
 
 def _escape_bq_raw_regex(value: str) -> str:
@@ -194,8 +235,9 @@ def make_executor(spec: str, timeout_seconds: float | None = DEFAULT_TIMEOUT_SEC
     Snowflake, Databricks, or BigQuery).
 
     `db_role` passes an explicit caller role / RLS identity to warehouses that
-    support role scoping (`SET ROLE` on Postgres, `role=` on Snowflake, caller
-    role header on Databricks, role metadata on BigQuery).
+    support SQL-session role switching (`SET ROLE` / `SET LOCAL ROLE` on Postgres,
+    `role=` on Snowflake). BigQuery and Databricks reject `--db-role` because
+    identity is enforced at credential / token level.
     """
     parsed = parse_db_spec(spec)
     if parsed.kind == "duckdb":
@@ -286,7 +328,7 @@ def describe_tables(executor: Executor, tables: list[str] | None = None,
     if dialect == "sqlite":
         return _sqlite_tables(executor, wanted)
     if dialect in ("duckdb", "postgres", "snowflake", "databricks"):
-        return _duckdb_tables(executor, wanted, datasets)
+        return _info_schema_tables(executor, dialect, wanted, datasets)
     if dialect == "bigquery":
         found: list[TableInfo] = []
         for dataset in datasets_to_read(executor, tables, datasets):
@@ -315,18 +357,54 @@ def _duckdb_matches_wanted(wanted: set[str], schema: str, table: str) -> bool:
     return False
 
 
-def _duckdb_tables(
+def _row_get_ci(row: dict, key: str) -> str:
+    """Case-insensitive lookup on a DB row dict (Snowflake returns UPPERCASE column names)."""
+    if key in row:
+        return str(row[key])
+    up = key.upper()
+    if up in row:
+        return str(row[up])
+    lo = key.lower()
+    if lo in row:
+        return str(row[lo])
+    for k, v in row.items():
+        if str(k).lower() == lo:
+            return str(v)
+    return ""
+
+
+_DEFAULT_SCHEMAS_BY_DIALECT = {
+    "duckdb": "main",
+    "postgres": "public",
+    "snowflake": "public",
+    "databricks": "default",
+}
+
+
+def _info_schema_tables(
     executor: Executor,
+    dialect: str,
     wanted: set[str],
     datasets: list[str] | None = None,
 ) -> list[TableInfo]:
-    """Read DuckDB tables and columns across schemas via information_schema."""
+    """Read tables and columns across schemas via ANSI information_schema.
+
+    Handles dialect differences across DuckDB, Postgres, Snowflake (uppercase
+    column names and `INFORMATION_SCHEMA`), and Databricks Unity Catalog
+    (`MANAGED` / `EXTERNAL` table types).
+    """
     schema_filter = ""
     if datasets:
         schema_names = [d.split(".")[-1].strip() for d in datasets if d and d.strip()]
         if schema_names:
-            quoted_schemas = ", ".join(quote_sqlite_literal(s) for s in dict.fromkeys(schema_names))
-            schema_filter = f" AND c.table_schema IN ({quoted_schemas})"
+            quoted_schemas = ", ".join(
+                quote_literal(s.lower(), dialect) for s in dict.fromkeys(schema_names)
+            )
+            schema_filter = f" AND LOWER(c.table_schema) IN ({quoted_schemas})"
+    if dialect == "databricks":
+        table_type_clause = "UPPER(t.table_type) IN ('BASE TABLE', 'MANAGED', 'EXTERNAL', 'TABLE')"
+    else:
+        table_type_clause = "UPPER(t.table_type) = 'BASE TABLE'"
     result = executor.execute(
         "SELECT c.table_schema, c.table_name, c.column_name, c.data_type "
         "FROM information_schema.columns AS c "
@@ -334,29 +412,32 @@ def _duckdb_tables(
         "  ON c.table_catalog = t.table_catalog "
         " AND c.table_schema = t.table_schema "
         " AND c.table_name = t.table_name "
-        "WHERE c.table_schema NOT IN ('information_schema', 'pg_catalog') "
-        "  AND t.table_type = 'BASE TABLE'"
+        "WHERE LOWER(c.table_schema) NOT IN ('information_schema', 'pg_catalog') "
+        f"  AND {table_type_clause}"
         + schema_filter
         + " ORDER BY c.table_schema, c.table_name, c.ordinal_position"
     )
     if not result.ok:
-        raise RuntimeError(f"could not read DuckDB information_schema: {result.error}")
+        raise RuntimeError(f"could not read {dialect} information_schema: {result.error}")
 
     by_key: dict[tuple[str, str], list[ColumnInfo]] = {}
     schemas_seen: set[str] = set()
     for row in result.rows:
-        schema = str(row["table_schema"])
-        table = str(row["table_name"])
+        schema = _row_get_ci(row, "table_schema")
+        table = _row_get_ci(row, "table_name")
+        if not table:
+            continue
         schemas_seen.add(schema)
         if not _duckdb_matches_wanted(wanted, schema, table):
             continue
         by_key.setdefault((schema, table), []).append(
-            ColumnInfo(str(row["column_name"]), str(row["data_type"]))
+            ColumnInfo(_row_get_ci(row, "column_name"), _row_get_ci(row, "data_type"))
         )
+    default_schema = _DEFAULT_SCHEMAS_BY_DIALECT.get(dialect, "main")
     multi_schema = len(schemas_seen) > 1
     found: list[TableInfo] = []
     for (schema, table), cols in by_key.items():
-        use_prefix = multi_schema or schema != "main"
+        use_prefix = multi_schema or schema.lower() != default_schema
         qualified = f"{schema}.{table}" if use_prefix else table
         dataset = schema if use_prefix else None
         found.append(TableInfo(
@@ -366,6 +447,15 @@ def _duckdb_tables(
             dataset=dataset,
         ))
     return found
+
+
+def _duckdb_tables(
+    executor: Executor,
+    wanted: set[str],
+    datasets: list[str] | None = None,
+) -> list[TableInfo]:
+    """Backwards-compatible alias for DuckDB information_schema introspection."""
+    return _info_schema_tables(executor, "duckdb", wanted, datasets)
 
 
 def _sqlite_tables(executor, wanted: set[str]) -> list[TableInfo]:
@@ -533,13 +623,14 @@ def schema_text(executor: Executor, tables: list[str] | None = None,
             for row in found.rows
             if row.get("sql") and (not wanted or row["name"] in wanted)
         )
-    if dialect not in ("duckdb", "bigquery"):
+    if dialect not in ("duckdb", "bigquery", "postgres", "snowflake", "databricks"):
         custom_hook = getattr(executor, "schema_text", None)
         if callable(custom_hook):
             return custom_hook(tables=tables, datasets=datasets)
         raise NotImplementedError(
             f"dialect {dialect!r} is not supported by schema_text; supported built-ins "
-            "are 'sqlite', 'duckdb', and 'bigquery', or implement schema_text() on the executor"
+            "are 'sqlite', 'duckdb', 'postgres', 'snowflake', 'databricks', and 'bigquery', "
+            "or implement schema_text() on the executor"
         )
     out = []
     for table in describe_tables(executor, tables, datasets):
@@ -885,11 +976,12 @@ def _write_columns(rows: list[dict], path: str, columns: list[str]) -> int:
     puts on every row are printed, not stored."""
     from .csv_safe import csv_safe_row
 
-    with open(path, "w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=columns)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(csv_safe_row({k: row.get(k) for k in columns}, skip_columns=("sql",)))
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(csv_safe_row({k: row.get(k) for k in columns}, skip_columns=("sql",)))
+    atomic_write_text(path, buf.getvalue(), encoding="utf-8", mode=0o600)
     return len(rows)
 
 

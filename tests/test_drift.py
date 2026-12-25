@@ -17,11 +17,10 @@ telling anyone, and it is invisible to every check that looks at columns.
 """
 from __future__ import annotations
 
-import pytest
 
 from context_lift.drift import (
     COLUMN_ADDED, COLUMN_GONE, TABLE_GONE, TYPE_CHANGED, VIEW_REDEFINED,
-    Drift, MEANING, SEVERITY, TableShape, build_manifest, compare, lines,
+    MEANING, SEVERITY, TableShape, build_manifest, compare, lines,
     tables_named, to_regate,
 )
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import math
 import pathlib
 import re
@@ -26,10 +27,19 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .backends_db import TableInfo, describe_tables, executor_dialect, schema_text
+from .backends_db import (
+    TableInfo,
+    describe_tables,
+    executor_dialect,
+    quote_ident,
+    quote_literal,
+    quote_table_name,
+    schema_text,
+)
 from .csv_safe import csv_safe_row
 from .gate import _numeric_text_order_mismatch, _text_numeric_sorts
 from .ingest import redact_pii
+from .io_atomic import atomic_write_text
 from .review import COLUMN_ORDER
 from .steward_review import compute_sql_sha256
 from .workspace import redact_uri_secrets
@@ -352,30 +362,41 @@ def parse_foreign_keys_from_ddl(ddl_text: str) -> list[ForeignKeySpec]:
 
 def _duckdb_foreign_keys(executor) -> list[ForeignKeySpec]:
     """Read DuckDB foreign-key constraints when `schema_text()` omits REFERENCES."""
-    res = executor.execute(
-        "SELECT table_name, constraint_text FROM duckdb_constraints() "
-        "WHERE constraint_type = 'FOREIGN KEY'"
-    )
-    if not res.ok or not res.rows:
+    introspect = getattr(executor, "introspect_foreign_keys", None)
+    if callable(introspect):
+        rows = introspect()
+    else:
+        res = executor.execute(
+            "SELECT table_name, constraint_text FROM duckdb_constraints() "
+            "WHERE constraint_type = 'FOREIGN KEY'"
+        )
+        rows = list(res.rows) if (res.ok and res.rows) else []
+    if not rows:
         return []
     ddl_lines = []
-    for row in res.rows:
+    for row in rows:
         tbl = str(row["table_name"] if isinstance(row, Mapping) else row[0])
         ctext = str(row["constraint_text"] if isinstance(row, Mapping) else row[1])
-        ddl_lines.append(f'CREATE TABLE "{tbl}" ({ctext});')
+        safe_tbl = tbl.replace('"', '""')
+        ddl_lines.append(f'CREATE TABLE "{safe_tbl}" ({ctext});')
     return parse_foreign_keys_from_ddl("\n".join(ddl_lines))
 
 
-def _quote_table(table: str) -> str:
-    return ".".join('"' + part.strip('`"[]').replace('"', '""') + '"' for part in table.split("."))
+def _quote_table(table: str, dialect: str | None = None) -> str:
+    return quote_table_name(table, dialect)
 
 
-def _quote_col(col: str) -> str:
-    return '"' + str(col).replace('"', '""') + '"'
+def _quote_col(col: str, dialect: str | None = None) -> str:
+    return quote_ident(col, dialect)
 
 
-def _quote_lit(val: str) -> str:
-    return "'" + str(val).replace("'", "''") + "'"
+def _quote_lit(val: str, dialect: str | None = None) -> str:
+    return quote_literal(val, dialect)
+
+
+def _safe_alias(raw: str, prefix: str = "", dialect: str | None = None) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", str(raw or "")).strip("_") or "val"
+    return _quote_col(f"{prefix}{slug}", dialect)
 
 
 def _first_cell(res) -> Any:
@@ -419,6 +440,17 @@ def _fork_id(kind: str, table: str, column: str) -> str:
     return f"xray_{slug}_{digest}"
 
 
+def _numeric_cast_expr(col_q: str, dialect: str) -> str:
+    d = (dialect or "").lower()
+    if d == "bigquery":
+        return f"SAFE_CAST({col_q} AS FLOAT64)"
+    if d in ("duckdb", "snowflake", "databricks"):
+        return f"TRY_CAST({col_q} AS DOUBLE)"
+    if d == "postgres":
+        return f"CAST({col_q} AS DOUBLE PRECISION)"
+    return f"CAST({col_q} AS REAL)"
+
+
 def _detect_number_stored_as_text(
     executor,
     tables: Sequence[TableInfo],
@@ -427,21 +459,16 @@ def _detect_number_stored_as_text(
     include_all: bool = False,
 ) -> list[XrayFork]:
     forks: list[XrayFork] = []
-    cast_expr = (
-        lambda col_q: f"TRY_CAST({col_q} AS DOUBLE)"
-        if dialect == "duckdb"
-        else f"CAST({col_q} AS REAL)"
-    )
     for tbl in tables:
-        tq = _quote_table(tbl.qualified)
+        tq = _quote_table(tbl.qualified, dialect)
         for col in tbl.columns:
             cname = col.name
             ctype = (col.data_type or "").upper()
-            if dialect == "duckdb" and _NUMERIC_TYPE_RE.search(ctype):
+            if dialect != "sqlite" and _NUMERIC_TYPE_RE.search(ctype):
                 continue
             if not include_all and _ID_OR_CODE_COL_RE.search(cname):
                 continue
-            cq = _quote_col(cname)
+            cq = _quote_col(cname, dialect)
             probe = executor.execute(
                 f"SELECT {cq} FROM {tq} WHERE {cq} IS NOT NULL LIMIT 2000"
             )
@@ -463,11 +490,11 @@ def _detect_number_stored_as_text(
             superlative = "lowest" if fn == "MIN" else "highest"
             alias_ident = re.sub(r"[^A-Za-z0-9_]+", "_", cname).strip("_") or f"{word}_val"
             sql_a = (
-                f"SELECT {fn}({cq}) AS {_quote_col(alias_ident)} FROM {tq} "
+                f"SELECT {fn}({cq}) AS {_quote_col(alias_ident, dialect)} FROM {tq} "
                 f"WHERE {cq} IS NOT NULL AND TRIM({cq}) != ''"
             )
             sql_b = (
-                f"SELECT {fn}({cast_expr(cq)}) AS {_quote_col(alias_ident)} FROM {tq} "
+                f"SELECT {fn}({_numeric_cast_expr(cq, dialect)}) AS {_quote_col(alias_ident, dialect)} FROM {tq} "
                 f"WHERE {cq} IS NOT NULL AND TRIM({cq}) != ''"
             )
             res_a = executor.execute(sql_a)
@@ -513,15 +540,17 @@ def _detect_number_stored_as_text(
     return forks
 
 
-def _is_numeric_measure_column(executor, tbl: TableInfo, col_name: str, col_type: str) -> bool:
+def _is_numeric_measure_column(
+    executor, tbl: TableInfo, col_name: str, col_type: str, dialect: str | None = None
+) -> bool:
     if _ID_OR_CODE_COL_RE.search(col_name) or _COORD_COL_RE.search(col_name):
         return False
     if _NUMERIC_TYPE_RE.search(col_type or ""):
         return True
     if not (col_type or "").strip():
         probe = executor.execute(
-            f"SELECT {_quote_col(col_name)} FROM {_quote_table(tbl.qualified)} "
-            f"WHERE {_quote_col(col_name)} IS NOT NULL LIMIT 20"
+            f"SELECT {_quote_col(col_name, dialect)} FROM {_quote_table(tbl.qualified, dialect)} "
+            f"WHERE {_quote_col(col_name, dialect)} IS NOT NULL LIMIT 20"
         )
         if probe.ok and probe.rows:
             vals = [
@@ -537,6 +566,7 @@ def _detect_fan_out_joins(
     executor,
     tables_by_lower: dict[str, TableInfo],
     fks: Sequence[ForeignKeySpec],
+    dialect: str | None = None,
 ) -> list[XrayFork]:
     # Group FK edges by (parent_lower, child_lower) so multiple FKs/measures fold cleanly.
     by_pair: dict[tuple[str, str], list[tuple[ForeignKeySpec, str, float, float, float]]] = {}
@@ -553,10 +583,10 @@ def _detect_fan_out_joins(
         if pcol is None or ccol is None:
             continue
 
-        pq = _quote_table(parent_info.qualified)
-        cq = _quote_table(child_info.qualified)
-        pcol_q = _quote_col(pcol.name)
-        ccol_q = _quote_col(ccol.name)
+        pq = _quote_table(parent_info.qualified, dialect)
+        cq = _quote_table(child_info.qualified, dialect)
+        pcol_q = _quote_col(pcol.name, dialect)
+        ccol_q = _quote_col(ccol.name, dialect)
 
         fan_probe = executor.execute(
             f"SELECT COUNT(*) AS joined_rows, COUNT(DISTINCT p.{pcol_q}) AS distinct_parents "
@@ -577,9 +607,9 @@ def _detect_fan_out_joins(
         for col in parent_info.columns:
             if col.name.lower() == pcol.name.lower():
                 continue
-            if not _is_numeric_measure_column(executor, parent_info, col.name, col.data_type):
+            if not _is_numeric_measure_column(executor, parent_info, col.name, col.data_type, dialect):
                 continue
-            mq = _quote_col(col.name)
+            mq = _quote_col(col.name, dialect)
             r_true = executor.execute(f"SELECT SUM(p.{mq}) AS total_val FROM {pq} AS p")
             r_fan = executor.execute(
                 f"SELECT SUM(p.{mq}) AS total_val "
@@ -611,17 +641,18 @@ def _detect_fan_out_joins(
         other_cols = list(dict.fromkeys(h[1] for h in hits_sorted[1:] if h[1] != primary_col))
         parent_info = tables_by_lower[fk.parent_table.lower()]
         child_info = tables_by_lower[fk.child_table.lower()]
-        pq = _quote_table(parent_info.qualified)
-        cq = _quote_table(child_info.qualified)
-        pcol_q = _quote_col(fk.parent_col)
-        ccol_q = _quote_col(fk.child_col)
-        mq = _quote_col(primary_col)
+        pq = _quote_table(parent_info.qualified, dialect)
+        cq = _quote_table(child_info.qualified, dialect)
+        pcol_q = _quote_col(fk.parent_col, dialect)
+        ccol_q = _quote_col(fk.child_col, dialect)
+        mq = _quote_col(primary_col, dialect)
+        total_alias = _safe_alias(primary_col, prefix="total_", dialect=dialect)
 
         sql_a = (
-            f"SELECT SUM(p.{mq}) AS total_{primary_col} "
+            f"SELECT SUM(p.{mq}) AS {total_alias} "
             f"FROM {pq} AS p INNER JOIN {cq} AS c ON p.{pcol_q} = c.{ccol_q}"
         )
-        sql_b = f"SELECT SUM(p.{mq}) AS total_{primary_col} FROM {pq} AS p"
+        sql_b = f"SELECT SUM(p.{mq}) AS {total_alias} FROM {pq} AS p"
         folded_note = f" (also inflates: {', '.join(other_cols)})" if other_cols else ""
         summary = (
             f"joining {fk.parent_table} to {fk.child_table} inflates SUM({primary_col}) "
@@ -655,6 +686,7 @@ def _detect_orphan_joins(
     executor,
     tables_by_lower: dict[str, TableInfo],
     fks: Sequence[ForeignKeySpec],
+    dialect: str | None = None,
 ) -> list[XrayFork]:
     forks: list[XrayFork] = []
     seen_edges: set[tuple[str, str, str, str]] = set()
@@ -676,10 +708,10 @@ def _detect_orphan_joins(
             continue
         seen_edges.add(edge_key)
 
-        pq = _quote_table(parent_info.qualified)
-        cq = _quote_table(child_info.qualified)
-        pcol_q = _quote_col(pcol.name)
-        ccol_q = _quote_col(ccol.name)
+        pq = _quote_table(parent_info.qualified, dialect)
+        cq = _quote_table(child_info.qualified, dialect)
+        pcol_q = _quote_col(pcol.name, dialect)
+        ccol_q = _quote_col(ccol.name, dialect)
 
         probe = executor.execute(
             f"SELECT COUNT(*) AS total_rows, "
@@ -749,13 +781,13 @@ def _detect_case_and_dead_enums(
 
     # 1. Live mixed-case or trailing/leading whitespace variants in low-cardinality text columns.
     for tbl in tables:
-        tq = _quote_table(tbl.qualified)
+        tq = _quote_table(tbl.qualified, dialect)
         for col in tbl.columns:
             cname = col.name
             ctype = (col.data_type or "").upper()
             if _NUMERIC_TYPE_RE.search(ctype) or _TEXT_SKIP_COL_RE.search(cname):
                 continue
-            cq = _quote_col(cname)
+            cq = _quote_col(cname, dialect)
             probe = executor.execute(
                 f"SELECT {cq} AS val, COUNT(*) AS cnt FROM {tq} "
                 f"WHERE {cq} IS NOT NULL AND TRIM({cq}) != '' "
@@ -794,10 +826,10 @@ def _detect_case_and_dead_enums(
             shown_variants = ", ".join(
                 f"{redact_pii(repr(raw))} ({cnt})" for raw, cnt in entries[:4]
             )
-            sql_a = f"SELECT COUNT(*) AS row_count FROM {tq} WHERE {cq} = {_quote_lit(dom_raw)}"
+            sql_a = f"SELECT COUNT(*) AS row_count FROM {tq} WHERE {cq} = {_quote_lit(dom_raw, dialect)}"
             sql_b = (
                 f"SELECT COUNT(*) AS row_count FROM {tq} "
-                f"WHERE LOWER(TRIM({cq})) = {_quote_lit(norm_key)}"
+                f"WHERE LOWER(TRIM({cq})) = {_quote_lit(norm_key, dialect)}"
             )
             summary = (
                 f"{tbl.name}.{cname} mixes casing or whitespace ({shown_variants}): "
@@ -852,12 +884,12 @@ def _detect_case_and_dead_enums(
                         (c.name for c in tinfo.columns if c.name.lower() == col_part.lower()),
                         col_part,
                     )
-                    tq = _quote_table(tinfo.qualified)
-                    cq = _quote_col(actual_col)
+                    tq = _quote_table(tinfo.qualified, dialect)
+                    cq = _quote_col(actual_col, dialect)
                     if not live_lit:
                         top_live = executor.execute(
                             f"SELECT {cq} AS v, COUNT(*) AS cnt FROM {tq} "
-                            f"WHERE LOWER(TRIM({cq})) = LOWER({_quote_lit(bad_lit)}) "
+                            f"WHERE LOWER(TRIM({cq})) = LOWER({_quote_lit(bad_lit, dialect)}) "
                             f"GROUP BY {cq} ORDER BY cnt DESC LIMIT 1"
                         )
                         if top_live.ok and top_live.rows:
@@ -878,9 +910,9 @@ def _detect_case_and_dead_enums(
                                     if isinstance(any_live.rows[0], Mapping)
                                     else any_live.rows[0][0]
                                 )
-                    sql_a = f"SELECT COUNT(*) AS row_count FROM {tq} WHERE {cq} = {_quote_lit(bad_lit)}"
+                    sql_a = f"SELECT COUNT(*) AS row_count FROM {tq} WHERE {cq} = {_quote_lit(bad_lit, dialect)}"
                     sql_b = (
-                        f"SELECT COUNT(*) AS row_count FROM {tq} WHERE {cq} = {_quote_lit(live_lit)}"
+                        f"SELECT COUNT(*) AS row_count FROM {tq} WHERE {cq} = {_quote_lit(live_lit, dialect)}"
                         if live_lit
                         else f"SELECT COUNT(*) AS row_count FROM {tq} WHERE {cq} IS NOT NULL"
                     )
@@ -912,7 +944,7 @@ def _detect_case_and_dead_enums(
             ):
                 # Keep a deterministic read-only placeholder SQL only if no executable SQL exists.
                 fallback_sql = (
-                    f"SELECT COUNT(*) AS row_count FROM {_quote_table(tables[0].qualified)}"
+                    f"SELECT COUNT(*) AS row_count FROM {_quote_table(tables[0].qualified, dialect)}"
                     if tables
                     else "SELECT 1 AS check_val"
                 )
@@ -1052,8 +1084,8 @@ def run_xray(
     all_forks.extend(
         _detect_number_stored_as_text(executor, tables, dialect, include_all=include_all)
     )
-    all_forks.extend(_detect_fan_out_joins(executor, tables_by_lower, fks))
-    all_forks.extend(_detect_orphan_joins(executor, tables_by_lower, fks))
+    all_forks.extend(_detect_fan_out_joins(executor, tables_by_lower, fks, dialect=dialect))
+    all_forks.extend(_detect_orphan_joins(executor, tables_by_lower, fks, dialect=dialect))
     enum_forks, conflict_forks = _detect_case_and_dead_enums(
         executor, tables, dialect, spec=spec, layers=layers
     )
@@ -1093,22 +1125,22 @@ def write_forks_csv(forks: Sequence[XrayFork], out_path: str | pathlib.Path) -> 
     """Write discovered forks in exact `review.COLUMN_ORDER` so they flow straight
     through `review --html`, `--import-decisions`, `review --out golds.csv`, and `gate`."""
     target = pathlib.Path(out_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(COLUMN_ORDER))
-        writer.writeheader()
-        for fork in forks:
-            row = {col: "" for col in COLUMN_ORDER}
-            row["id"] = fork.id
-            row["question"] = fork.question
-            row["gold_sql"] = fork.sql_b
-            row["gate_status"] = ""
-            row["gate_detail"] = f"{fork.kind}: {fork.summary}"
-            row["table"] = fork.table
-            row["times_seen"] = str(len(fork.gold_hits)) if fork.gold_hits else ""
-            row["source"] = "xray-fork"
-            row["sql_sha256"] = compute_sql_sha256(fork.sql_b)
-            writer.writerow(csv_safe_row(row, skip_columns=("gold_sql",)))
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(COLUMN_ORDER), lineterminator="\n")
+    writer.writeheader()
+    for fork in forks:
+        row = {col: "" for col in COLUMN_ORDER}
+        row["id"] = fork.id
+        row["question"] = fork.question
+        row["gold_sql"] = fork.sql_b
+        row["gate_status"] = ""
+        row["gate_detail"] = f"{fork.kind}: {fork.summary}"
+        row["table"] = fork.table
+        row["times_seen"] = str(len(fork.gold_hits)) if fork.gold_hits else ""
+        row["source"] = "xray-fork"
+        row["sql_sha256"] = compute_sql_sha256(fork.sql_b)
+        writer.writerow(csv_safe_row(row, skip_columns=("gold_sql",)))
+    atomic_write_text(target, buf.getvalue(), encoding="utf-8")
     return target
 
 

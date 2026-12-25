@@ -18,12 +18,16 @@ row, timeout, and result-byte ceilings.
 from __future__ import annotations
 
 import contextlib
+import inspect
+import os
 import pathlib
+import random
 import re
 import sqlite3
 import threading
 import time
 import urllib.parse
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Protocol, Sequence, runtime_checkable
@@ -176,11 +180,16 @@ _ENGINE_METADATA_EXACT = frozenset({
     "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_ls_logdir",
     "pg_ls_waldir", "pg_ls_tmpdir", "pg_stat_file",
     "pg_settings", "pg_stat_activity", "pg_authid", "pg_shadow",
+    "pg_user_mappings", "pg_foreign_server", "pg_file_settings",
+    "pg_hba_file_rules", "pg_ident_file_mappings", "pg_config",
+    "pg_current_logfile", "pg_largeobject", "pg_largeobject_metadata",
     "lo_import", "lo_export", "lo_get", "lo_put",
     "dblink", "dblink_exec", "dblink_connect", "dblink_connect_u",
+    "dblink_open", "dblink_send_query", "dblink_fetch",
     "pg_terminate_backend", "pg_cancel_backend", "set_config",
     "pg_reload_conf", "pg_rotate_logfile", "pg_copy_logical_replication_slot",
-    "pg_notify",
+    "pg_notify", "pg_promote", "pg_switch_wal", "pg_create_restore_point",
+    "pg_start_backup", "pg_stop_backup", "pg_import_system_collations",
     # Databricks / cloud external AI, streaming state, and HTTP exfiltration functions.
     "ai_query", "ai_gen", "ai_generate_text", "ai_classify", "ai_extract",
     "ai_summarize", "ai_translate", "ai_similarity", "ai_analyze_sentiment",
@@ -188,13 +197,20 @@ _ENGINE_METADATA_EXACT = frozenset({
 })
 
 # Blocked only when invoked as a function call `name(...)` (avoids false positives on
-# benign table or column names such as a table literally named `secret`).
+# benign table or column names such as a table literally named `secret` or `query`).
 _BLOCKED_CALL_ONLY_EXACT = frozenset({
+    "query", "query_table", "getenv", "getvariable",
     "query_to_xml", "query_to_json",
     "setval", "nextval", "pg_notify",
     "get_presigned_url", "infer_schema",
     "java_method", "reflect", "secret", "try_secret",
     "vector_search", "cloud_files_state",
+})
+
+# Safe metadata targets allowed under `SHOW` (blocked unconditionally on Postgres,
+# where SHOW reads server configuration parameters such as data_directory/config_file).
+_ALLOWED_SHOW_TARGETS = frozenset({
+    "TABLES", "COLUMNS", "VIEWS", "SCHEMAS", "FUNCTIONS",
 })
 
 _DATABRICKS_FILE_FORMATS = frozenset({
@@ -391,9 +407,18 @@ def _iter_sql_tokens(
             at = end
             continue
 
-        # Block comment: nested in DuckDB/generic, non-nested in SQLite/BigQuery
+        # Snowflake // line comment
+        if d == "snowflake" and text.startswith("//", at):
+            line_end = text.find("\n", at + 2)
+            end = n if line_end < 0 else line_end
+            if include_comments:
+                yield SqlToken("COMMENT", text[at:end], text[at:end], at, end)
+            at = end
+            continue
+
+        # Block comment: nested in DuckDB/Postgres/generic, non-nested in SQLite/BigQuery/Snowflake/Databricks
         if text.startswith("/*", at):
-            if d in ("", "duckdb"):
+            if d in ("", "duckdb", "postgres"):
                 depth = 1
                 scan = at + 2
                 while scan < n and depth > 0:
@@ -418,10 +443,11 @@ def _iter_sql_tokens(
             at = end
             continue
 
-        # DuckDB dollar-quoted strings: $$...$$ and $tag$...$tag$
-        if ch == "$" and d in ("", "duckdb"):
+        # Dollar-quoted strings: $$...$$ and $tag$...$tag$ in DuckDB/Postgres/generic,
+        # and $$...$$ in Snowflake.
+        if ch == "$" and d in ("", "duckdb", "postgres", "snowflake"):
             tag = _match_dollar_tag(text, at)
-            if tag is not None:
+            if tag is not None and (d != "snowflake" or tag == "$$"):
                 body_start = at + len(tag)
                 close = text.find(tag, body_start)
                 if close < 0:
@@ -433,10 +459,23 @@ def _iter_sql_tokens(
                 at = end
                 continue
 
-        # DuckDB escape strings: E'...' / e'...'
-        if ch in ("E", "e") and d in ("", "duckdb") and at + 1 < n and text[at + 1] == "'":
+        # DuckDB / Postgres escape strings: E'...' / e'...'
+        if ch in ("E", "e") and d in ("", "duckdb", "postgres") and at + 1 < n and text[at + 1] == "'":
             end = _scan_escape_string(text, at)
             tok = SqlToken("STRING", text[at + 2 : end - 1], text[at:end], at, end)
+            last_non_comment = tok
+            yield tok
+            at = end
+            continue
+
+        # Databricks raw strings: r'...' / R'...' / r"..." / R"..." where backslash does NOT escape quotes
+        if d == "databricks" and ch in ("r", "R") and at + 1 < n and text[at + 1] in ("'", '"'):
+            quote = text[at + 1]
+            close = text.find(quote, at + 2)
+            if close < 0:
+                raise _LexError("unterminated raw string")
+            end = close + 1
+            tok = SqlToken("STRING", text[at + 2 : close], text[at:end], at, end)
             last_non_comment = tok
             yield tok
             at = end
@@ -464,13 +503,13 @@ def _iter_sql_tokens(
                 at = end
                 continue
 
-        # Postgres Unicode-escaped identifiers `U&"..."` can smuggle blocked function
-        # or catalog names past denylist checks (e.g. U&"pg_\0072ead_file"). Fail closed.
+        # Postgres Unicode-escaped identifiers `U&"..."` and strings `U&'...'` can smuggle
+        # blocked function or catalog names past denylist checks. Fail closed on identifiers.
         if ch in ("U", "u") and at + 2 < n and text[at + 1] == "&" and text[at + 2] == '"':
             raise _LexError("Unicode-escaped identifiers (U&\"...\") are not allowed")
 
         # SQLite / standard SQL hex blob literal X'...' / x'...'
-        if ch in ("X", "x") and d in ("", "sqlite", "duckdb") and at + 1 < n and text[at + 1] == "'":
+        if ch in ("X", "x") and d in ("", "sqlite", "duckdb", "postgres", "snowflake") and at + 1 < n and text[at + 1] == "'":
             end = _scan_standard_string(text, at + 1, "'")
             tok = SqlToken("STRING", text[at + 2 : end - 1], text[at:end], at, end)
             last_non_comment = tok
@@ -486,7 +525,8 @@ def _iter_sql_tokens(
             elif d == "" and text.startswith("'''", at) and not text.startswith("''''", at):
                 end = _scan_triple_quoted(text, at, "'")
                 body = text[at + 3 : end - 3]
-            elif d in ("sqlite", "duckdb"):
+            elif d in ("sqlite", "duckdb", "postgres"):
+                # Standard SQL / Postgres (standard_conforming_strings=on): only '' escapes, never \'
                 end = _scan_standard_string(text, at, "'")
                 body = _unescape_doubled(text[at + 1 : end - 1], "'")
             elif d == "bigquery":
@@ -500,7 +540,7 @@ def _iter_sql_tokens(
             at = end
             continue
 
-        # Double-quoted literals (BigQuery) or identifiers/fallback strings (SQLite/DuckDB)
+        # Double-quoted literals (BigQuery/Databricks) or identifiers (SQLite/DuckDB/Postgres/Snowflake)
         if ch == '"':
             if d == "bigquery" and text.startswith('"""', at):
                 end = _scan_triple_quoted(text, at, '"')
@@ -511,7 +551,7 @@ def _iter_sql_tokens(
             elif d == "bigquery":
                 end = _scan_bq_single_line_string(text, at, '"')
                 tok = SqlToken("STRING", _unescape_backslash(text[at + 1 : end - 1]), text[at:end], at, end)
-            elif d in ("sqlite", "duckdb"):
+            elif d in ("sqlite", "duckdb", "postgres", "snowflake"):
                 end = _scan_standard_string(text, at, '"')
                 body = _unescape_doubled(text[at + 1 : end - 1], '"')
                 tok = SqlToken("DQUOTE", body, text[at:end], at, end)
@@ -528,7 +568,7 @@ def _iter_sql_tokens(
             if d == "bigquery":
                 end = _scan_bq_single_line_string(text, at, "`")
                 body = _unescape_backslash(text[at + 1 : end - 1])
-            elif d in ("sqlite", "duckdb"):
+            elif d in ("sqlite", "duckdb", "databricks"):
                 end = _scan_standard_string(text, at, "`")
                 body = _unescape_doubled(text[at + 1 : end - 1], "`")
             else:
@@ -539,7 +579,7 @@ def _iter_sql_tokens(
             at = end
             continue
 
-        # SQLite bracket identifiers [...] vs BigQuery/DuckDB array literals / subscripts
+        # SQLite bracket identifiers [...] vs array literals / subscripts in other dialects
         if ch == "[":
             if d == "sqlite":
                 close = text.find("]", at + 1)
@@ -550,7 +590,7 @@ def _iter_sql_tokens(
                 yield tok
                 at = close + 1
                 continue
-            if d in ("bigquery", "duckdb"):
+            if d in ("bigquery", "duckdb", "postgres", "snowflake", "databricks"):
                 tok = SqlToken("PUNCT", "[", "[", at, at + 1)
                 last_non_comment = tok
                 yield tok
@@ -868,8 +908,10 @@ def _check_statement_slice(
     end: int,
     *,
     allowed_heads: frozenset[str] = _ALLOWED_READ_HEADS,
+    dialect: str | None = None,
 ) -> str | None:
     """Validate structural read-only semantics on `tokens[start:end]`."""
+    d = (dialect or "").lower()
     # Skip leading '(' wrappers like `(SELECT 1) UNION (SELECT 2)`
     head_idx = start
     while head_idx < end and tokens[head_idx].kind == "PUNCT" and tokens[head_idx].value == "(":
@@ -886,14 +928,26 @@ def _check_statement_slice(
     if head_upper == "WITH":
         return _check_with_clause(tokens, head_idx, end)
 
-    if head_upper in ("DESCRIBE", "DESC", "SHOW", "SUMMARIZE"):
+    if head_upper == "SHOW":
+        # In PostgreSQL, SHOW always reads server configuration GUCs (data_directory,
+        # config_file, hba_file, etc.) rather than listing tables; block unconditionally.
+        if d == "postgres":
+            return "rejected: blocked engine introspection command (SHOW)"
+        sub = head_idx + 1
+        if sub >= end or tokens[sub].kind != "WORD":
+            return "rejected: blocked engine introspection command (SHOW)"
+        sub_upper = tokens[sub].value.upper()
+        if sub_upper == "FULL" and sub + 1 < end and tokens[sub + 1].kind == "WORD":
+            sub += 1
+            sub_upper = tokens[sub].value.upper()
+        if sub_upper not in _ALLOWED_SHOW_TARGETS:
+            return f"rejected: blocked engine introspection command (SHOW {sub_upper})"
+    elif head_upper in ("DESCRIBE", "DESC", "SUMMARIZE"):
         sub = head_idx + 1
         while sub < end and tokens[sub].kind == "PUNCT" and tokens[sub].value == "(":
             sub += 1
         if sub < end and tokens[sub].kind == "WORD":
             sub_upper = tokens[sub].value.upper()
-            if head_upper == "SHOW" and sub_upper == "ALL":
-                return "rejected: blocked engine introspection command (SHOW ALL)"
             if sub_upper in _FORBIDDEN_COMMAND_KEYWORDS:
                 return NOT_READ_ONLY
             if sub_upper == "WITH":
@@ -938,7 +992,14 @@ def _check_statement_slice(
                 j += 2
             while j < end and tokens[j].kind == "PUNCT" and tokens[j].value == "(":
                 j += 1
-            if j < end and tokens[j].kind == "WORD" and tokens[j].value.upper() in _FORBIDDEN_COMMAND_KEYWORDS:
+            if j >= end or tokens[j].kind != "WORD":
+                return NOT_READ_ONLY
+            rhs_upper = tokens[j].value.upper()
+            if rhs_upper == "WITH":
+                err = _check_with_clause(tokens, j, end)
+                if err:
+                    return err
+            elif rhs_upper not in _ALLOWED_SUBQUERY_HEADS:
                 return NOT_READ_ONLY
         elif tok.kind == "WORD" and tok.value.upper() == "INTO":
             # Block `SELECT ... INTO tbl`, while allowing DuckDB/SQL `UNPIVOT ... INTO NAME ...`
@@ -1095,6 +1156,13 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
                 or fn_lower.endswith("_attach")
                 or fn_lower.startswith("http_")
                 or fn_lower.startswith("lo_")
+                or fn_lower.startswith("dblink")
+                or fn_lower.startswith("pg_ls_")
+                or fn_lower.startswith("pg_advisory_")
+                or fn_lower.startswith("pg_try_advisory_")
+                or fn_lower.startswith("pg_stat_reset")
+                or fn_lower.startswith("pg_backup_")
+                or fn_lower.startswith("pg_logical_")
                 or "_to_xml" in fn_lower
                 or (fn_lower.startswith("pg_") and "replication" in fn_lower)
             ):
@@ -1112,15 +1180,17 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
             continue
 
         # Bare table-valued pragma_* and duckdb_* catalog tables without parentheses
-        # (e.g. SELECT * FROM duckdb_tables, SELECT * FROM main.duckdb_columns,
-        # SELECT * FROM emp, duckdb_views, SELECT * FROM pragma_database_list),
-        # Snowflake `@stage` file queries, and Databricks `<fmt>.\`/path\`` refs
-        # (including after LATERAL).
+        # (e.g. SELECT * FROM duckdb_tables, TABLE duckdb_secrets, SUMMARIZE duckdb_secrets,
+        # DESCRIBE pg_authid, SELECT * FROM emp, duckdb_views), Snowflake `@stage` file
+        # queries, DuckDB string-literal replacement scans (`FROM '/etc/passwd'`), and
+        # Databricks `<fmt>.\`/path\`` refs (including after LATERAL).
         check_table_pos = False
         if tok.kind == "WORD":
             upper = tok.value.upper()
             if upper in ("FROM", "JOIN"):
                 in_from_depths.add(depth)
+                check_table_pos = True
+            elif upper in ("TABLE", "DESCRIBE", "DESC", "SUMMARIZE", "PIVOT", "UNPIVOT"):
                 check_table_pos = True
             elif upper in _FROM_CLAUSE_TERMINATORS:
                 in_from_depths.discard(depth)
@@ -1140,6 +1210,12 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
             if ref_idx >= n:
                 continue
             next_tok = tokens[ref_idx]
+            # DuckDB string-literal file replacement scan (e.g. FROM '/etc/passwd', SUMMARIZE 'a.csv')
+            if next_tok.kind == "STRING":
+                return (
+                    "rejected: reads the filesystem, not the database "
+                    "(string-literal table scan)"
+                )
             # Snowflake stage file reads: FROM @my_stage/file.csv, FROM @~, FROM @%tbl
             if next_tok.kind == "PUNCT" and next_tok.value == "@":
                 return "rejected: reads a stage file directly (@stage)"
@@ -1176,12 +1252,12 @@ def _check_blocked_function_calls(tokens: list[SqlToken], dialect: str | None) -
 def read_only_violation(sql: str, dialect: str | None = None) -> str | None:
     """Why `sql` must not run, or None when it is one safe read-only statement.
 
-    Lexes with a dialect-aware state machine (SQLite, DuckDB, BigQuery), rejects
-    unterminated constructs and multi-statement semicolons, enforces read-only
-    statement and CTE/sub-statement command heads structurally (so columns or
-    aliases named `update`, `create`, or `replace` remain valid), and blocks
-    normalized remote/external calls and local filesystem/network/metadata
-    functions.
+    Lexes with a dialect-aware state machine (SQLite, DuckDB, BigQuery, Postgres,
+    Snowflake, Databricks), rejects unterminated constructs and multi-statement
+    semicolons, enforces read-only statement and CTE/sub-statement command heads
+    structurally (so columns or aliases named `update`, `create`, or `replace`
+    remain valid), and blocks normalized remote/external calls and local
+    filesystem/network/metadata functions.
     """
     tokens = tokenize_sql(sql, dialect=dialect, include_comments=False)
     if not tokens:
@@ -1193,7 +1269,7 @@ def read_only_violation(sql: str, dialect: str | None = None) -> str | None:
     if any(tok.kind == "SEMI" for tok in tokens):
         return NOT_READ_ONLY
 
-    struct_err = _check_statement_slice(tokens, 0, len(tokens))
+    struct_err = _check_statement_slice(tokens, 0, len(tokens), dialect=dialect)
     if struct_err:
         return struct_err
 
@@ -1437,13 +1513,23 @@ class SQLiteExecutor:
             con = sqlite3.connect(":memory:")
         elif self.enforce_read_only:
             resolved = pathlib.Path(self.database).resolve()
-            uri = f"file:{urllib.parse.quote(str(resolved), safe='/')}?mode=ro"
+            uri = resolved.as_uri() + "?mode=ro"
             con = sqlite3.connect(uri, uri=True)
         else:
             con = sqlite3.connect(self.database)
         if self.enforce_read_only:
             try:
                 con.execute("PRAGMA query_only = ON")
+                if (
+                    self.max_result_bytes is not None
+                    and hasattr(con, "setlimit")
+                    and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH")
+                ):
+                    # Cap single-value allocation in C before Python materializes it,
+                    # allowing headroom for intermediate query strings while blocking
+                    # multi-hundred-megabyte ZEROBLOB / REPLACE memory bombs.
+                    c_limit = min(max(self.max_result_bytes * 4, 1_048_576), 1_000_000_000)
+                    con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, c_limit)
                 con.set_authorizer(_make_sqlite_authorizer())
             except Exception as exc:
                 try:
@@ -1508,6 +1594,13 @@ class SQLiteExecutor:
                 return ExecResult(
                     error=f"timeout: exceeded {self.timeout_seconds:g}s"
                 )
+            if (
+                self.max_result_bytes is not None
+                and "string or blob too big" in str(e).lower()
+            ):
+                return ExecResult(
+                    error=f"rejected: result exceeded {self.max_result_bytes:,} byte ceiling"
+                )
             # Wrap the driver error as a string so callers stay backend-agnostic
             # and a bad gold/pred query becomes EXEC_FAIL, never a crash.
             return ExecResult(error=f"{type(e).__name__}: {e}")
@@ -1523,7 +1616,7 @@ class SQLiteExecutor:
 # verification, and refcount updates to avoid racing on disabled_filesystems
 # and lock_configuration.
 _DUCKDB_SANDBOXED_LOCK = threading.RLock()
-_DUCKDB_SANDBOXED_FILES: dict[tuple[str, str], int] = {}
+_DUCKDB_SANDBOXED_FILES: dict[tuple[str, ...], int] = {}
 
 
 class _DuckDBPathLockEntry:
@@ -1591,19 +1684,23 @@ class DuckDBExecutor:
         timeout_seconds: float | None = DEFAULT_TIMEOUT_SECONDS,
         memory_limit: str = "2GB",
         max_result_bytes: int | None = DEFAULT_MAX_RESULT_BYTES,
+        threads: int | None = None,
     ):
         if max_result_bytes is not None and max_result_bytes <= 0:
             raise ValueError("max_result_bytes must be positive")
+        if threads is not None and (isinstance(threads, bool) or not isinstance(threads, int) or threads <= 0):
+            raise ValueError("threads must be a positive integer")
         self.database = database
         self.row_cap = row_cap
         self.enforce_read_only = enforce_read_only
         self.timeout_seconds = timeout_seconds
         self.memory_limit = memory_limit
         self.max_result_bytes = max_result_bytes
+        self.threads = threads
         self._lock = threading.Lock()
         self._local = threading.local()
         self._base_con: Any = None
-        self._sandbox_key: tuple[str, str] | None = None
+        self._sandbox_key: tuple[str, ...] | None = None
         self._thread_conns: set[Any] = set()
 
     def __enter__(self) -> "DuckDBExecutor":
@@ -1657,10 +1754,13 @@ class DuckDBExecutor:
         else:
             _close_handles()
 
-    def _sandbox_file_key(self) -> tuple[str, str] | None:
+    def _sandbox_file_key(self) -> tuple[str, ...] | None:
         if not self.enforce_read_only or str(self.database) == ":memory:":
             return None
-        return (str(pathlib.Path(self.database).resolve()), self.memory_limit)
+        resolved = str(pathlib.Path(self.database).resolve())
+        if self.threads is not None:
+            return (resolved, self.memory_limit, str(self.threads))
+        return (resolved, self.memory_limit)
 
     @staticmethod
     def _verify_sandbox_state(con: Any, *, require_read_only: bool) -> bool:
@@ -1720,7 +1820,7 @@ class DuckDBExecutor:
 
     @staticmethod
     def _verify_existing_sandbox(
-        con: Any, exc: Exception, key: tuple[str, str] | None
+        con: Any, exc: Exception, key: tuple[str, ...] | None
     ) -> bool:
         """Return True only when this process already locked this exact file DB."""
         if key is None:
@@ -1736,7 +1836,7 @@ class DuckDBExecutor:
                 return False
         return DuckDBExecutor._verify_sandbox_state(con, require_read_only=True)
 
-    def _open_raw_connection(self) -> tuple[Any, tuple[str, str] | None]:
+    def _open_raw_connection(self) -> tuple[Any, tuple[str, ...] | None]:
         try:
             import duckdb
         except ImportError as missing:  # pragma: no cover - import guard
@@ -1771,6 +1871,8 @@ class DuckDBExecutor:
                     "allow_community_extensions": "false",
                     "memory_limit": mem_limit,
                 }
+                if self.threads is not None:
+                    config["threads"] = str(self.threads)
                 con = duckdb.connect(db_str, read_only=False, config=config)
                 sandbox_stmts = (
                     "SET disabled_filesystems = 'LocalFileSystem'",
@@ -1793,15 +1895,20 @@ class DuckDBExecutor:
                 return con, None
 
             assert key is not None
-            sandbox_stmts = (
-                f"SET memory_limit = '{mem_limit}'",
-                "SET autoinstall_known_extensions = false",
-                "SET autoload_known_extensions = false",
-                "SET allow_community_extensions = false",
-                "SET enable_external_access = false",
-                "SET disabled_filesystems = 'LocalFileSystem'",
-                "SET lock_configuration = true",
+            sandbox_stmts_list = [f"SET memory_limit = '{mem_limit}'"]
+            if self.threads is not None:
+                sandbox_stmts_list.append(f"SET threads = {self.threads}")
+            sandbox_stmts_list.extend(
+                [
+                    "SET autoinstall_known_extensions = false",
+                    "SET autoload_known_extensions = false",
+                    "SET allow_community_extensions = false",
+                    "SET enable_external_access = false",
+                    "SET disabled_filesystems = 'LocalFileSystem'",
+                    "SET lock_configuration = true",
+                ]
             )
+            sandbox_stmts = tuple(sandbox_stmts_list)
             with _duckdb_path_guard(key[0]):
                 with _DUCKDB_SANDBOXED_LOCK:
                     already_registered = _DUCKDB_SANDBOXED_FILES.get(key, 0) > 0
@@ -1939,6 +2046,30 @@ class DuckDBExecutor:
             or "closed" in msg
         )
 
+    def introspect_foreign_keys(self) -> list[dict[str, Any]]:
+        """Internal read-only helper for schema/xray foreign-key discovery.
+
+        Runs a fixed, unparameterized catalog query directly on the locked
+        sandboxed connection without exposing `duckdb_constraints()` to
+        untrusted user or model SQL.
+        """
+        try:
+            connection = self._get_thread_connection()
+            cur = connection.execute(
+                "SELECT table_name, constraint_text FROM duckdb_constraints() "
+                "WHERE constraint_type = 'FOREIGN KEY'"
+            )
+            columns = tuple(column[0] for column in (cur.description or ()))
+            bounded = _collect_bounded_positional_rows(
+                columns,
+                _iter_cursor_tuples(cur),
+                self.row_cap,
+                self.max_result_bytes,
+            )
+            return list(bounded.rows) if bounded.ok else []
+        except Exception:  # noqa: BLE001 - best-effort introspection
+            return []
+
     def check(self, sql: str) -> str | None:
         """The error a run would raise, from the planner alone, or None.
 
@@ -1953,12 +2084,43 @@ class DuckDBExecutor:
             connection = self._get_thread_connection()
         except Exception as error:  # noqa: BLE001 - fail closed
             return f"{type(error).__name__}: {error}"
+        cancel_lock = threading.Lock()
+        finished = False
+        timed_out = False
+        watchdog = None
+        if self.timeout_seconds is not None:
+            def interrupt():
+                nonlocal timed_out
+                with cancel_lock:
+                    if finished:
+                        return
+                    timed_out = True
+                    try:
+                        connection.interrupt()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            watchdog = threading.Timer(self.timeout_seconds, interrupt)
+            watchdog.start()
         try:
             connection.execute(f"EXPLAIN {sql}")
         except Exception as error:  # noqa: BLE001 - any driver error is the answer
-            if self._should_evict_on_error(error):
+            with cancel_lock:
+                was_timed_out = timed_out
+                finished = True
+            if was_timed_out or self._should_evict_on_error(error):
                 self._evict_thread_connection(connection)
+            if was_timed_out:
+                return f"timeout: exceeded {self.timeout_seconds:g}s"
             return f"{type(error).__name__}: {error}"
+        finally:
+            with cancel_lock:
+                finished = True
+                evict_after = timed_out
+            if watchdog is not None:
+                watchdog.cancel()
+            if evict_after:
+                self._evict_thread_connection(connection)
         return None
 
     def execute(self, sql: str) -> ExecResult:
@@ -2199,6 +2361,46 @@ def _load_bigquery():
     return bigquery
 
 
+_MAX_DRY_RUN_CACHE = 4096
+_TRANSIENT_BQ_ERROR_RE = re.compile(
+    r"\b(?:429|500|503)\b|rateLimitExceeded|backendError|internalError|"
+    r"ServiceUnavailable|TooManyRequests|temporarily unavailable",
+    re.IGNORECASE,
+)
+
+
+def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable `fn` accepts keyword argument `kwarg` or `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _redact_uri_for_error(uri: str) -> str:
+    """Strip credentials and query secrets from a URI before raising ValueError."""
+    raw = str(uri or "")
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        if not parsed.scheme:
+            return "<redacted-uri>"
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        netloc = f"{host}{port}" if host else ""
+        return urllib.parse.urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
+    except Exception:  # noqa: BLE001
+        return "<redacted-uri>"
+
+
 class BigQueryExecutor:
     """Executor over BigQuery — optional, behind the [bigquery] extra.
 
@@ -2277,9 +2479,33 @@ class BigQueryExecutor:
                       "ceiling_kills": 0, "elapsed_seconds": 0.0}
         self._lock = threading.Lock()
         self._local = threading.local()
+        self._clients: list[Any] = []
         # sql text -> bytes scanned, or the exception the dry-run raised
         self._dry_runs: dict[str, int | Exception] = {}
         self._first_call: float | None = None
+
+    def __enter__(self) -> "BigQueryExecutor":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close all per-thread BigQuery clients created by this executor."""
+        with self._lock:
+            clients = list(self._clients)
+            self._clients.clear()
+        try:
+            self._local.client = None
+        except Exception:  # noqa: BLE001
+            pass
+        for client in clients:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _client(self):
         """One client per thread, made on first use. On a corporate mTLS
@@ -2297,22 +2523,45 @@ class BigQueryExecutor:
             client = self._bq.Client(project=self.project, location=self.location,
                                      client_info=identity.client_info())
             self._local.client = client
+            with self._lock:
+                self._clients.append(client)
         return client
 
+    @staticmethod
+    def _is_transient_error(exc: Exception) -> bool:
+        code = getattr(exc, "code", None)
+        if code in (429, 500, 503):
+            return True
+        msg = str(exc)
+        if credential_refused(msg) or platform_refused(msg):
+            return False
+        return _TRANSIENT_BQ_ERROR_RE.search(msg) is not None
+
+    def _invoke_query(self, client: Any, sql: str, config: Any):
+        kwargs: dict[str, Any] = {"job_config": config, "location": self.location}
+        if self.timeout_seconds is not None and _fn_accepts_kwarg(client.query, "timeout"):
+            kwargs["timeout"] = self.timeout_seconds
+        return client.query(sql, **kwargs)
+
     def _query(self, sql: str, config):
-        """Start a job. When the thread's client raises the mTLS "already
-        been used" error, drop it and retry once with a fresh client: the
-        pooled connection was closed under it (idle timeout, proxy reset)
-        and a new SSL context is the only way to open another."""
+        """Start a job with mTLS reset and bounded retry on transient 429/500/503."""
         started = time.monotonic()
+        max_attempts = 3
         try:
-            try:
-                return self._client().query(sql, job_config=config, location=self.location)
-            except Exception as e:  # noqa: BLE001 - the message is the signal
-                if "already been used to create a Connection" not in str(e):
+            for attempt in range(max_attempts):
+                try:
+                    return self._invoke_query(self._client(), sql, config)
+                except Exception as e:  # noqa: BLE001 - the message is the signal
+                    if "already been used to create a Connection" in str(e):
+                        self._local.client = None
+                        if attempt + 1 < max_attempts:
+                            continue
+                        return self._invoke_query(self._client(), sql, config)
+                    if attempt + 1 < max_attempts and self._is_transient_error(e):
+                        delay = 0.25 * (2 ** attempt) + random.uniform(0.0, 0.1)
+                        time.sleep(delay)
+                        continue
                     raise
-                self._local.client = None
-                return self._client().query(sql, job_config=config, location=self.location)
         finally:
             self._note_time(started)
 
@@ -2363,6 +2612,9 @@ class BigQueryExecutor:
             except Exception as e:  # noqa: BLE001 - it will fail the same way when run
                 known = e
             with self._lock:
+                if len(self._dry_runs) >= _MAX_DRY_RUN_CACHE and sql not in self._dry_runs:
+                    oldest = next(iter(self._dry_runs))
+                    self._dry_runs.pop(oldest, None)
                 self._dry_runs[sql] = known
         if isinstance(known, Exception):
             raise known
@@ -2635,12 +2887,14 @@ class PostgresExecutor:
 
     Enforces three layers of protection on untrusted model SQL:
     1. Structural SQL read-only lexer (`read_only_violation(..., dialect="postgres")`),
-       blocking writes, DDL/DCL, multi-statements, and pg_read_file/dblink/admin calls.
-    2. Engine-level read-only session lockdown (`SET SESSION CHARACTERISTICS AS
-       TRANSACTION READ ONLY`) plus `SET statement_timeout = <ms>` on every connection.
-    3. Explicit caller-identity / RLS role via `SET ROLE "<role>"` when `--db-role`
-       or URI `?role=...` is supplied, so row-level security policies run under the
-       intended business role rather than a superuser.
+       blocking writes, DDL/DCL, multi-statements, SHOW GUCs, and pg_read_file/dblink/admin calls.
+    2. Engine-level read-only session and transaction lockdown (`SET SESSION
+       CHARACTERISTICS AS TRANSACTION READ ONLY`, explicit `BEGIN TRANSACTION
+       READ ONLY`, `SET LOCAL statement_timeout`, and server-side named cursor
+       streaming on real psycopg connections so large queries do not exhaust RAM).
+    3. Explicit caller-identity / RLS role via `SET ROLE "<role>"` (plus `SET LOCAL
+       ROLE` inside the read-only transaction for PgBouncer compatibility) when
+       `--db-role` or URI `?role=...` is supplied.
     """
 
     kind = "postgres"
@@ -2689,7 +2943,14 @@ class PostgresExecutor:
     def _open_connection(self):
         if self._connect_fn is not None:
             return self._connect_fn(self.dsn)
-        return self._driver.connect(self.dsn, options="-c default_transaction_read_only=on")
+        # Avoid passing startup `options="-c ..."` because PgBouncer rejects
+        # unwhitelisted startup parameters and it clobbers caller-supplied DSN
+        # options. Read-only mode is enforced immediately on the connection and
+        # inside every explicit READ ONLY transaction.
+        connect_kwargs: dict[str, Any] = {}
+        if "connect_timeout=" not in self.dsn and self.timeout_seconds is not None:
+            connect_kwargs["connect_timeout"] = max(5, min(30, int(self.timeout_seconds)))
+        return self._driver.connect(self.dsn, **connect_kwargs)
 
     def _configure_session(self, conn: Any) -> None:
         # Enforce connection-level read-only BEFORE opening any transaction so
@@ -2720,6 +2981,61 @@ class PostgresExecutor:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _begin_read_only_tx(self, conn: Any) -> bool:
+        """Start an explicit READ ONLY transaction on real psycopg connections."""
+        if not (hasattr(conn, "rollback") and hasattr(conn, "autocommit")):
+            return False
+        conn.autocommit = False
+        tx_cur = conn.cursor()
+        try:
+            tx_cur.execute("BEGIN TRANSACTION READ ONLY")
+            if self.timeout_seconds is not None and self.timeout_seconds > 0:
+                ms = max(1, int(self.timeout_seconds * 1000))
+                tx_cur.execute(f"SET LOCAL statement_timeout = {ms}")
+            if self.db_role:
+                quoted = '"' + self.db_role.replace('"', '""') + '"'
+                tx_cur.execute(f"SET LOCAL ROLE {quoted}")
+        finally:
+            try:
+                tx_cur.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def check(self, sql: str) -> str | None:
+        """Validate `sql` using PostgreSQL EXPLAIN without executing it."""
+        reason = read_only_violation(sql, dialect="postgres")
+        if reason:
+            return reason
+        conn = None
+        cur = None
+        in_tx = False
+        try:
+            conn = self._open_connection()
+            self._configure_session(conn)
+            in_tx = self._begin_read_only_tx(conn)
+            cur = conn.cursor()
+            cur.execute(f"EXPLAIN (FORMAT TEXT) {sql}")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return f"{type(exc).__name__}: {exc}"
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if in_tx and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     def execute(self, sql: str) -> ExecResult:
         reason = read_only_violation(sql, dialect="postgres")
         if reason:
@@ -2727,10 +3043,25 @@ class PostgresExecutor:
         started = time.monotonic()
         conn = None
         cur = None
+        in_tx = False
         try:
             conn = self._open_connection()
             self._configure_session(conn)
-            cur = conn.cursor()
+            in_tx = self._begin_read_only_tx(conn)
+            # Use a server-side named cursor inside the read-only transaction when
+            # supported so large tables stream incrementally instead of buffering
+            # the entire result set into client RAM.
+            use_named = (
+                in_tx
+                and self.row_cap is not None
+                and _fn_accepts_kwarg(conn.cursor, "name")
+            )
+            if use_named:
+                cur = conn.cursor(name=f"cl_{uuid.uuid4().hex[:12]}")
+                if hasattr(cur, "itersize"):
+                    cur.itersize = min(512, max(1, self.row_cap + 1))
+            else:
+                cur = conn.cursor()
             cur.execute(sql)
             columns = tuple(col[0] for col in (cur.description or ()))
             bounded = _collect_bounded_positional_rows(
@@ -2748,12 +3079,21 @@ class PostgresExecutor:
                 return ExecResult(error=f"timeout: exceeded {bound}")
             return ExecResult(error=f"{type(exc).__name__}: {exc}")
         finally:
-            for obj in (cur, conn):
-                if obj is not None:
-                    try:
-                        obj.close()
-                    except Exception:  # noqa: BLE001
-                        pass
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if in_tx and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
             with self._lock:
                 self.usage["elapsed_seconds"] = round(
                     self.usage["elapsed_seconds"] + (time.monotonic() - started), 3
@@ -2776,10 +3116,10 @@ def parse_snowflake_uri(uri: str) -> dict[str, Any]:
     """Parse `snowflake://[user[:pass]@]account[/database[/schema]][?warehouse=...&role=...]`."""
     parsed = urllib.parse.urlparse(uri)
     if parsed.scheme.lower() != "snowflake":
-        raise ValueError(f"expected snowflake:// URI, got {uri!r}")
+        raise ValueError(f"expected snowflake:// URI, got {_redact_uri_for_error(uri)!r}")
     account = (parsed.hostname or "").strip()
     if not account:
-        raise ValueError(f"bad Snowflake URI {uri!r}: missing account host")
+        raise ValueError(f"bad Snowflake URI {_redact_uri_for_error(uri)!r}: missing account host")
     parts = [urllib.parse.unquote(p) for p in parsed.path.strip("/").split("/") if p]
     query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
     params: dict[str, Any] = {"account": account}
@@ -2791,7 +3131,7 @@ def parse_snowflake_uri(uri: str) -> dict[str, Any]:
         params["database"] = parts[0]
     if len(parts) >= 2:
         params["schema"] = parts[1]
-    for key in ("warehouse", "role", "authenticator"):
+    for key in ("warehouse", "role", "authenticator", "private_key_file", "token"):
         if key in query and query[key]:
             params[key] = query[key][0]
     return params
@@ -2801,9 +3141,10 @@ class SnowflakeExecutor:
     """Fail-closed read-only executor over Snowflake (behind `[snowflake]`).
 
     Enforces structural read-only SQL checks (including blocking `SYSTEM$*`,
-    `SNOWFLAKE.CORTEX.*`, `PUT`/`REMOVE`, and multi-statement queries), session
-    statement timeout, explicit RLS/masking role (`role=` URI param or `--db-role`),
-    row caps, and byte limits.
+    `SNOWFLAKE.CORTEX.*`, `PUT`/`REMOVE`, `@stage` reads, and multi-statement
+    queries), `num_statements=1` driver-level multi-statement rejection, session
+    statement timeout, explicit RLS/masking role (`role=` URI param, `SNOWFLAKE_ROLE`,
+    or `--db-role`), key-pair/OAuth/password auth, row caps, and byte limits.
     """
 
     kind = "snowflake"
@@ -2823,7 +3164,8 @@ class SnowflakeExecutor:
             raise ValueError("max_result_bytes must be positive")
         self.uri = uri
         self.params = parse_snowflake_uri(uri)
-        raw_role = db_role if db_role is not None else self.params.get("role")
+        env_role = os.environ.get("SNOWFLAKE_ROLE")
+        raw_role = db_role if db_role is not None else (self.params.get("role") or env_role)
         if raw_role:
             self.db_role: str | None = _validate_sql_role(raw_role)
             self.params["role"] = self.db_role
@@ -2847,16 +3189,61 @@ class SnowflakeExecutor:
         }
 
     def _open_connection(self):
-        import os
-
         kwargs = dict(self.params)
         if "user" not in kwargs and os.environ.get("SNOWFLAKE_USER"):
             kwargs["user"] = os.environ["SNOWFLAKE_USER"]
         if "password" not in kwargs and os.environ.get("SNOWFLAKE_PASSWORD"):
             kwargs["password"] = os.environ["SNOWFLAKE_PASSWORD"]
+        if "warehouse" not in kwargs and os.environ.get("SNOWFLAKE_WAREHOUSE"):
+            kwargs["warehouse"] = os.environ["SNOWFLAKE_WAREHOUSE"]
+        if "authenticator" not in kwargs and os.environ.get("SNOWFLAKE_AUTHENTICATOR"):
+            kwargs["authenticator"] = os.environ["SNOWFLAKE_AUTHENTICATOR"]
+        if "token" not in kwargs and os.environ.get("SNOWFLAKE_TOKEN"):
+            kwargs["token"] = os.environ["SNOWFLAKE_TOKEN"]
+        if "private_key_file" not in kwargs and os.environ.get("SNOWFLAKE_PRIVATE_KEY_PATH"):
+            kwargs["private_key_file"] = os.environ["SNOWFLAKE_PRIVATE_KEY_PATH"]
+        if (
+            "private_key_file" in kwargs
+            and "private_key_file_pwd" not in kwargs
+            and os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE")
+        ):
+            kwargs["private_key_file_pwd"] = os.environ["SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"]
         if self._connect_fn is not None:
             return self._connect_fn(**kwargs)
+        kwargs.setdefault("application", "contextlift")
+        if self.timeout_seconds is not None and self.timeout_seconds > 0:
+            secs = max(5, int(self.timeout_seconds))
+            kwargs.setdefault("login_timeout", min(60, secs))
+            kwargs.setdefault("network_timeout", secs)
         return self._driver.connect(**kwargs)
+
+    def _execute_single(self, cur: Any, sql: str) -> None:
+        if self._connect_fn is None or _fn_accepts_kwarg(cur.execute, "num_statements"):
+            cur.execute(sql, num_statements=1)
+        else:
+            cur.execute(sql)
+
+    def check(self, sql: str) -> str | None:
+        """Validate `sql` using Snowflake EXPLAIN without executing it."""
+        reason = read_only_violation(sql, dialect="snowflake")
+        if reason:
+            return reason
+        conn = None
+        cur = None
+        try:
+            conn = self._open_connection()
+            cur = conn.cursor()
+            self._execute_single(cur, f"EXPLAIN USING TEXT {sql}")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return f"{type(exc).__name__}: {exc}"
+        finally:
+            for obj in (cur, conn):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def execute(self, sql: str) -> ExecResult:
         reason = read_only_violation(sql, dialect="snowflake")
@@ -2871,7 +3258,7 @@ class SnowflakeExecutor:
             if self.timeout_seconds is not None and self.timeout_seconds > 0:
                 secs = max(1, int(self.timeout_seconds))
                 cur.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {secs}")
-            cur.execute(sql)
+            self._execute_single(cur, sql)
             columns = tuple(col[0] for col in (cur.description or ()))
             bounded = _collect_bounded_positional_rows(
                 columns,
@@ -2913,13 +3300,15 @@ def _load_databricks():
 
 
 def parse_databricks_uri(uri: str) -> dict[str, Any]:
-    """Parse `databricks://[token@]host[/http_path][?http_path=...&catalog=...&schema=...&role=...]`."""
+    """Parse `databricks://[token@]host[/http_path][?http_path=...&catalog=...&schema=...&auth_type=...]`."""
     parsed = urllib.parse.urlparse(uri)
     if parsed.scheme.lower() != "databricks":
-        raise ValueError(f"expected databricks:// URI, got {uri!r}")
+        raise ValueError(f"expected databricks:// URI, got {_redact_uri_for_error(uri)!r}")
     host = (parsed.hostname or "").strip()
     if not host:
-        raise ValueError(f"bad Databricks URI {uri!r}: missing server hostname")
+        raise ValueError(
+            f"bad Databricks URI {_redact_uri_for_error(uri)!r}: missing server hostname"
+        )
     query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
     http_path = (query.get("http_path") or [None])[0]
     if not http_path and parsed.path and parsed.path != "/":
@@ -2930,7 +3319,7 @@ def parse_databricks_uri(uri: str) -> dict[str, Any]:
     token = parsed.password or parsed.username
     if token:
         params["access_token"] = urllib.parse.unquote(token)
-    for key in ("catalog", "schema", "role"):
+    for key in ("catalog", "schema", "role", "auth_type"):
         if key in query and query[key]:
             params[key] = query[key][0]
     return params
@@ -2939,9 +3328,12 @@ def parse_databricks_uri(uri: str) -> dict[str, Any]:
 class DatabricksExecutor:
     """Fail-closed read-only executor over Databricks SQL (behind `[databricks]`).
 
-    Supports caller identity / personal access token (`DATABRICKS_TOKEN` or URI)
-    and optional `catalog`, `schema`, and `role` parameters while enforcing the
-    shared structural read-only SQL rail, row caps, and result-byte bounds.
+    Supports personal access token (`DATABRICKS_TOKEN` or URI) and OAuth
+    (`auth_type=databricks-oauth` or `DATABRICKS_CLIENT_ID`/`DATABRICKS_CLIENT_SECRET`),
+    optional `catalog` and `schema` parameters, enforced `STATEMENT_TIMEOUT` and
+    watchdog `cursor.cancel()`, shared structural read-only SQL checks, row caps,
+    and result-byte bounds. Session-level `--db-role` switching is refused; use a
+    least-privilege token or service principal instead.
     """
 
     kind = "databricks"
@@ -2986,14 +3378,50 @@ class DatabricksExecutor:
         }
 
     def _open_connection(self):
-        import os
-
         kwargs = dict(self.params)
+        if "http_path" not in kwargs and os.environ.get("DATABRICKS_HTTP_PATH"):
+            kwargs["http_path"] = os.environ["DATABRICKS_HTTP_PATH"]
         if "access_token" not in kwargs and os.environ.get("DATABRICKS_TOKEN"):
             kwargs["access_token"] = os.environ["DATABRICKS_TOKEN"]
+        if (
+            "access_token" not in kwargs
+            and "auth_type" not in kwargs
+            and os.environ.get("DATABRICKS_CLIENT_ID")
+            and os.environ.get("DATABRICKS_CLIENT_SECRET")
+        ):
+            kwargs["auth_type"] = "databricks-oauth"
+        if self.timeout_seconds is not None and self.timeout_seconds > 0:
+            secs = max(1, int(self.timeout_seconds))
+            if self._connect_fn is None:
+                kwargs.setdefault("_socket_timeout", float(self.timeout_seconds))
+                session_cfg = dict(kwargs.get("session_configuration") or {})
+                session_cfg.setdefault("STATEMENT_TIMEOUT", str(secs))
+                kwargs["session_configuration"] = session_cfg
         if self._connect_fn is not None:
             return self._connect_fn(**kwargs)
         return self._driver.connect(**kwargs)
+
+    def check(self, sql: str) -> str | None:
+        """Validate `sql` using Databricks EXPLAIN without executing it."""
+        reason = read_only_violation(sql, dialect="databricks")
+        if reason:
+            return reason
+        conn = None
+        cur = None
+        try:
+            conn = self._open_connection()
+            cur = conn.cursor()
+            cur.execute(f"EXPLAIN {sql}")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return f"{type(exc).__name__}: {exc}"
+        finally:
+            for obj in (cur, conn):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def execute(self, sql: str) -> ExecResult:
         reason = read_only_violation(sql, dialect="databricks")
@@ -3002,9 +3430,29 @@ class DatabricksExecutor:
         started = time.monotonic()
         conn = None
         cur = None
+        cancel_lock = threading.Lock()
+        finished = False
+        timed_out = False
+        watchdog = None
         try:
             conn = self._open_connection()
             cur = conn.cursor()
+            if self.timeout_seconds is not None and self.timeout_seconds > 0:
+                def _cancel_cursor():
+                    nonlocal timed_out
+                    with cancel_lock:
+                        if finished:
+                            return
+                        timed_out = True
+                        cancel_fn = getattr(cur, "cancel", None)
+                        if callable(cancel_fn):
+                            try:
+                                cancel_fn()
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                watchdog = threading.Timer(self.timeout_seconds, _cancel_cursor)
+                watchdog.start()
             cur.execute(sql)
             columns = tuple(col[0] for col in (cur.description or ()))
             bounded = _collect_bounded_positional_rows(
@@ -3016,12 +3464,19 @@ class DatabricksExecutor:
             bytes_billed, cost_usd = _cursor_bytes_metadata(cur)
             result = _with_usage_metadata(bounded, bytes_billed, cost_usd)
         except Exception as exc:  # noqa: BLE001
+            with cancel_lock:
+                was_timed_out = timed_out
+                finished = True
             msg = str(exc)
-            if "timeout" in msg.lower() or isinstance(exc, TimeoutError):
+            if was_timed_out or "timeout" in msg.lower() or "canceled" in msg.lower() or isinstance(exc, TimeoutError):
                 bound = f"{self.timeout_seconds:g}s" if self.timeout_seconds is not None else "limit"
                 return ExecResult(error=f"timeout: exceeded {bound}")
             return ExecResult(error=f"{type(exc).__name__}: {exc}")
         finally:
+            with cancel_lock:
+                finished = True
+            if watchdog is not None:
+                watchdog.cancel()
             for obj in (cur, conn):
                 if obj is not None:
                     try:

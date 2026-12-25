@@ -30,7 +30,6 @@ TWO LAYERS, because either alone is not enough:
 """
 from __future__ import annotations
 
-import pathlib
 
 import pytest
 

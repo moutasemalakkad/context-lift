@@ -37,7 +37,14 @@ TWO CONFOUNDS, PRINTED RATHER THAN HIDDEN.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+
+from .backends import refuse_forbidden_project
+from .backends_db import quote_bq_ident
+
+_BQ_PROJECT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_BQ_REGION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # BigQuery on-demand, checked 2026-09-03. One number, one place: a price
 # copied into a script and a report is a price that disagrees with itself the
@@ -181,27 +188,57 @@ def ledger_bytes(project: str, job_ids: list[str], days: int = 180,
     """
     if not job_ids:
         return {}
+    refuse_forbidden_project(project, "BigQuery job ledger")
+    clean_project = str(project or "").strip()
+    clean_region = str(region or "").strip()
+    if not _BQ_PROJECT_RE.match(clean_project):
+        raise ValueError(f"invalid BigQuery project identifier: {project!r}")
+    if not _BQ_REGION_RE.match(clean_region):
+        raise ValueError(f"invalid BigQuery region identifier: {region!r}")
+    clean_days = max(1, int(days))
+    unique_jobs = sorted({str(job).strip() for job in job_ids if str(job or "").strip()})
+    if not unique_jobs:
+        return {}
     try:
         from google.cloud import bigquery
     except ImportError:
         return {}
-    quoted = ", ".join(f"'{job}'" for job in sorted(set(job_ids)))
-    sql = (f"SELECT job_id, total_bytes_billed\n"
-           f"FROM `{project}.{region}`.INFORMATION_SCHEMA.JOBS_BY_PROJECT\n"
-           f"WHERE creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), "
-           f"INTERVAL {int(days)} DAY)\n"
-           f"  AND job_id IN ({quoted})")
+    source_view = f"{quote_bq_ident(clean_project)}.{quote_bq_ident(clean_region)}.INFORMATION_SCHEMA.JOBS_BY_PROJECT"
+    sql = (
+        "SELECT job_id, total_bytes_billed\n"
+        f"FROM {source_view}\n"
+        f"WHERE creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {clean_days} DAY)\n"
+        "  AND job_id IN UNNEST(@job_ids)"
+    )
     # With the framework's identity, like every other Google client here:
     # a read that carries no user agent is usage nobody can attribute back,
     # and a test in this repository fails on one that does not.
     from . import identity
+    client = None
     try:
-        client = bigquery.Client(project=project,
-                                 client_info=identity.client_info())
-        rows = client.query(sql).result()
+        client = bigquery.Client(
+            project=clean_project,
+            client_info=identity.client_info(),
+        )
+        job_config = bigquery.QueryJobConfig(
+            query_parameters=[
+                bigquery.ArrayQueryParameter("job_ids", "STRING", unique_jobs),
+            ],
+            labels=identity.job_labels(),
+            job_timeout_ms=60_000,
+        )
+        rows = client.query(sql, job_config=job_config).result(timeout=60.0)
+        return {row.job_id: int(row.total_bytes_billed or 0) for row in rows}
     except Exception:  # noqa: BLE001 - reported as "not recovered", never raised
         return {}
-    return {row.job_id: int(row.total_bytes_billed or 0) for row in rows}
+    finally:
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def reconciles(printed_usd: float, ledger_usd: float,
