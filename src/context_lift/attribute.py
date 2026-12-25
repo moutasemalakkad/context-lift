@@ -569,12 +569,33 @@ def _split_table_ref(raw: str) -> list[str]:
     return [_strip_quotes(p) for p in cleaned.split(".") if _strip_quotes(p)]
 
 
+_SQL_STRING_OR_COMMENT = re.compile(
+    r"'(?:[^']|'')*'|\"[^\"]*\"|--[^\n]*|/\*[\s\S]*?\*/|\#[^\n]*"
+)
+
+
+def _strip_sql_comments_preserving_strings(sql: str) -> str:
+    """Strip SQL comments outside quoted string literals so `--`, `/*`, or `#`
+    inside a string literal (e.g. `'Order #123'` or `'A--B'`) is never cut."""
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith(("'", '"')):
+            return tok
+        return " "
+    return _SQL_STRING_OR_COMMENT.sub(_repl, sql or "")
+
+
 def _mask_comments_and_strings(sql: str) -> str:
-    """Replace SQL comments and single-quoted literals with spaces, preserving
-    structure for table/alias/column parsing."""
-    out = _SQL_COMMENTS.sub(" ", sql or "")
-    out = _SQL_SINGLE_STRINGS.sub(" '' ", out)
-    return out
+    """Replace SQL comments and single-quoted literals with spaces/empty string
+    in a single lexical pass, preserving structure for table/alias/column parsing."""
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith("'"):
+            return " '' "
+        if tok.startswith('"'):
+            return tok
+        return " "
+    return _SQL_STRING_OR_COMMENT.sub(_repl, sql or "")
 
 
 def sql_tokens(sql: str) -> set[str]:
@@ -586,7 +607,7 @@ def sql_literals(sql: str) -> set[str]:
     """String literals in one SQL string, as written: a case change
     ('Under Construction' -> 'under construction') is the change that
     breaks a query, so it must not be normalized away here."""
-    cleaned = _SQL_COMMENTS.sub(" ", sql or "")
+    cleaned = _strip_sql_comments_preserving_strings(sql)
     return {(a.replace("''", "'") if a else b) for a, b in _SQL_LITERAL.findall(cleaned)}
 
 
@@ -1195,9 +1216,27 @@ def attribute(
     q_map = questions or {}
     detail_map = failure_details or {}
 
+    # At K > 1, a question marked "unstable" by per_question_status flipped in
+    # both directions (or varied within unchanged context) across reps. Exclude
+    # unstable base questions from deterministic broke/fixed attribution so the
+    # same question is never blamed as both broke and fixed.
+    unstable_bases: set[str] = set()
+    if (ablation.n_reps or 1) > 1 and ablation.per_question:
+        unstable_bases = {
+            str(entry.get("id") or "")
+            for entry in ablation.per_question
+            if entry.get("status") == "unstable"
+        }
+    effective_broke_ids = tuple(
+        oid for oid in ablation.broke_ids if oid.split("#rep")[0] not in unstable_bases
+    )
+    effective_fixed_ids = tuple(
+        oid for oid in ablation.fixed_ids if oid.split("#rep")[0] not in unstable_bases
+    )
+
     for is_broke, flip_ids, per_rule, unattributed in (
-        (True, ablation.broke_ids, per_rule_broke, unattributed_broke),
-        (False, ablation.fixed_ids, per_rule_fixed, unattributed_fixed),
+        (True, effective_broke_ids, per_rule_broke, unattributed_broke),
+        (False, effective_fixed_ids, per_rule_fixed, unattributed_fixed),
     ):
         for observation_id in flip_ids:
             base_qid = observation_id.split("#rep")[0]
@@ -1396,7 +1435,7 @@ def attribute(
         unattributed_broke=tuple(_collapse_reps(tuple(unattributed_broke))),
         unattributed_fixed=tuple(_collapse_reps(tuple(unattributed_fixed))),
         n_rules=len(rules),
-        n_broke=len(_collapse_reps(ablation.broke_ids)),
-        n_fixed=len(_collapse_reps(ablation.fixed_ids)),
+        n_broke=len(_collapse_reps(effective_broke_ids)),
+        n_fixed=len(_collapse_reps(effective_fixed_ids)),
         n_rule_lines_without_identifier=n_rule_lines_without_identifier,
     )

@@ -27,14 +27,15 @@ Exports: prepare, finish, draft, answer_key_caveat, ReviewNotFinished.
 from __future__ import annotations
 
 import csv
-import difflib
 import hashlib
+import io
 import json
 import pathlib
 from collections import Counter
 from typing import Callable
 
 from .gate import WHOLE_ROW
+from .io_atomic import atomic_write_text
 from .leakage import check_leakage
 
 YES = {"yes", "y", "true", "1", "keep"}
@@ -272,16 +273,22 @@ def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict
     from .csv_safe import csv_safe_cell, strip_csv_guard
 
     # Fail closed if gold_sql was modified after a steward decision bound a
-    # human_verified_by approval or full 64-char sql_sha256 to a reviewed row.
+    # human_verified_by approval or full 64-char sql_sha256 to a reviewed row,
+    # or if sql_sha256 was stripped from a steward-verified row.
     tampered_steward: list[str] = []
     for row in rows:
         src = strip_csv_guard(row.get("source") or "").strip()
         stored_hash = strip_csv_guard(row.get("sql_sha256") or "").strip()
-        if (src != PERSON_SOURCE and not src.endswith(f":{PERSON_SOURCE}")) or not stored_hash:
-            continue
+        verifier = strip_csv_guard(row.get("human_verified_by") or "").strip()
         raw_sql = strip_csv_guard(row.get("gold_sql", ""))
+        if src != PERSON_SOURCE and not src.endswith(f":{PERSON_SOURCE}"):
+            continue
+        if verifier and raw_sql.strip() and not stored_hash:
+            tampered_steward.append(strip_csv_guard(row.get("id") or ""))
+            continue
+        if not stored_hash:
+            continue
         if not _stored_sql_hash_matches(stored_hash, raw_sql):
-            verifier = strip_csv_guard(row.get("human_verified_by") or "").strip()
             if verifier or len(stored_hash) == 64:
                 tampered_steward.append(strip_csv_guard(row.get("id") or ""))
     if tampered_steward:
@@ -301,7 +308,8 @@ def finish(sheet_path: str | pathlib.Path, out_path: str | pathlib.Path) -> dict
                   )]
     # How many golds the gate passed and a person still threw out. On one
     # estate that was 9 of 25: the gate's pass count is not the key size.
-    clean = [row for row in rows if (row.get("gate_status") or "ok").strip() in ("", "ok")]
+    from .steward_review import _gate_status_is_clean
+    clean = [row for row in rows if _gate_status_is_clean(row.get("gate_status"))]
     clean_rejected = sum(1 for row in clean
                          if (row.get("keep") or "").strip().lower() in NO)
     # Two kept rows asking the same question in words cannot both be right
@@ -415,14 +423,27 @@ def accepted_questions(rows: list[dict]) -> list[str]:
 def _complete_objects(text: str) -> list[dict]:
     """Every `{...}` in `text` that parses on its own, in order.
 
-    Used when the array around them never closed. Brace counting rather than a
-    regular expression, because a reason string may contain a brace and a
-    regular expression would cut the object at the wrong place.
+    Used when the array around them never closed. Tracks JSON string/escape
+    state while counting braces so `{` or `}` inside a reason string never
+    cuts an object at the wrong place.
     """
     found: list[dict] = []
     depth = 0
     start = -1
+    in_string = False
+    escaped = False
     for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+            continue
         if char == "{":
             if depth == 0:
                 start = index
@@ -528,10 +549,26 @@ def draft(sheet_path: str | pathlib.Path, backend: Callable[[str], str], model: 
     reasons: Counter = Counter()
     raw_path = pathlib.Path(sheet_path).with_suffix(".raw.txt")
     raw: list[str] = []
+    for column in MODEL_COLUMNS:
+        if column not in columns:
+            columns.append(column)
+    columns = ordered_columns(columns)
+    from .csv_safe import csv_safe_row
+
+    def _flush_sheet() -> None:
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(
+            csv_safe_row({**{c: "" for c in columns}, **row})
+            for row in rows
+        )
+        atomic_write_text(sheet_path, buf.getvalue(), encoding="utf-8")
+
     for chunk in _batches(undecided, batch):
         reply = backend(build_review_prompt(chunk, accepted))
         raw.append(f"--- batch of {len(chunk)} rows ---\n{reply}")
-        raw_path.write_text("\n\n".join(raw), encoding="utf-8")
+        atomic_write_text(raw_path, "\n\n".join(raw), encoding="utf-8")
         found = parse_decisions(reply, {r["id"] for r in chunk})
         for row in chunk:
             if row["id"] not in found:
@@ -552,19 +589,9 @@ def draft(sheet_path: str | pathlib.Path, backend: Callable[[str], str], model: 
             reasons[reason] += 1
             if keep == "yes" and _question_of(row):
                 accepted.append(_question_of(row))
-    for column in MODEL_COLUMNS:
-        if column not in columns:
-            columns.append(column)
-    columns = ordered_columns(columns)
-    from .csv_safe import csv_safe_row
-
-    with open(sheet_path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(
-            csv_safe_row({**{c: "" for c in columns}, **row})
-            for row in rows
-        )
+        _flush_sheet()
+    if not undecided:
+        _flush_sheet()
     return {"total": len(rows), "decided": decided, "kept": kept, "rejected": decided - kept,
             "reasons": dict(reasons.most_common()), "undecided": len(undecided) - decided}
 
@@ -610,7 +637,7 @@ def _reads_the_same(left: str, right: str) -> bool:
 def _read_sheet(sheet_path: str | pathlib.Path) -> tuple[list[str], list[dict]]:
     from .csv_safe import strip_csv_guard_row
 
-    with open(sheet_path, newline="", encoding="utf-8") as handle:
+    with open(sheet_path, newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         return list(reader.fieldnames or []), [strip_csv_guard_row(row) for row in reader]
 
@@ -806,8 +833,18 @@ def agreement_text(found: dict) -> str:
         return ("  agreement: no row has both a person's decision and a "
                 "model's, so there is nothing to compare. Draft a sheet, then "
                 "correct some rows by hand")
+    kappa = found.get("cohen_kappa")
+    ac1 = found.get("gwet_ac1")
+    chance_parts: list[str] = []
+    if kappa is not None:
+        ci = found.get("cohen_kappa_ci")
+        ci_txt = f" [{ci[0]:.2f}, {ci[1]:.2f}]" if ci else ""
+        chance_parts.append(f"Cohen's kappa = {kappa:.2f}{ci_txt}")
+    if ac1 is not None:
+        chance_parts.append(f"Gwet's AC1 = {ac1:.2f}")
+    chance_suffix = f", {', '.join(chance_parts)}" if chance_parts else ""
     return (f"  agreement: {found['agreed']} of {found['compared']} rows "
-            f"({found['rate']:.0%}); the person kept {found['person_kept']}, "
+            f"({found['rate']:.0%}){chance_suffix}; the person kept {found['person_kept']}, "
             f"the model kept {found['model_kept']}\n"
             f"      {found['disagreed']} disagreement(s) are the rows worth "
             f"reading: they are where the model's error rate lives")

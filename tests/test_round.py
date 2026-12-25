@@ -533,7 +533,7 @@ def test_the_page_prints_the_gap_and_says_whether_it_excludes_zero():
 
     point, low, high = result.gap()
     assert point > 0 and low > 0, "a pure fit must show a gap that excludes zero"
-    line = [l for l in result.lines() if l.strip().startswith("gap:")]
+    line = [ln for ln in result.lines() if ln.strip().startswith("gap:")]
     assert len(line) == 1
     assert "did not carry" in line[0]
 
@@ -560,7 +560,7 @@ def test_a_context_that_helped_both_sets_shows_no_gap():
                  holdout_fraction=0.3, seed="contextlift",
                  force_underpowered=True)
 
-    line = [l for l in result.lines() if l.strip().startswith("gap:")][0]
+    line = [ln for ln in result.lines() if ln.strip().startswith("gap:")][0]
     assert "includes zero" in line
     assert "never disagreed" not in line
 
@@ -582,7 +582,7 @@ def test_a_zero_width_gap_says_the_arms_never_disagreed():
                  holdout_fraction=0.3, seed="contextlift",
                  force_underpowered=True)
 
-    line = [l for l in result.lines() if l.strip().startswith("gap:")][0]
+    line = [ln for ln in result.lines() if ln.strip().startswith("gap:")][0]
     assert "never disagreed" in line
     assert "includes zero" not in line
 

@@ -48,12 +48,15 @@ def test_finish_writes_the_kept_rows_in_the_reviewers_words_and_counts_rejection
     prepare(_candidates(tmp_path / "c.csv"), tmp_path / "r")
     sheet = tmp_path / "r" / "review.csv"
     with open(sheet, newline="") as handle:
-        rows = list(csv.DictReader(handle)); columns = list(rows[0])
+        rows = list(csv.DictReader(handle))
+        columns = list(rows[0])
     rows[0].update(wording="How much did we sell in each order state?", keep="yes")
     rows[1].update(keep="no", reason="filter dropdown")
     rows[2].update(keep="no", reason="broken")
     with open(sheet, "w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=columns); writer.writeheader(); writer.writerows(rows)
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
 
     result = finish(sheet, tmp_path / "golds.csv")
 

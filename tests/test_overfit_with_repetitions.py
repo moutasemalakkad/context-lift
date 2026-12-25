@@ -96,8 +96,8 @@ def test_the_gap_is_unchanged_by_repetitions(reps):
     point, low, high = _round(18, 6, 2, reps=reps).gap()
 
     assert round(point, 1) == 22.2
-    assert round(low, 1) == -4.0
-    assert round(high, 1) == 48.4
+    assert round(low, 1) == -20.2
+    assert round(high, 1) == 61.7
 
 
 def test_a_real_overfit_is_still_reported():

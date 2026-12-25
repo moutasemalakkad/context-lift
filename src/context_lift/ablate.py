@@ -26,9 +26,12 @@ from dataclasses import dataclass
 
 from .harness import EvalReport, QuestionResult
 from .metrics import (McNemarResult, Proportion, cluster_paired_interval,
-                      cluster_sign_flip_p, holm_bonferroni, mcnemar_exact,
-                      mcnemar_from_vectors, paired_difference_interval, proportion)
-from .power import min_questions_best_case, questions_to_prove_rates
+                      cluster_sign_flip_p, clustered_proportion,
+                      holm_bonferroni, mcnemar_from_vectors,
+                      mover_difference_interval, paired_difference_interval,
+                      proportion)
+from .power import (min_questions_best_case, questions_to_prove_rates,
+                    smallest_resolvable)
 from .triage import triage as triage_failures
 
 # questions_to_prove stops looking here; a lift that needs more is one the
@@ -250,51 +253,34 @@ def verdict(holdout: AblationReport,
         questions_needed=needed, resolution=resolution)
 
 
-def _gap_moments(report: "AblationReport") -> tuple[float, float, int]:
-    """(mean lift, variance of that mean, questions) for one side of a gap.
-
-    From the per-question differences d_i when the report carries them, so
-    the mean is exactly `report.lift`. The variance is the population
-    variance of d_i over n, which at K = 1 (d_i in {-1, 0, 1}) is exactly
-    the discordant-count formula (b + c - (c - b)^2 / n) / n^2 the gap used
-    before, and at K > 1 keeps the spread across repetitions.
-    """
-    diffs = report._question_diffs() if report.per_question else []
-    if diffs:
-        n = len(diffs)
-        mean = sum(diffs) / n
-        var = max(0.0, sum(d * d for d in diffs) / n - mean * mean)
-        return mean, var / n, n
-    test = report.defended
-    n = report.n_defended
-    if n == 0:
-        return report.lift, math.inf, 0
-    mean = (test.c - test.b) / n
-    var = max(0.0, (test.b + test.c) / n - mean * mean)
-    return mean, var / n, n
-
-
 def generalization_gap(curate: "AblationReport", holdout: "AblationReport",
                        confidence: float = 0.95) -> tuple[float, float, float]:
     """The working-set lift minus the held-out lift, with the interval of
     the difference, as fractions: (point, low, high).
 
-    The two sets are disjoint by construction, so the variance of the
-    difference is the sum of the two variances. Point and interval come
-    from the same per-question differences, so the point is the centre of
-    its own interval (short of the bounds) and the two cannot disagree in
-    sign. Bounded to [-2, 2], the domain of a difference of two lifts; a
-    side with no scored question returns the whole domain.
+    The two sets are disjoint by construction. Combines each side's defended
+    paired lift interval (`curate.lift_interval` and `holdout.lift_interval`)
+    via Zou & Donner's (2008) MOVER method so:
+    - zero-variance boundary outcomes never collapse to a zero-width CI,
+    - finite-sample Student-t degrees of freedom are preserved at K > 1,
+    - K = 1 matches `metrics.independent_difference_interval` identically,
+    - H0 false-positive OVERFIT inflation from biased population Wald variance
+      is eliminated.
+    Bounded to [-2, 2], the domain of a difference of two lifts; a side with
+    no scored question returns the whole domain.
     """
-    from .metrics import z_for_confidence
-    c_mean, c_var, c_n = _gap_moments(curate)
-    h_mean, h_var, h_n = _gap_moments(holdout)
+    c_diffs = curate._question_diffs() if curate.per_question else []
+    h_diffs = holdout._question_diffs() if holdout.per_question else []
+    c_n = len(c_diffs) if c_diffs else curate.n_defended
+    h_n = len(h_diffs) if h_diffs else holdout.n_defended
+    c_mean = (sum(c_diffs) / c_n) if c_diffs else curate.lift
+    h_mean = (sum(h_diffs) / h_n) if h_diffs else holdout.lift
     point = c_mean - h_mean
-    if not c_n or not h_n or math.isinf(c_var) or math.isinf(h_var):
+    if not c_n or not h_n:
         return point, -2.0, 2.0
-    margin = z_for_confidence(confidence) * math.sqrt(c_var + h_var)
-    low = max(-2.0, min(2.0, point - margin))
-    high = max(-2.0, min(2.0, point + margin))
+    c_ci = curate.lift_interval(confidence)
+    h_ci = holdout.lift_interval(confidence)
+    low, high = mover_difference_interval(c_mean, c_ci, h_mean, h_ci, bounds=(-2.0, 2.0))
     return point, low, high
 
 
@@ -473,8 +459,8 @@ class AblationReport:
     unpaired_ids: tuple[str, ...] = ()
     # Set when the arms carry pooled repetitions. Reps of one question share
     # its difficulty, so pooled discordant counts overstate the independent
-    # evidence; the clustered test collapses each question to a majority vote
-    # (ties drop out) and is the conservative read.
+    # evidence; the clustered test runs cluster-level paired sign-flip
+    # inference over per-question pass-rate differences d_i.
     n_questions: int | None = None
     n_reps: int | None = None
     clustered: McNemarResult | None = None
@@ -521,10 +507,10 @@ class AblationReport:
 
     @property
     def significant(self) -> bool:
-        """True at the conventional 5% threshold on the pooled test. A
-        convenience, not a verdict - report the p-value itself, and prefer
-        `defended` when there are repetitions."""
-        return self.mcnemar.p_value < 0.05
+        """True at the conventional 5% threshold on the defended test
+        (clustered by question when repetitions exist, exact McNemar at K=1).
+        A convenience, not a verdict; always report the p-value itself."""
+        return self.defended.p_value < 0.05
 
     @property
     def defended(self):
@@ -605,11 +591,14 @@ class AblationReport:
                         "read those before quoting the lift"]
             return [f"a real gain: {test.c} of {n} questions moved up and none moved down; "
                     "read a few of them beside their gold before quoting the number"]
-        floor = ladder_step(n)
+        resolvable_pp = smallest_resolvable(n)
         if self.lift < 0:
-            return [f"at {n} questions this set can only prove a change above about "
-                    f"{floor * 100:.0f} points (1/sqrt({n})); the {self.lift:+.1%} seen here "
-                    "is inside that"]
+            if resolvable_pp is not None:
+                return [f"at {n} questions this set needs a change above about "
+                        f"{resolvable_pp:.0f} points for 80% exact McNemar power; "
+                        f"the {self.lift:+.1%} seen here is inside that"]
+            return [f"at {n} questions this set cannot reach 80% exact McNemar power "
+                    f"on any lift; the {self.lift:+.1%} seen here is unresolved"]
         needed = (None if (self.lift > 0 and test.b >= test.c)
                   else questions_to_prove(test.b, test.c, n))
         if test.b == test.c == 0 and self.lift == 0.0:
@@ -618,17 +607,21 @@ class AblationReport:
             tail = ("as many questions broke as were fixed, so no number of questions "
                     "would prove a lift of this shape")
         elif needed is None:
-            tail = (f"to prove the {self.lift:+.1%} seen here you would need more than "
-                    f"{PROVE_CAP} questions")
+            tail = (f"to reach significance on the {self.lift:+.1%} seen here you would "
+                    f"need more than {PROVE_CAP} questions")
         else:
-            tail = (f"to prove the {self.lift:+.1%} seen here you would need about "
-                    f"{needed} questions")
+            tail = (f"to reach significance on the {self.lift:+.1%} seen here you would "
+                    f"need about {needed} questions (threshold size; plan higher for 80% power)")
         # Two numbers, and they answer different questions. `questions_to_prove`
         # scales the swing this run actually saw. `questions_for_target` says
         # what the set could ever have seen, whatever it saw. Printing only one
         # of them is how a reader concludes the wrong thing from a small set.
-        head = (f"at {n} questions this set can only prove a lift above about "
-                f"{floor * 100:.0f} points (1/sqrt({n}))")
+        if resolvable_pp is not None:
+            head = (f"at {n} questions this set can only prove a lift above about "
+                    f"{resolvable_pp:.0f} points at 80% exact McNemar power")
+        else:
+            head = (f"at {n} questions this set cannot reach 80% exact McNemar power "
+                    "on any lift")
         if word == "UNDERPOWERED":
             could = questions_for_target(DEFAULT_TARGET_PP)
             head = (f"at {n} questions this set could not have shown a "
@@ -809,15 +802,16 @@ class AblationReport:
         for sentence in self.verdict_sentences():
             lines.append(f"  {sentence}")
         if self.mcnemar.b + self.mcnemar.c == 0:
-            lines.append("  the two arms never disagreed — the context changed nothing")
+            lines.append("  the two arms never disagreed: the context changed nothing")
         else:
             lines.append("")
             lines.append(
                 "  how to read this: an 'arm' is one condition (context on or\n"
                 "  off) and lift is one rate minus the other, in percentage\n"
-                "  points. Both p-values are McNemar's paired test - the chance\n"
-                "  a difference this size is luck - and they differ only in what\n"
-                "  counts as one observation. Answering a question three times\n"
+                "  points. Each p-value is a paired test showing how often a\n"
+                "  difference at least this lopsided occurs by chance if the\n"
+                "  context had no real effect; they differ only in what counts\n"
+                "  as one independent unit. Answering a question three times\n"
                 "  gives three answers, not three independent facts, so the\n"
                 "  per-answer test has an inflated denominator and reads low.\n"
                 "  Quote the per-question number. If the two disagree, that gap\n"
@@ -1079,18 +1073,23 @@ class ControlRate:
     question. Pooling repetitions as independent trials would narrow it by
     about sqrt(K) and fire the canary on noise. `questions_sha256` names the
     question set, because a control arm scored on different questions cannot
-    say whether the model moved.
+    say whether the model moved. Optional `per_question` carries per-question
+    pass rates so `canary_gate` can run an exact paired test across rounds.
     """
 
     rate: Proportion
     n_questions: int
     questions_sha256: str
+    per_question: tuple[tuple[str, float], ...] = ()
 
     def as_dict(self) -> dict:
-        return {"point": self.rate.point, "low": self.rate.low,
-                "high": self.rate.high, "k": self.rate.k, "n": self.rate.n,
-                "n_questions": self.n_questions,
-                "questions_sha256": self.questions_sha256}
+        out = {"point": self.rate.point, "low": self.rate.low,
+               "high": self.rate.high, "k": self.rate.k, "n": self.rate.n,
+               "n_questions": self.n_questions,
+               "questions_sha256": self.questions_sha256}
+        if self.per_question:
+            out["per_question"] = {qid: val for qid, val in self.per_question}
+        return out
 
     @classmethod
     def from_dict(cls, data: dict) -> "ControlRate":
@@ -1098,8 +1097,13 @@ class ControlRate:
         rate = Proportion(k=int(data.get("k") or round(float(data["point"]) * n)),
                           n=int(data.get("n") or n), point=float(data["point"]),
                           low=float(data["low"]), high=float(data["high"]))
+        raw_pq = data.get("per_question")
+        pq: tuple[tuple[str, float], ...] = ()
+        if isinstance(raw_pq, dict):
+            pq = tuple((str(k), float(v)) for k, v in sorted(raw_pq.items()))
         return cls(rate=rate, n_questions=n,
-                   questions_sha256=str(data.get("questions_sha256") or ""))
+                   questions_sha256=str(data.get("questions_sha256") or ""),
+                   per_question=pq)
 
 
 def question_rate(correct_by_question, confidence: float = 0.95) -> ControlRate | None:
@@ -1121,7 +1125,8 @@ def question_rate(correct_by_question, confidence: float = 0.95) -> ControlRate 
     low, high = wilson_interval_rate(min(1.0, max(0.0, point)), float(n), confidence)
     return ControlRate(rate=Proportion(k=round(point * n), n=n, point=point,
                                        low=low, high=high),
-                       n_questions=n, questions_sha256=_questions_sha256(rates))
+                       n_questions=n, questions_sha256=_questions_sha256(rates),
+                       per_question=tuple(sorted(rates.items())))
 
 
 def control_rate(report: "AblationReport", confidence: float = 0.95) -> ControlRate | None:
@@ -1152,6 +1157,8 @@ def canary_gate(now: ControlRate | None, before: ControlRate | Proportion | None
     if now is None:
         return Gate("model canary", True,
                     "no control answer was scored, so there is nothing to compare")
+    pq_now = dict(now.per_question) if now.per_question else None
+    pq_before = None
     if isinstance(before, ControlRate):
         if (before.questions_sha256 and now.questions_sha256
                 and before.questions_sha256 != now.questions_sha256):
@@ -1159,8 +1166,9 @@ def canary_gate(now: ControlRate | None, before: ControlRate | Proportion | None
                         f"the earlier control run scored a different question set "
                         f"({before.n_questions} questions against {now.n_questions} "
                         "here), so it cannot say whether the model moved")
+        pq_before = dict(before.per_question) if before.per_question else None
         before = before.rate
-    return model_canary(now.rate, before)
+    return model_canary(now.rate, before, per_question_now=pq_now, per_question_before=pq_before)
 
 
 def answer_key_gates(answer_pairs, allow: bool = False) -> list:
@@ -1446,6 +1454,18 @@ def ablate(
     if any("#rep" in qid for qid in ids_a):
         n_questions = len(per_question_a)
         n_reps = max(len(v) for v in per_question_a.values())
+        if n_reps > 1:
+            # Marginal arm CIs at K > 1 must account for within-question
+            # correlation via Cochran/Rao-Scott effective sample size so
+            # identical copies never shrink marginal CIs by sqrt(K).
+            rate_a = clustered_proportion(
+                [sum(1 for x in v if x) for v in per_question_a.values()],
+                [len(v) for v in per_question_a.values()],
+            )
+            rate_b = clustered_proportion(
+                [sum(1 for x in v if x) for v in per_question_b.values()],
+                [len(v) for v in per_question_b.values()],
+            )
         # Cluster-level paired inference directly over d_i:
         # - preserves variance across repetitions,
         # - never discards even-K ties (e.g., 2/4 = 0.5 vs 0/4 = 0.0),
@@ -1697,14 +1717,15 @@ class ClimbReport:
         return "\n".join(lines)
 
 
-def _questions_in(report) -> int:
+def _questions_in(report, adjusted: bool = False) -> int:
     """Distinct questions a report scored, collapsing repetitions.
 
     Pooled reps carry ids like `dw036#rep1`, and three answers to one question
     are one question. Uses the same `split("#rep")[0]` convention as the
     clustered test, so the two cannot disagree about what a question is.
     """
-    scored = [r for r in report.results if r.execution_correct is not None]
+    field = "adjusted_correct" if adjusted else "execution_correct"
+    scored = [r for r in report.results if getattr(r, field, None) is not None]
     if not scored:
         return 0
     return len({str(r.id).split("#rep")[0] for r in scored})
@@ -1787,7 +1808,7 @@ def climb(
     n_questions_total = len(per_question) or None
     n_reps_total = max(per_question.values()) if per_question else None
 
-    step = ladder_step(_questions_in(baseline_report))
+    step = ladder_step(_questions_in(baseline_report, adjusted=adjusted))
     best = baseline_rate.point
     entries = [
         Round(
@@ -1834,8 +1855,8 @@ def climb(
             Round(
                 label=label,
                 rate=against_previous.with_context,
-                vs_previous=against_previous.mcnemar,
-                vs_baseline=against_baseline.mcnemar,
+                vs_previous=against_previous.defended,
+                vs_baseline=against_baseline.defended,
                 gain_vs_previous=against_previous.lift,
                 gain_vs_baseline=against_baseline.lift,
                 ladder_rate=ladder_val,

@@ -56,8 +56,8 @@ def test_it_runs_offline_and_names_every_arm(printed):
 def test_the_positive_control_still_shows_a_large_loss(printed):
     """The row that licenses the other four. Without it, NOT PROVEN is
     indistinguishable from a harness too blunt to detect anything."""
-    line = [l for l in printed.splitlines()
-            if "positive-control" in l][0]
+    line = [ln for ln in printed.splitlines()
+            if "positive-control" in ln][0]
 
     assert "REAL LOSS" in line
     assert "-17.0 pts" in line
@@ -73,8 +73,8 @@ def test_the_unknown_column_row_is_null_in_both_runs(printed):
     FLIPPED between the two runs, which is the clearest evidence in the file
     that this is noise and not a small real effect.
     """
-    line = [l for l in printed.splitlines()
-            if "unknown-column" in l and "pts" in l][0]
+    line = [ln for ln in printed.splitlines()
+            if "unknown-column" in ln and "pts" in ln][0]
 
     assert "+0.2 pts" in line
     assert "broke  23 fixed  26" in line

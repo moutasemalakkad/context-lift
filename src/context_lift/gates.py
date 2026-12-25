@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from .leakage import normalize_sql
+from .metrics import cluster_sign_flip_p, mover_difference_interval
 from .power import (DEFAULT_BREAK_RATE, DEFAULT_TARGET_POINTS,
                     MIN_RESOLVABLE_POWER, can_resolve, expected_disagreements,
                     floor_on_disagreements, smallest_resolvable)
@@ -173,26 +175,62 @@ def holdout_reads(reads: int, forced: bool = False, tracked: bool = True) -> Gat
                 "knowing the first. Pass --force to record it as spent anyway")
 
 
-def model_canary(now, before) -> Gate:
+def model_canary(
+    now,
+    before,
+    *,
+    per_question_now: dict[str, float] | None = None,
+    per_question_before: dict[str, float] | None = None,
+) -> Gate:
     """The control arm is re-run each round; has the model moved under us?
 
     `LATEST_GA_MODEL` is an alias and the answer carries no version string, so
     nothing in a response says the model changed. The only detector is the arm
     that should not have changed. Both arguments are `metrics.Proportion`.
 
-    A shift is flagged when the new point sits outside the old interval. This
-    detects a move; it cannot name it. That limit is the reason the gate reads
-    "the alias may have moved" rather than asserting it did.
+    When per-question pass rates for both rounds are supplied over overlapping
+    questions, runs an exact paired cluster sign-flip test (`p < 0.05`) on the
+    paired differences `now_i - before_i`. Otherwise computes the two-sample
+    MOVER/Newcombe score difference CI over both rounds' Wilson intervals so
+    sampling variance in BOTH rounds is accounted for (eliminating the ~16.6%
+    false-alarm rate of single-sample CI containment).
     """
     if before is None:
         return Gate("model canary", True,
                     "no earlier control run to compare against; this round "
                     "becomes the baseline")
-    inside = before.low <= now.point <= before.high
     shift = (now.point - before.point) * 100
-    detail = (f"control arm {now.point:.1%} against {before.point:.1%} "
-              f"[{before.low:.1%}, {before.high:.1%}] last round, {shift:+.1f} points")
-    if inside:
+    if per_question_now and per_question_before:
+        common = sorted(set(per_question_now) & set(per_question_before))
+        if common:
+            diffs = [float(per_question_now[q]) - float(per_question_before[q]) for q in common]
+            p_val = cluster_sign_flip_p(diffs)
+            detail = (
+                f"control arm {now.point:.1%} against {before.point:.1%} "
+                f"[{before.low:.1%}, {before.high:.1%}] last round, {shift:+.1f} points "
+                f"(paired sign-flip p = {p_val:.4f} over {len(common)} questions)"
+            )
+            if p_val >= 0.05:
+                return Gate("model canary", True, detail)
+            return Gate(
+                "model canary", False,
+                detail + ". The arm that should not have changed did, so the "
+                         "model alias may have moved and this round is not "
+                         "comparable to the last one",
+            )
+
+    diff_lo, diff_hi = mover_difference_interval(
+        now.point, (now.low, now.high),
+        before.point, (before.low, before.high),
+        bounds=(-1.0, 1.0),
+    )
+    compatible = diff_lo <= 0.0 <= diff_hi
+    detail = (
+        f"control arm {now.point:.1%} against {before.point:.1%} "
+        f"[{before.low:.1%}, {before.high:.1%}] last round, {shift:+.1f} points "
+        f"(95% diff CI [{diff_lo * 100:+.1f}, {diff_hi * 100:+.1f}])"
+    )
+    if compatible:
         return Gate("model canary", True, detail)
     return Gate("model canary", False,
                 detail + ". The arm that should not have changed did, so the "
@@ -466,8 +504,16 @@ def join_links(links: list[dict], golds_ran_at=None) -> Gate:
                     "from the estate's own traffic cannot be told from one "
                     "mined from the answer key")
 
-    after = [x for x in mined
-             if x.get("created_at") is not None and x["created_at"] >= golds_ran_at]
+    def _as_utc(value):
+        if isinstance(value, datetime):
+            return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return value
+
+    cutoff = _as_utc(golds_ran_at)
+    after = [
+        x for x in mined
+        if x.get("created_at") is not None and _as_utc(x["created_at"]) >= cutoff
+    ]
     if after:
         names = ", ".join(sorted(x.get("name", "?").split("/")[-1] for x in after)[:3])
         return Gate("join links", False,

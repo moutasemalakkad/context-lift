@@ -45,7 +45,7 @@ whoever reviews the file.
 from __future__ import annotations
 
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 from .gate import _is_parameter_column, _PARAMETER_VALUE, strip_comments_preserving_strings
 from .mine import fingerprint

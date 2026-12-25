@@ -39,13 +39,13 @@ import os
 import pathlib
 import re
 import tempfile
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 from .csv_safe import csv_safe_row, strip_csv_guard_row
+from .io_atomic import atomic_write_text
+from .metrics import z_for_confidence
 from .review import (
     COMMENT_COLUMN,
-    GATE_SOURCE,
-    MODEL_COLUMNS,
     MODEL_SOURCE_PREFIX,
     NEAR_DUPLICATE_RATIO,
     NO,
@@ -59,9 +59,10 @@ HUMAN_VERIFIED_COLUMN = "human_verified_by"
 VALID_STEWARD_DECISIONS = frozenset({"approve", "wrong_definition", "not_a_question", "neither"})
 
 # Exact CSP allowing self-contained offline styling and decision export while
-# blocking all network, external script, image, font, and frame egress.
+# blocking all network, external script, image, font, base, form, and plugin egress.
 STEWARD_HTML_CSP = (
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';"
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'; object-src 'none';"
 )
 
 
@@ -3239,6 +3240,16 @@ def _is_currency_preview_col(col_name: str) -> bool:
     return True
 
 
+_MEASURE_INT_COL_RE = re.compile(
+    r"(?:^|_)(?:usd|eur|gbp|cad|aud|chf|sgd|jpy|dollar|dollars|currency|"
+    r"amt|amount|arr|mrr|acv|tcv|aov|gmv|revenue|sales|profit|margin|ebitda|"
+    r"price|cost|spend|balance|fee|fees|billings|payout|refund|salary|payroll|"
+    r"total|sum|volume|budget|forecast|actual|actuals|"
+    r"count|cnt|qty|quantity|units|seats|headcount|tickets|orders|customers|users|rows|views|clicks|impressions)(?:$|_)",
+    re.I,
+)
+
+
 def _format_decimal_preview(col_name: str, dec: Decimal) -> str:
     """Format a float or Decimal for human readability in Steward preview tables:
     strips IEEE-754 float tails, formats explicit currency/USD columns to fixed
@@ -3257,7 +3268,10 @@ def _format_decimal_preview(col_name: str, dec: Decimal) -> str:
     no_commas = bool(_NON_GROUPING_INT_COL_RE.search(col_name or ""))
 
     if is_currency:
-        q = abs_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        try:
+            q = abs_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except InvalidOperation:
+            return ("-" if neg else "") + f"{abs_d:.4g}"
         int_part, _, frac_part = format(q, "f").partition(".")
         int_fmt = f"{int(int_part):,}"
         rendered = f"{int_fmt}.{frac_part}"
@@ -3271,15 +3285,18 @@ def _format_decimal_preview(col_name: str, dec: Decimal) -> str:
             except (InvalidOperation, ValueError, OverflowError):
                 pass
         if abs_d < 1:
-            if abs_d >= Decimal("0.01"):
-                q = abs_d.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-                txt = format(q, "f").rstrip("0").rstrip(".")
-            elif abs_d >= Decimal("0.000001"):
-                exp = abs_d.adjusted()
-                places = max(4, -exp + 3)
-                q = abs_d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
-                txt = format(q, "f").rstrip("0").rstrip(".")
-            else:
+            try:
+                if abs_d >= Decimal("0.01"):
+                    q = abs_d.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                    txt = format(q, "f").rstrip("0").rstrip(".")
+                elif abs_d >= Decimal("0.000001"):
+                    exp = abs_d.adjusted()
+                    places = max(4, -exp + 3)
+                    q = abs_d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+                    txt = format(q, "f").rstrip("0").rstrip(".")
+                else:
+                    txt = f"{abs_d:.4g}"
+            except InvalidOperation:
                 txt = f"{abs_d:.4g}"
             if not txt or txt == "0":
                 return "0"
@@ -3287,7 +3304,10 @@ def _format_decimal_preview(col_name: str, dec: Decimal) -> str:
 
     is_rate = bool(_RATE_LIKE_COL_RE.search(col_name or "")) and abs_d < 10
     quant = Decimal("0.0001") if is_rate else Decimal("0.01")
-    q = abs_d.quantize(quant, rounding=ROUND_HALF_UP)
+    try:
+        q = abs_d.quantize(quant, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return ("-" if neg else "") + f"{abs_d:.4g}"
     int_part, _, frac_part = format(q, "f").partition(".")
     frac_clean = frac_part.rstrip("0")
     int_fmt = int_part if no_commas else f"{int(int_part):,}"
@@ -3322,7 +3342,10 @@ def _mask_cell_value(
             return str(value)
         return _format_decimal_preview(col_name, value)
     if isinstance(value, int):
-        if abs(value) >= 10**9:
+        is_measure = bool(_MEASURE_INT_COL_RE.search(col_name or "")) and not bool(
+            _NON_GROUPING_INT_COL_RE.search(col_name or "")
+        )
+        if abs(value) >= 10**9 and not is_measure:
             return "[REDACTED_ID]"
         if not format_numbers or _NON_GROUPING_INT_COL_RE.search(col_name or ""):
             return str(value)
@@ -4568,8 +4591,7 @@ def render_steward_review_html(
 </html>
 """
     target = pathlib.Path(out_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(doc, encoding="utf-8")
+    atomic_write_text(target, doc, mode=0o600, encoding="utf-8")
     return target
 
 
@@ -4642,7 +4664,7 @@ def import_steward_decisions(
     else:
         raise ValueError(f"{decisions_file}: expected JSON object or list")
 
-    with sheet.open(newline="", encoding="utf-8") as handle:
+    with sheet.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         columns = list(reader.fieldnames or [])
         rows = [strip_csv_guard_row(dict(r)) for r in reader]
@@ -4760,7 +4782,8 @@ def _norm_yes_no(value: Any) -> str:
 
 def compute_human_model_agreement(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Compute human-vs-model agreement STRICTLY on rows reviewed by a human
-    (`source == "reviewed"`).
+    (`source == "reviewed"`), including 2x2 confusion counts, chance-corrected
+    Cohen's kappa (with asymptotic SE and 95% CI), and Gwet's AC1.
 
     Untouched AI drafts (where `review --draft` copied `model_keep` into
     `keep` and set `source = "model-reviewed:<model>"`) are NEVER counted as
@@ -4786,17 +4809,79 @@ def compute_human_model_agreement(rows: Sequence[dict[str, Any]]) -> dict[str, A
         if human_dec and model_dec:
             compared.append((human_dec, model_dec))
 
-    agreed = sum(1 for h, m in compared if h == m)
     n_comp = len(compared)
+    both_kept = sum(1 for h, m in compared if h == "yes" and m == "yes")
+    both_rejected = sum(1 for h, m in compared if h == "no" and m == "no")
+    person_only_kept = sum(1 for h, m in compared if h == "yes" and m == "no")
+    model_only_kept = sum(1 for h, m in compared if h == "no" and m == "yes")
+    agreed = both_kept + both_rejected
+    person_kept = both_kept + person_only_kept
+    model_kept = both_kept + model_only_kept
+
+    rate = (agreed / n_comp) if n_comp else None
+    kappa: float | None = None
+    kappa_se: float | None = None
+    kappa_ci_low: float | None = None
+    kappa_ci_high: float | None = None
+    ac1: float | None = None
+
+    if n_comp > 0 and rate is not None:
+        p_o = rate
+        p_h_yes = person_kept / n_comp
+        p_m_yes = model_kept / n_comp
+        p_e = p_h_yes * p_m_yes + (1.0 - p_h_yes) * (1.0 - p_m_yes)
+        if p_e < 1.0 - 1e-12:
+            kappa = (p_o - p_e) / (1.0 - p_e)
+            # Asymptotic standard error for Cohen's kappa (Fleiss, Cohen & Everitt 1969)
+            p11 = both_kept / n_comp
+            p00 = both_rejected / n_comp
+            p10 = person_only_kept / n_comp
+            p01 = model_only_kept / n_comp
+            r1 = p_h_yes
+            r0 = 1.0 - r1
+            c1 = p_m_yes
+            c0 = 1.0 - c1
+            one_minus_pe = 1.0 - p_e
+            term_diag = (
+                p11 * (one_minus_pe - (r1 + c1) * (1.0 - p_o)) ** 2
+                + p00 * (one_minus_pe - (r0 + c0) * (1.0 - p_o)) ** 2
+            )
+            term_off = (1.0 - p_o) ** 2 * (
+                p10 * (c1 + r0) ** 2 + p01 * (c0 + r1) ** 2
+            )
+            term_sub = (p_o * p_e - 2.0 * p_e + p_o) ** 2
+            var_k = max(0.0, term_diag + term_off - term_sub) / (n_comp * (one_minus_pe ** 4))
+            kappa_se = math.sqrt(var_k)
+            z = z_for_confidence(0.95)
+            kappa_ci_low = max(-1.0, kappa - z * kappa_se)
+            kappa_ci_high = min(1.0, kappa + z * kappa_se)
+        # Gwet's AC1 (resistant to the prevalence paradox when marginals are skewed)
+        pi_yes = 0.5 * (p_h_yes + p_m_yes)
+        pe_ac1 = 2.0 * pi_yes * (1.0 - pi_yes)
+        if pe_ac1 < 1.0 - 1e-12:
+            ac1 = (p_o - pe_ac1) / (1.0 - pe_ac1)
+
     return {
         "human_reviewed": len(human_rows),
         "untouched_model_drafts": untouched_drafts,
         "compared": n_comp,
         "agreed": agreed,
         "disagreed": n_comp - agreed,
-        "rate": (agreed / n_comp) if n_comp else None,
-        "person_kept": sum(1 for h, _ in compared if h == "yes"),
-        "model_kept": sum(1 for _, m in compared if m == "yes"),
+        "rate": rate,
+        "person_kept": person_kept,
+        "model_kept": model_kept,
+        "both_kept": both_kept,
+        "both_rejected": both_rejected,
+        "person_only_kept": person_only_kept,
+        "model_only_kept": model_only_kept,
+        "cohen_kappa": round(kappa, 4) if kappa is not None else None,
+        "cohen_kappa_se": round(kappa_se, 4) if kappa_se is not None else None,
+        "cohen_kappa_ci": (
+            [round(kappa_ci_low, 4), round(kappa_ci_high, 4)]
+            if kappa_ci_low is not None and kappa_ci_high is not None
+            else None
+        ),
+        "gwet_ac1": round(ac1, 4) if ac1 is not None else None,
     }
 
 
@@ -4917,6 +5002,11 @@ DISTINGUISHING_QUALIFIERS = frozenset({
     "day", "days", "week", "weeks", "month", "months", "quarter", "quarters",
     "year", "years", "current", "previous", "prior", "last", "next",
     "trailing", "rolling", "cumulative", "fiscal", "calendar",
+    # Named months and weekdays
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
     # Aggregation, rate vs count, direction, and scope
     "count", "rate", "rates", "ratio", "share", "percent", "percentage",
     "average", "avg", "mean", "median", "min", "minimum", "max", "maximum",

@@ -88,11 +88,14 @@ class ResultSet:
 # ---------------------------------------------------------------------------
 
 def _is_exact_integer_decimal(d: Decimal) -> bool:
-    """True if finite Decimal `d` has no non-zero fractional digits.
+    """True if finite Decimal `d` has no non-zero fractional digits and fits
+    comfortably inside Python's integer string conversion ceiling.
 
     Inspects `d.as_tuple()` directly so precision is never truncated by the
     thread's default 28-digit Decimal context (important for 39-digit HUGEINT
-    and 76-digit BigQuery BIGNUMERIC).
+    and 76-digit BigQuery BIGNUMERIC). Extreme scientific exponents (e.g.
+    `Decimal('1E+5000')`) remain `DEC` so we never allocate giant zero strings
+    or exceed Python's `int` string-digit limit.
     """
     if d.is_nan() or d.is_infinite():
         return False
@@ -102,7 +105,7 @@ def _is_exact_integer_decimal(d: Decimal) -> bool:
     if not isinstance(exp, int):
         return False
     if exp >= 0:
-        return True
+        return len(digits) + exp <= 1000
     need = -exp
     if need > len(digits):
         return False
@@ -143,7 +146,11 @@ def _format_decimal(d: Decimal) -> str:
     sig = "".join(str(dig) for dig in digits[start:end])
     prefix = "-" if sign else ""
     if exp >= 0:
-        return prefix + sig + ("0" * exp)
+        if len(sig) + exp <= 100:
+            return prefix + sig + ("0" * exp)
+        adj = len(sig) - 1 + exp
+        mant = sig if len(sig) == 1 else f"{sig[0]}.{sig[1:]}"
+        return f"{prefix}{mant}e+{adj}"
     adj = len(sig) - 1 + exp
     if -6 <= adj <= 15:
         if adj >= 0:
@@ -297,9 +304,9 @@ def _to_cell(v: Any) -> tuple[Any, ...]:
         if math.isinf(v):
             return ("INF", 1 if v > 0 else -1)
         if v == 0.0:
-            return ("INT", 0)
+            return ("FLT", Decimal(0), True)
         if v.is_integer() and abs(v) <= _FLOAT_EXACT_INT_LIMIT:
-            return ("INT", int(v))
+            return ("FLT", Decimal(int(v)), True)
         return ("FLT", Decimal(str(v)), v.is_integer())
     if isinstance(v, str):
         return ("STR", v.strip().lower())
@@ -347,8 +354,12 @@ def _cell_exact_key(cell: tuple[Any, ...]) -> Any:
     """Hashable canonical key for exact comparison and fast-path hashing."""
     tag = cell[0]
     if tag == "DEC":
+        if _is_exact_integer_decimal(cell[1]):
+            return ("INT", _decimal_to_int(cell[1]))
         return ("NUM", _format_decimal(cell[1]))
     if tag == "FLT":
+        if cell[2] and _is_exact_integer_decimal(cell[1]):
+            return ("INT", _decimal_to_int(cell[1]))
         return ("NUM", _format_decimal(cell[1]))
     if tag == "STRUCT":
         return ("STRUCT", tuple((k, _cell_exact_key(v)) for k, v in cell[1]))
@@ -663,8 +674,9 @@ def _tokenize_sql(sql: str) -> list[_Token]:
             i = n if nl < 0 else nl + 1
             continue
 
-        # BigQuery # line comment
-        if ch == "#":
+        # BigQuery # line comment (avoid swallowing Postgres JSONB/geometric
+        # operators such as #>, #>>, #-, #=, ##)
+        if ch == "#" and not (i + 1 < n and text[i + 1] in (">", "-", "=", "#")):
             nl = text.find("\n", i + 1)
             i = n if nl < 0 else nl + 1
             continue
@@ -727,8 +739,14 @@ def _tokenize_sql(sql: str) -> list[_Token]:
 
         # Single-quoted string literal ('''...''' or '...')
         if ch == "'":
-            if text.startswith("'''", i):
+            is_quad_literal = (
+                text.startswith("''''", i)
+                and (i + 4 >= n or text[i + 4] in " \t\r\n,);|+=-/*<>!")
+            )
+            if text.startswith("'''", i) and not is_quad_literal:
                 end = _scan_triple_quoted(text, i, "'")
+                if end < 0:
+                    end = _scan_quoted(text, i, "'", allow_backslash=False)
             else:
                 # Try SQL-standard '' escape first; if a BigQuery \' escape was
                 # used and the next token would break, detect cleanly.
@@ -776,14 +794,28 @@ def _tokenize_sql(sql: str) -> list[_Token]:
             i = end
             continue
 
-        # Bracket-quoted identifier [col name] (SQLite / T-SQL)
+        # Bracket-quoted identifier [col name] (SQLite / T-SQL).
+        # Avoid swallowing Postgres/BigQuery/DuckDB/Snowflake array subscripts
+        # (`arr[0]`, `arr[OFFSET(0)]`) or array literals (`ARRAY[1, 2]`, `[1, 2]`).
         if ch == "[":
+            prev_is_subscript_base = (
+                i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_)`\"']")
+            )
+            prev_is_array_kw = bool(
+                tokens and tokens[-1].kind == "WORD" and tokens[-1].value == "array"
+            )
             close = text.find("]", i + 1)
-            if close < 0:
+            inner = text[i + 1:close] if close >= 0 else ""
+            looks_like_array_expr = (
+                close < 0
+                or not inner.strip()
+                or inner.strip().isdigit()
+                or any(bad in inner for bad in (",", "(", ")", "[", "'", '"', "\n"))
+            )
+            if prev_is_subscript_base or prev_is_array_kw or looks_like_array_expr:
                 tokens.append(_Token("OP", "[", "["))
                 i += 1
             else:
-                inner = text[i + 1:close]
                 tokens.append(_Token("IDENT", inner.lower(), text[i:close + 1]))
                 i = close + 1
             continue
@@ -1453,6 +1485,53 @@ def _rows_match_exact(
     return True
 
 
+def _match_bucket_tol(
+    eb: list[tuple[tuple[Any, ...], ...]],
+    ab: list[tuple[tuple[Any, ...], ...]],
+    rel_tol: Decimal,
+    abs_tol: Decimal,
+) -> bool:
+    """Exact bipartite/sorted tolerance matching for one non-numeric bucket."""
+    m = len(eb)
+    if m == 0:
+        return True
+    if m == 1:
+        return all(_cells_equal(ca, cb, rel_tol, abs_tol) for ca, cb in zip(eb[0], ab[0]))
+
+    # Fast O(m log m) sorted match when only one numeric column differs
+    num_cols = [
+        idx for idx in range(len(eb[0]))
+        if eb[0][idx][0] in _NUMERIC_TAGS
+    ]
+    nested_approx = any(
+        c[0] in ("STRUCT", "ARRAY") and _cell_has_approx(c)
+        for c in eb[0]
+    )
+    if len(num_cols) == 1 and not nested_approx:
+        nc = num_cols[0]
+        se = sorted(eb, key=lambda r: _cell_numeric_decimal(r[nc]))  # type: ignore[arg-type,return-value]
+        sa = sorted(ab, key=lambda r: _cell_numeric_decimal(r[nc]))  # type: ignore[arg-type,return-value]
+        if all(_cells_equal(re[nc], ra[nc], rel_tol, abs_tol) for re, ra in zip(se, sa)):
+            return True
+        # Pure non-integral FLT cells are monotone in 1D so sorted failure is final;
+        # mixed exact (INT/DEC) + approximate cells fall through to exact bipartite matching.
+        if (
+            all(r[nc][0] == "FLT" and not r[nc][2] for r in eb)
+            and all(r[nc][0] == "FLT" and not r[nc][2] for r in ab)
+        ):
+            return False
+
+    # General multi-column tolerance bipartite matching
+    adj: list[list[int]] = [[] for _ in range(m)]
+    for i, er in enumerate(eb):
+        for j, ar in enumerate(ab):
+            if all(_cells_equal(ca, cb, rel_tol, abs_tol) for ca, cb in zip(er, ar)):
+                adj[i].append(j)
+        if not adj[i]:
+            return False
+    return _max_bipartite_matching(m, m, adj) == m
+
+
 def _bag_match_tol(
     exp_rows: list[tuple[tuple[Any, ...], ...]],
     act_rows: list[tuple[tuple[Any, ...], ...]],
@@ -1482,7 +1561,11 @@ def _bag_match_tol(
         if len(eb) != len(ab):
             return False
 
-        # Cancel out exact-key matches in O(len(eb)) first
+        # Optimistic O(len(eb)) exact-key cancellation fast path.
+        # Because numeric tolerance is non-transitive (e.g. {1.000009, 1.000018}
+        # vs {1.0, 1.000009}), greedy cancellation can leave an unmatchable
+        # remainder even when a valid full matching exists. If the reduced
+        # remainder fails, fall back to full uncancelled matching on (eb, ab).
         exp_exact = Counter(tuple(_cell_exact_key(c) for c in r) for r in eb)
         act_exact = Counter(tuple(_cell_exact_key(c) for c in r) for r in ab)
         common = exp_exact & act_exact
@@ -1503,57 +1586,28 @@ def _bag_match_tol(
                     need_a[k] -= 1
                 else:
                     rem_a.append(r)
-        else:
-            rem_e, rem_a = eb, ab
-
-        m = len(rem_e)
-        if m == 0:
-            continue
-        if m == 1:
-            if not all(_cells_equal(ca, cb, rel_tol, abs_tol) for ca, cb in zip(rem_e[0], rem_a[0])):
-                return False
-            continue
-
-        # Fast path when all remaining rows on each side are identical duplicates
-        # (e.g., 20 identical float rows matching 20 slightly jittered float rows)
-        if len(exp_exact - common) == 1 and len(act_exact - common) == 1:
-            if not all(_cells_equal(ca, cb, rel_tol, abs_tol) for ca, cb in zip(rem_e[0], rem_a[0])):
-                return False
-            continue
-
-        # Fast O(m log m) sorted match when only one numeric column differs
-        num_cols = [
-            idx for idx in range(len(rem_e[0]))
-            if rem_e[0][idx][0] in _NUMERIC_TAGS
-        ]
-        nested_approx = any(
-            c[0] in ("STRUCT", "ARRAY") and _cell_has_approx(c)
-            for c in rem_e[0]
-        )
-        if len(num_cols) == 1 and not nested_approx:
-            nc = num_cols[0]
-            se = sorted(rem_e, key=lambda r: _cell_numeric_decimal(r[nc]))  # type: ignore[arg-type,return-value]
-            sa = sorted(rem_a, key=lambda r: _cell_numeric_decimal(r[nc]))  # type: ignore[arg-type,return-value]
-            if all(_cells_equal(re[nc], ra[nc], rel_tol, abs_tol) for re, ra in zip(se, sa)):
+            if not rem_e:
                 continue
-            # Pure non-integral FLT cells are monotone in 1D so sorted failure is final;
-            # mixed exact (INT/DEC) + approximate cells fall through to exact bipartite matching.
             if (
-                all(r[nc][0] == "FLT" and not r[nc][2] for r in rem_e)
-                and all(r[nc][0] == "FLT" and not r[nc][2] for r in rem_a)
+                len(exp_exact - common) == 1
+                and len(act_exact - common) == 1
+                and all(_cells_equal(ca, cb, rel_tol, abs_tol) for ca, cb in zip(rem_e[0], rem_a[0]))
             ):
+                continue
+            if _match_bucket_tol(rem_e, rem_a, rel_tol, abs_tol):
+                continue
+            # Optimistic exact cancellation failed: verify full uncancelled bucket.
+            if not _match_bucket_tol(eb, ab, rel_tol, abs_tol):
                 return False
-
-        # General multi-column tolerance bipartite matching
-        adj: list[list[int]] = [[] for _ in range(m)]
-        for i, er in enumerate(rem_e):
-            for j, ar in enumerate(rem_a):
-                if all(_cells_equal(ca, cb, rel_tol, abs_tol) for ca, cb in zip(er, ar)):
-                    adj[i].append(j)
-            if not adj[i]:
+        else:
+            if (
+                len(exp_exact) == 1
+                and len(act_exact) == 1
+                and all(_cells_equal(ca, cb, rel_tol, abs_tol) for ca, cb in zip(eb[0], ab[0]))
+            ):
+                continue
+            if not _match_bucket_tol(eb, ab, rel_tol, abs_tol):
                 return False
-        if _max_bipartite_matching(m, m, adj) != m:
-            return False
 
     return True
 
@@ -1911,8 +1965,6 @@ def _match_columns_tol(
         else:
             a_group_cols[gid].append(c)
         a_gid_of_col.append(gid)
-
-    num_ag = len(a_group_cols)
 
     # Group identical expected column vectors for symmetry breaking
     e_key_to_gid: dict[tuple[Any, ...], int] = {}

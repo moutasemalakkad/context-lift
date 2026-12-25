@@ -183,7 +183,8 @@ def _routing_report(rows, n_snapped=0):
     from context_lift.routing import RoutingReport, RoutingResult
     results = []
     for id_, gold, pred, raw, snapped in rows:
-        gd, _, _ = gold.rpartition("."); pd, _, _ = pred.rpartition(".")
+        gd, _, _ = gold.rpartition(".")
+        pd, _, _ = pred.rpartition(".")
         results.append(RoutingResult(id=id_, question=f"q {id_}", gold_table=gold, pred_table=pred,
                                      raw_prediction=raw, snapped=snapped,
                                      dataset_correct=(gd == pd and pred != ""),

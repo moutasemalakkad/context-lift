@@ -165,17 +165,20 @@ def report_reproduces_break(
     *,
     adjusted: bool = False,
 ) -> bool:
-    """Return True when `report` shows `question_id` failed to pass a strict
-    majority of scored repetitions (i.e. the break still reproduces).
+    """Return True when `report` shows `question_id` failed a strict majority
+    of scored repetitions (i.e. the break still reproduces).
 
-    Returns False when no scored rows exist for `question_id` (e.g. all
-    repetitions were excluded or answered by stored-example lookups).
+    Requires strictly more failures than passes (`failed > passed`) so an exact
+    50/50 split on even `k` (e.g. 1/2 or 2/4) is not asymmetrically convicted
+    as a deterministic break. Returns False when no scored rows exist for
+    `question_id` (e.g. all repetitions were excluded or answered by
+    stored-example lookups).
     """
     passed, scored = report_pass_counts(report, question_id, adjusted=adjusted)
     if scored == 0:
         return False
-    right = passed * 2 > scored
-    return not right
+    failed = scored - passed
+    return failed > passed
 
 
 def make_reproduces(
@@ -392,7 +395,7 @@ def bisect_question(
     model: str = "LATEST_GA_MODEL",
     k: int = DEFAULT_REPS,
     verify_removal: bool = True,
-    check_empty: bool = False,
+    check_empty: bool = True,
     extra_columns: str = "reject",
     adjusted: bool = False,
     build_arm_fn=None,

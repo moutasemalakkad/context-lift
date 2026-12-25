@@ -33,8 +33,10 @@ say so.
 """
 from __future__ import annotations
 
+import re as _re
+
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 # The linter checks each perturbation is meant to trip. Empty means the defect
 # is invisible to the linter by design -- which is itself the finding, because
@@ -312,8 +314,6 @@ def plan_text(injected: list[Injected], clean_arm_id: str,
 #   - non-carcinogenic molecules refers to label = '-'; chlorine atoms ...
 # The quoted literals are the decoding a schema cannot give, which is what
 # makes the positive control below load-bearing.
-
-import re as _re
 
 _QUOTED = _re.compile(r"'[^']*'")
 _REFERS = _re.compile(r"^- ([^;]{3,60}?) refers to ", _re.M)

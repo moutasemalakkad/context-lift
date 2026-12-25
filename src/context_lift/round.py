@@ -251,11 +251,12 @@ class RoundResult:
         gap = self.gap()
         if gap is not None:
             point, low, high = gap
-            # A zero-width interval is not a precise zero. It is what the
-            # formula returns when the two arms never disagreed on any
-            # question, and printing "[+0.0, +0.0]" alone reads as the most
-            # certain measurement on the page instead of the emptiest.
-            if low == high == 0.0:
+            no_disagreements = (
+                self.curate is not None and self.holdout is not None
+                and (self.curate.mcnemar.b + self.curate.mcnemar.c == 0)
+                and (self.holdout.mcnemar.b + self.holdout.mcnemar.c == 0)
+            )
+            if no_disagreements or low == high == 0.0:
                 why = (". The two arms never disagreed on any question, in "
                        "either set, so there is nothing to compare rather "
                        "than a gap measured at zero")
@@ -435,24 +436,35 @@ def _project_of(table: str) -> str:
     return parts[0] if len(parts) >= 3 else ""
 
 
-# A three-part table name in SQL, backticked or bare. `tables_named` cannot
-# be reused here: it returns `dataset.table` and DROPS the project, which is
-# the very thing this check needs. That is not a bug in it -- every other
-# caller wants the two-part key -- but it does mean the project has to be
-# extracted separately rather than compared later.
-_QUALIFIED = re.compile(
-    r"`([A-Za-z][\w-]*)\.([\w-]+)\.([\w-]+)`"        # `project.dataset.table`
-    r"|(?<![\w.`])([A-Za-z][\w-]*)\.([\w-]+)\.([\w-]+)(?![\w.`])")
+_STRIP_COMMENTS_AND_STRINGS = re.compile(
+    r"--[^\n]*|/\*.*?\*/|'(?:''|\\.|[^'])*'", re.DOTALL
+)
+_BACKTICK_QUALIFIED = re.compile(
+    r"`([A-Za-z][\w-]*)\.([\w-]+)\.([\w-]+)`"
+)
+_FROM_JOIN_BARE_QUALIFIED = re.compile(
+    r"\b(?:FROM|JOIN)\s+(?:"
+    r"\"([A-Za-z][\w-]*)\"\s*\.\s*\"([\w-]+)\"\s*\.\s*\"([\w-]+)\""
+    r"|([A-Za-z][\w-]*)\.([\w-]+)\.([\w-]+)(?![\w.`])"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def projects_named(sql: str) -> set[str]:
-    """Every project a SQL statement names explicitly, lower case.
+    """Every project a SQL statement names explicitly in table references, lower case.
 
     Empty when the SQL names none, which is the ordinary case: a gold
-    written `dataset.table` has said nothing about which project.
+    written `dataset.table` has said nothing about which project. Only scans
+    backticked 3-part names and `FROM`/`JOIN` 3-part table references outside
+    comments/strings so BigQuery STRUCT field paths (`o.customer.region`) are
+    never misread as project names.
     """
+    cleaned = _STRIP_COMMENTS_AND_STRINGS.sub(" ", sql or "")
     found = set()
-    for match in _QUALIFIED.finditer(sql or ""):
+    for match in _BACKTICK_QUALIFIED.finditer(cleaned):
+        found.add(match.group(1).lower())
+    for match in _FROM_JOIN_BARE_QUALIFIED.finditer(cleaned):
         project = match.group(1) or match.group(4)
         if project:
             found.add(project.lower())
@@ -544,11 +556,11 @@ def _ask_arm(golds: list[Gold], arm: Arm, ask, k: int,
              budget_state: dict | None = None) -> list[tuple]:
     """Every question to one arm, K times, as scoring tuples.
 
-    The id carries the repetition, because `ablate` collapses repetitions of
-    one question to a majority vote and needs to know which is which. A
-    question the model refused keeps its row with an empty prediction: a
-    refusal is a wrong answer, not a missing one, and dropping it would move
-    the denominator.
+    The id carries the repetition, because `ablate` clusters repetitions of
+    one question into per-question pass-rate differences d_i and needs to
+    know which is which. A question the model refused keeps its row with an
+    empty prediction: a refusal is a wrong answer, not a missing one, and
+    dropping it would move the denominator.
     """
     done = done or {}
     answers = answers if answers is not None else {}
@@ -639,11 +651,18 @@ def _lookups(control_rows: list[tuple], treatment_rows: list[tuple],
     difference a lift. On the run of 2026-09-10 that mistake read as
     "-24.6 points, 17 broke" when nothing had broken at all.
     """
-    found = set()
+    base_looked_up: set[str] = set()
     for rows, arm_id in ((control_rows, control_id), (treatment_rows, treatment_id)):
         for scored_id, *_rest in rows:
             record = answers.get((arm_id, scored_id)) or {}
             if str(record.get("matched_example") or "").strip():
+                base_looked_up.add(scored_id.split(REPEAT_MARKER)[0])
+    if not base_looked_up:
+        return set()
+    found: set[str] = set()
+    for rows in (control_rows, treatment_rows):
+        for scored_id, *_rest in rows:
+            if scored_id.split(REPEAT_MARKER)[0] in base_looked_up:
                 found.add(scored_id)
     return found
 
@@ -775,6 +794,11 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     by_id = {g.id: g for g in golds}
     curate = [by_id[i] for i in curate_ids]
     holdout = [by_id[i] for i in holdout_ids]
+    if not holdout:
+        raise SystemExit(
+            f"{len(golds)} golds all landed in the curate set at a holdout "
+            f"share of {holdout_fraction}. There is nothing held out, so there "
+            "is no verdict to give (refused before making any model calls)")
 
     # The gates defend the held-out questions. The curate set is allowed to be
     # in the context, and is where worked examples come from.
@@ -885,12 +909,15 @@ def run(golds: list[Gold], control: Arm, treatment: Arm, ask, executor,
     gates.append(stored_example_lookups(lookups.get("holdout", []),
                                         lookups.get("curate", [])))
 
-    # And whether the agent wrote anything at all. Also only knowable after
-    # the calls, and also a gate rather than a footnote: a round where most
-    # answers are empty measured nothing, and saying UNDERPOWERED there
-    # names the sample size as the problem when the sample size was fine.
-    empty = sum(1 for record in answers.values()
-                if not (record.get("pred_sql") or "").strip())
+    # And whether the agent wrote anything at all. Explicit REFUSED answers
+    # are intentional safety/ambiguity abstentions (graded wrong in Pareto
+    # metrics) rather than transport/setup empty-SQL failures, so exclude
+    # explicit REFUSED from the empty-SQL setup failure counter.
+    empty = sum(
+        1 for record in answers.values()
+        if not (record.get("pred_sql") or "").strip()
+        and str(record.get("error_class") or "").strip().upper() != REFUSED
+    )
     gates.append(answers_with_no_sql(empty, len(answers)))
 
     # What the arms returned, read against the answer key and against the

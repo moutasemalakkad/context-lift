@@ -24,8 +24,6 @@ Covers defects S1, S2, S5, S6, S7, S11, F-15, and VM-02:
 """
 from __future__ import annotations
 
-import json
-import math
 import pathlib
 import random
 import subprocess
@@ -58,7 +56,6 @@ from context_lift.harness import (
     evaluate,
 )
 from context_lift.metrics import (
-    cluster_paired_interval,
     cluster_sign_flip_p,
     independent_difference_interval,
     mcnemar_exact,
@@ -75,7 +72,6 @@ from context_lift.power import (
     power,
     questions_needed,
     questions_to_prove_rates,
-    rates_for,
     smallest_resolvable,
 )
 from context_lift.routing import (

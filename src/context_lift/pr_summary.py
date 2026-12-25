@@ -174,13 +174,23 @@ def _escape_md_links_and_brackets(raw: str) -> str:
 
 
 def _escape_markdown(text: Any) -> str:
-    """Escape HTML tags/comments, Markdown links/images, GitHub @mentions, and line breaks."""
+    """Escape HTML tags/comments, Markdown links/images, backticks, GitHub @mentions, and line breaks."""
     raw = str(text or "")
     raw = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     raw = raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    raw = raw.replace("`", "\\`")
     raw = _escape_md_links_and_brackets(raw)
     raw = _AT_MENTION_RE.sub("@\u200b", raw)
     return raw.strip()
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _escape_cell(text: Any) -> str:
@@ -959,9 +969,11 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
 
         safety_word = rd.get("safety") or holdout_section.get("safety")
         if not safety_word and (fixed_cnt is not None or broke_cnt is not None):
-            bc = int(broke_cnt or 0)
-            fc = int(fixed_cnt or 0)
-            safety_word = "SAFE" if bc == 0 else ("REGRESSION" if fc == 0 else "MIXED")
+            from .ablate import safety_word as _compute_safety_word
+
+            bc = _safe_int(broke_cnt, 0)
+            fc = _safe_int(fixed_cnt, 0)
+            safety_word = _compute_safety_word(fc, bc, None, _safe_int(n_q, fc + bc))[0]
 
         return {
             "ruling": str(rd.get("verdict") or rd.get("ruling") or "NOT RUN"),
@@ -1086,13 +1098,14 @@ def _normalize_verdict_dict(verdict_dict: Mapping[str, Any]) -> dict[str, Any]:
         if unpaired:
             caveats.append(f"{len(unpaired)} unpaired question(s) excluded")
 
-        fixed_cnt = len(fixed_ids) if fixed_ids else int(mc.get("c", 0))
-        broke_cnt = len(broke_ids) if broke_ids else int(mc.get("b", 0))
-        safety_word = (
-            str(verdict_dict.get("safety"))
-            if verdict_dict.get("safety")
-            else ("SAFE" if broke_cnt == 0 else ("REGRESSION" if fixed_cnt == 0 else "MIXED"))
-        )
+        fixed_cnt = len(fixed_ids) if per_q else (len(fixed_ids) if fixed_ids else _safe_int(mc.get("c"), 0))
+        broke_cnt = len(broke_ids) if per_q else (len(broke_ids) if broke_ids else _safe_int(mc.get("b"), 0))
+        if verdict_dict.get("safety"):
+            safety_word = str(verdict_dict.get("safety"))
+        else:
+            from .ablate import safety_word as _compute_safety_word
+
+            safety_word = _compute_safety_word(fixed_cnt, broke_cnt, None, _safe_int(n_q, fixed_cnt + broke_cnt))[0]
 
         return {
             "ruling": str(ruling),
@@ -1850,7 +1863,7 @@ def load_pr_summary_inputs(
         conflicts=conflicts,
         cost=cost_data or None,
         rule_diffs=rule_diffs,
-        domain=domain,
+        domain=resolved_domain,
     )
 
 

@@ -34,7 +34,7 @@ from dataclasses import dataclass
 import difflib
 import re
 
-from .metrics import Proportion, proportion, wilson_interval_rate
+from .metrics import Proportion, clustered_proportion, proportion
 
 # A routing row: (id, question, gold_table, predicted_table).
 RoutingRow = tuple[str, str, str, str]
@@ -201,38 +201,8 @@ def _clustered_proportion(
     sizes_per_question: list[int],
     confidence: float = 0.95,
 ) -> Proportion:
-    """Ratio-estimator proportion with a question-level clustered Wilson CI.
-
-    Tables within the same question are correlated (clustered by question), so
-    a pooled Wilson interval over total table mentions treats them as
-    independent Bernoulli trials and understates CI width by up to sqrt(m).
-    Computes Cochran's cluster-robust ratio variance to obtain a Rao-Scott
-    effective sample size `n_eff <= n_total_tables`, then builds a Wilson
-    interval at `n_eff` (strictly in [0, 1], defaulting to `n_questions`
-    effective trials when the rate sits on the boundary 0 or 1).
-    """
-    active = [(h, m) for h, m in zip(hits_per_question, sizes_per_question) if m > 0]
-    total_hits = sum(h for h, _ in active)
-    total_size = sum(m for _, m in active)
-    if total_size == 0 or not active:
-        return Proportion(k=0, n=0, point=0.0, low=0.0, high=1.0)
-    p_hat = total_hits / total_size
-    n_clusters = len(active)
-    if n_clusters == 1:
-        n_eff = 1.0
-    else:
-        v_srs = p_hat * (1.0 - p_hat) / total_size
-        if v_srs <= 0.0:
-            # Boundary rate (0 or 1): worst-case rho = 1 gives 1 effective
-            # trial per question rather than per table mention.
-            n_eff = float(n_clusters)
-        else:
-            sum_sq = sum((h - p_hat * m) ** 2 for h, m in active)
-            v_cluster = (n_clusters / ((n_clusters - 1) * total_size * total_size)) * sum_sq
-            deff = max(1.0, v_cluster / v_srs)
-            n_eff = min(float(total_size), total_size / deff)
-    low, high = wilson_interval_rate(p_hat, n_eff, confidence)
-    return Proportion(k=total_hits, n=total_size, point=p_hat, low=low, high=high)
+    """Ratio-estimator proportion with a question-level clustered Wilson CI."""
+    return clustered_proportion(hits_per_question, sizes_per_question, confidence)
 
 
 @dataclass(frozen=True)

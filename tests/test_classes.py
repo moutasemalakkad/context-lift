@@ -105,7 +105,7 @@ def test_a_class_doing_work_reads_as_positive_not_negative():
     """The sign is the thing a reader gets backwards. The arithmetic produces
     "removing examples scored -8"; what a person needs is "examples are worth
     +8". The report flips it and the raw field keeps the arithmetic."""
-    from context_lift.classes import price, priced_text
+    from context_lift.classes import price
 
     full = report(40, 74)          # the arm with everything
     without = report(28, 74)       # worse without the class

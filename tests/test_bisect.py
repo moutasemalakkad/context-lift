@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import pathlib
 
-from context_lift.bisect import (Rule, arms_needed, broke_in_run, find,
+from context_lift.bisect import (arms_needed, broke_in_run, find,
                                  record_spent,
                                  refusal, rules_in, spec_with, spend_note)
 from context_lift.export import Spec, TableSchema

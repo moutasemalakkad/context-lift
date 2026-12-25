@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import pathlib
 import threading
 
@@ -43,6 +44,7 @@ from .metrics import Proportion, proportion
 
 # Verdicts beyond the comparator's own (MATCH/MISMATCH/EMPTY_ONE/EMPTY_BOTH).
 GOLD_ERROR = "GOLD_ERROR"
+GOLD_EMPTY = "GOLD_EMPTY"
 PRED_ERROR = "PRED_ERROR"
 REFUSED = "REFUSED"
 ROW_CAP_HIT = "ROW_CAP_HIT"
@@ -55,8 +57,9 @@ PRED_ROW_CAP_EXCEEDED = "PRED_ROW_CAP_EXCEEDED"
 VERDICT_MEANINGS = {
     "MATCH": "the same rows as the answer key",
     "MISMATCH": "ran, but returned different rows",
-    "EMPTY_ONE": "one side returned no rows and the other returned some",
+    "EMPTY_ONE": "the prediction returned no rows while the answer key returned some",
     "EMPTY_BOTH": "both sides returned no rows, so nothing was measured",
+    "GOLD_EMPTY": "the answer key returned no rows, so it cannot grade predictions",
     "PRED_ERROR": "the agent's query did not run",
     "REFUSED": "the agent refused to answer rather than emitting SQL",
     "GOLD_ERROR": "the answer key's own query did not run",
@@ -115,12 +118,17 @@ ROWS_PREVIEW_CAP = 5
 
 
 def _jsonable(row: dict) -> dict:
-    """Cells that json.dumps accepts; dates and decimals become their str."""
-    return {
-        key: value if isinstance(value, (int, float, str, bool)) or value is None
-        else str(value)
-        for key, value in row.items()
-    }
+    """Cells that strict RFC 8259 json.dumps accepts; NaN/Inf, dates, and
+    decimals become their string representation."""
+    out: dict = {}
+    for key, value in row.items():
+        if value is None or isinstance(value, (bool, int, str)):
+            out[key] = value
+        elif isinstance(value, float):
+            out[key] = value if math.isfinite(value) else str(value)
+        else:
+            out[key] = str(value)
+    return out
 
 
 def _rows_preview(gold_rows: list[dict], pred_rows: list[dict]) -> dict:
@@ -475,13 +483,23 @@ def _evaluate_one(
                               f"matched after ignoring {extra} extra column(s)")
     if verdict == "EMPTY_BOTH":
         return QuestionResult(
-            id_, question, verdict, None, None, False, "", "both empty — excluded"
+            id_, question, verdict, None, None, False, "", "both empty: excluded"
+        )
+    if verdict == "EMPTY_ONE" and len(gold.rows) == 0:
+        # Exclusion must depend ONLY on the gold oracle, never on the prediction.
+        # A 0-row gold is an oracle defect (the gate should remove it); excluding
+        # it unconditionally prevents outcome-dependent missingness where an arm
+        # returning 0 rows is excluded while an arm returning >0 rows is graded wrong.
+        return QuestionResult(
+            id_, question, GOLD_EMPTY, None, None, False, "",
+            "gold returned no rows: excluded (oracle defect)",
         )
     if verdict == "MATCH":
         return QuestionResult(id_, question, verdict, True, True, False, "", "")
 
-    # MISMATCH or EMPTY_ONE: wrong by the exact comparator. The one-sided judge
-    # may still upgrade it, but only to MATCH, and only if a backend was given.
+    # MISMATCH or EMPTY_ONE (with non-empty gold): wrong by the exact comparator.
+    # The one-sided judge may still upgrade it, but only to MATCH, and only if
+    # a backend was given.
     preview = _rows_preview(gold.rows, pred.rows)
     if judge_backend is None:
         return QuestionResult(
@@ -500,7 +518,7 @@ def _evaluate_one(
         id_, question, verdict,
         execution_correct=False,
         adjusted_correct=jv.equivalent,
-        judged=True,
+        judged=bool(jv.verdict),
         judge_verdict=jv.verdict,
         detail=jv.reason,
         rows_preview=preview,

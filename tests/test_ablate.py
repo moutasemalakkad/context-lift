@@ -218,9 +218,10 @@ def test_pooled_ids_stay_unique_so_the_paired_test_lines_up():
     assert [r.id for r in pooled.results] == ["q1#rep0", "q1#rep1"]
 
 
-def test_pooling_finds_a_lift_no_single_rep_can():
-    # The real shape from an engagement: each rep fixes 1-3 questions and none
-    # reaches p<0.05 alone, because 4 discordant pairs is the floor for 0.125.
+def test_pooling_defended_significance_resists_pseudoreplication_and_gains_power_across_questions():
+    # Only 3 distinct questions move (q1, q2, q3): pooling 3 reps inflates
+    # observation-level McNemar to p < 0.05, but the defended clustered test
+    # correctly stays non-significant (min 2-sided p on 3 clusters is 0.25).
     weak = [_report([(f"q{i}", i < 2) for i in range(19)]),
             _report([(f"q{i}", i < 1) for i in range(19)]),
             _report([(f"q{i}", i < 3) for i in range(19)])]
@@ -229,7 +230,24 @@ def test_pooling_finds_a_lift_no_single_rep_can():
     for a, b in zip(weak, strong):
         assert not ablate(a, b).significant        # no single rep can
 
-    assert ablate(pool(weak), pool(strong)).significant   # pooled, it can
+    pooled_small = ablate(pool(weak), pool(strong))
+    assert pooled_small.mcnemar.p_value < 0.05     # optimistic pooled p
+    assert pooled_small.defended.p_value == 0.25   # exact on 3 clusters
+    assert not pooled_small.significant            # defended refuses pseudoreplication
+
+    # When 6+ distinct questions genuinely gain across reps (even partially so
+    # each individual rep sees only 4 fixes and misses p < 0.05), pooling DOES
+    # recover defended cluster-level significance.
+    base_reps = [_report([(f"q{i}", False) for i in range(19)]) for _ in range(3)]
+    treat_reps = [
+        _report([(f"q{i}", i in (0, 1, 2, 3)) for i in range(19)]),
+        _report([(f"q{i}", i in (2, 3, 4, 5)) for i in range(19)]),
+        _report([(f"q{i}", i in (0, 1, 4, 5)) for i in range(19)]),
+    ]
+    for a, b in zip(base_reps, treat_reps):
+        assert not ablate(a, b).significant        # each single rep has 4 fixes -> p = 0.125
+    pooled_real = ablate(pool(base_reps), pool(treat_reps))
+    assert pooled_real.significant                 # 6 distinct clusters moved -> p = 0.03125
 
 
 def test_pooling_refuses_reports_over_different_questions():
@@ -436,8 +454,9 @@ def test_a_small_set_prints_both_resolution_numbers():
     assert report.mcnemar.p_value == 0.625 and report.lift == pytest.approx(0.10)
     assert report.verdict_sentences() == [
         "at 20 questions this set could not have shown a 10-point lift even if "
-        "nothing broke, and about 60 questions could; to prove the +10.0% seen "
-        "here you would need about 84 questions"]
+        "nothing broke, and about 60 questions could; to reach significance on "
+        "the +10.0% seen here you would need about 84 questions "
+        "(threshold size; plan higher for 80% power)"]
     assert report.verdict_sentences()[0] in report.summary()
 
 

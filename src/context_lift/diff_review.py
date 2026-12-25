@@ -26,10 +26,10 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
-import os
 import pathlib
-from collections.abc import Mapping, Sequence
+import secrets
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,7 +38,13 @@ from .backends_db import executor_dialect, make_executor
 from .compare import compare
 from .csv_safe import csv_safe_row, strip_csv_guard, strip_csv_guard_row
 from .executor import DEFAULT_ROW_CAP, DEFAULT_TIMEOUT_SECONDS, ExecResult, is_read_only
-from .metrics import mcnemar_exact, paired_difference_interval
+from .io_atomic import atomic_write_json, atomic_write_text
+from .metrics import (
+    cluster_paired_interval,
+    cluster_sign_flip_p,
+    mcnemar_exact,
+    paired_difference_interval,
+)
 from .review import COLUMN_ORDER, NO, YES
 from .steward_review import (
     COMMENT_COLUMN,
@@ -50,6 +56,7 @@ from .workspace import redact_uri_secrets
 DIFF_KEY_FILENAME = ".diff_key.json"
 DEFAULT_BLIND_SEED = "contextlift-diff-v1"
 MATCH_VERDICTS = frozenset({"MATCH", "EMPTY_BOTH"})
+EQUIVALENT_LABELS = frozenset({"both_equivalent", "equivalent", "tie"})
 
 
 class DiffReviewError(ValueError):
@@ -114,13 +121,17 @@ class DiffVerdictResult:
     fixed_ids: list[str] = field(default_factory=list)
     broke_ids: list[str] = field(default_factory=list)
     neither_ids: list[str] = field(default_factory=list)
+    equivalent_ids: list[str] = field(default_factory=list)
     golds_exhaust_path: str = ""
     needs_gold_path: str = ""
     floor_changed: int | None = None
     floor_total: int | None = None
+    n_questions: int | None = None
+    n_reps: int | None = None
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "method": self.method,
             "verdict": self.verdict,
             "safety": self.safety,
@@ -131,6 +142,7 @@ class DiffVerdictResult:
             "fixed": self.fixed,
             "broke": self.broke,
             "neither": self.neither,
+            "equivalent": len(self.equivalent_ids),
             "lift_points": round(self.lift_points, 4),
             "ci_low_points": round(self.ci_low_points, 4),
             "ci_high_points": round(self.ci_high_points, 4),
@@ -141,25 +153,45 @@ class DiffVerdictResult:
             "fixed_ids": list(self.fixed_ids),
             "broke_ids": list(self.broke_ids),
             "neither_ids": list(self.neither_ids),
+            "equivalent_ids": list(self.equivalent_ids),
             "golds_exhaust_path": self.golds_exhaust_path,
             "needs_gold_path": self.needs_gold_path,
             "floor_changed": self.floor_changed,
             "floor_total": self.floor_total,
+            "warnings": list(self.warnings),
         }
+        if self.n_questions is not None:
+            out["n_questions"] = self.n_questions
+        if self.n_reps is not None:
+            out["n_reps"] = self.n_reps
+        return out
 
 
 def _read_prediction_rows(path: str | pathlib.Path) -> list[dict[str, str]]:
     p = pathlib.Path(path)
     if not p.is_file():
         raise DiffReviewError(f"predictions CSV does not exist: {p}")
-    with p.open(newline="", encoding="utf-8") as handle:
+    with p.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         cols = set(reader.fieldnames or [])
         if "id" not in cols or "pred_sql" not in cols:
             raise DiffReviewError(
                 f"{p} must contain 'id' and 'pred_sql' columns (found: {sorted(cols)})"
             )
-        return [strip_csv_guard_row(dict(r)) for r in reader if (r.get("id") or "").strip()]
+        rows = [strip_csv_guard_row(dict(r)) for r in reader if (r.get("id") or "").strip()]
+    seen: set[str] = set()
+    dups: list[str] = []
+    for r in rows:
+        rid = (r.get("id") or "").strip()
+        if rid in seen:
+            dups.append(rid)
+        seen.add(rid)
+    if dups:
+        shown = ", ".join(dups[:5])
+        raise DiffReviewError(
+            f"{p} contains duplicate question ID(s) ({shown}); deduplicate or tag repetitions with #repN first"
+        )
+    return rows
 
 
 class _DbPool:
@@ -190,6 +222,17 @@ class _DbPool:
             raise DiffReviewError(
                 f"--db {self._db} is a directory, so prediction rows must carry a non-empty 'db_id' column"
             )
+        if (
+            "/" in db_id
+            or "\\" in db_id
+            or ".." in db_id
+            or db_id.startswith(".")
+            or "\x00" in db_id
+        ):
+            raise DiffReviewError(
+                f"invalid db_id {db_id!r}: path separators and traversal segments are refused"
+            )
+        root_resolved = self._db_path.resolve()
         candidates = (
             self._db_path / f"{db_id}.sqlite",
             self._db_path / f"{db_id}.sqlite3",
@@ -202,10 +245,18 @@ class _DbPool:
             self._db_path / db_id / f"{db_id}.duckdb",
         )
         for cand in candidates:
-            if cand.is_file():
-                if cand.suffix.lower() in (".duckdb", ".ddb"):
-                    return f"duckdb://{cand}"
-                return str(cand)
+            try:
+                resolved = cand.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root_resolved):
+                raise DiffReviewError(
+                    f"db_id {db_id!r} resolves outside --db directory {self._db}"
+                )
+            if resolved.is_file():
+                if resolved.suffix.lower() in (".duckdb", ".ddb"):
+                    return f"duckdb://{resolved}"
+                return str(resolved)
         raise DiffReviewError(
             f"no SQLite or DuckDB database found for db_id={db_id!r} inside {self._db}"
         )
@@ -236,10 +287,10 @@ class _DbPool:
 def _exec_safe(executor, sql: str) -> ExecResult:
     cleaned = (sql or "").strip()
     if not cleaned:
-        return ExecResult(ok=False, rows=[], error="empty SQL")
+        return ExecResult(rows=[], error="empty SQL")
     dialect = executor_dialect(executor)
     if not is_read_only(cleaned, dialect=dialect):
-        return ExecResult(ok=False, rows=[], error="refused: non-read-only SQL")
+        return ExecResult(rows=[], error="refused: non-read-only SQL")
     return executor.execute(cleaned)
 
 
@@ -249,10 +300,16 @@ def _answers_equal_symmetric(
     res2: ExecResult,
     sql2: str,
 ) -> bool:
-    """True iff two execution results are equivalent under symmetric compare()."""
+    """True iff two execution results are equivalent under symmetric compare().
+
+    Never declares two truncated results equal: if either side hit the row cap,
+    the unreturned tail could differ, so route the pair to human review.
+    """
     if not res1.ok and not res2.ok:
         return True
     if res1.ok != res2.ok:
+        return False
+    if res1.truncated or res2.truncated:
         return False
     v12 = compare(res1, res2, sql1)
     if v12 not in MATCH_VERDICTS:
@@ -267,13 +324,7 @@ def _blind_slot_is_treatment(question_id: str, seed: str = DEFAULT_BLIND_SEED) -
 
 
 def _write_key_file(path: pathlib.Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    if os.name != "nt":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    atomic_write_json(path, data, indent=2, mode=0o600)
 
 
 def prepare_diff(
@@ -284,13 +335,14 @@ def prepare_diff(
     out_dir: str | pathlib.Path = "diff_review",
     floor_csv: str | pathlib.Path | None = None,
     render_html: bool = False,
-    seed: str = DEFAULT_BLIND_SEED,
+    seed: str | None = None,
     timeout: float | None = None,
     row_cap: int = DEFAULT_ROW_CAP,
     db_role: str | None = None,
 ) -> DiffPrepareResult:
     """Execute both prediction CSVs read-only, filter to changed answers via
     symmetric compare(), and write blinded `diff.csv` + hidden `.diff_key.json`."""
+    effective_seed = seed if seed is not None else secrets.token_hex(16)
     ctrl_rows = _read_prediction_rows(control_csv)
     treat_rows = _read_prediction_rows(treatment_csv)
     ctrl_by_id = {(r.get("id") or "").strip(): r for r in ctrl_rows}
@@ -349,7 +401,7 @@ def prepare_diff(
                 n_unchanged += 1
                 continue
 
-            a_is_treat = _blind_slot_is_treatment(qid, seed=seed)
+            a_is_treat = _blind_slot_is_treatment(qid, seed=effective_seed)
             if a_is_treat:
                 arm_a, sql_a, res_a = "treatment", t_sql, t_res
                 arm_b, sql_b, res_b = "control", c_sql, c_res
@@ -370,6 +422,8 @@ def prepare_diff(
                 "sql_b_sha256": sha_b,
                 "ok_a": bool(res_a.ok),
                 "ok_b": bool(res_b.ok),
+                "truncated_a": bool(res_a.truncated),
+                "truncated_b": bool(res_b.truncated),
             }
 
             for slot, slot_sql, slot_res, slot_sha in (
@@ -381,12 +435,20 @@ def prepare_diff(
                 row["id"] = row_id
                 row["question"] = f"[Option {slot}] {question}" if question else f"[Option {slot}] {qid}"
                 row["gold_sql"] = slot_sql
-                row["gate_status"] = "" if slot_res.ok else "EXEC_FAIL"
-                row["gate_detail"] = (
-                    f"Blinded pair {qid}: Option {slot} of 2"
-                    if slot_res.ok
-                    else f"Blinded pair {qid}: Option {slot} failed to execute ({slot_res.error})"
-                )
+                if not slot_res.ok:
+                    row["gate_status"] = "EXEC_FAIL"
+                    row["gate_detail"] = (
+                        f"Blinded pair {qid}: Option {slot} failed to execute ({slot_res.error})"
+                    )
+                elif slot_res.truncated:
+                    row["gate_status"] = "TRUNCATED"
+                    row["gate_detail"] = (
+                        f"Blinded pair {qid}: Option {slot} hit the row cap "
+                        f"({len(slot_res.rows)} rows shown; output truncated)"
+                    )
+                else:
+                    row["gate_status"] = ""
+                    row["gate_detail"] = f"Blinded pair {qid}: Option {slot} of 2"
                 row["table"] = db_id
                 row["source"] = "diff-blind"
                 row["sql_sha256"] = slot_sha
@@ -396,15 +458,17 @@ def prepare_diff(
     finally:
         pool.close()
 
-    with diff_csv_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(COLUMN_ORDER))
-        writer.writeheader()
-        for row in diff_sheet_rows:
-            writer.writerow(csv_safe_row(row, skip_columns=("gold_sql",)))
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(COLUMN_ORDER))
+    writer.writeheader()
+    for row in diff_sheet_rows:
+        writer.writerow(csv_safe_row(row, skip_columns=("gold_sql",)))
+    atomic_write_text(diff_csv_path, buf.getvalue(), encoding="utf-8")
 
     key_payload = {
         "schema_version": "1",
-        "seed": seed,
+        "seed": effective_seed,
+        "all_ids": list(common_ids),
         "n_total": len(common_ids),
         "n_changed": len(pairs_key),
         "n_unchanged": n_unchanged,
@@ -464,16 +528,18 @@ def compute_diff_verdict(
     floor_changed = key_data.get("floor_changed")
     floor_total = key_data.get("floor_total")
 
-    with sheet.open(newline="", encoding="utf-8") as handle:
+    with sheet.open(newline="", encoding="utf-8-sig") as handle:
         rows = [strip_csv_guard_row(dict(r)) for r in csv.DictReader(handle)]
     by_id = {(r.get("id") or "").strip(): r for r in rows}
 
     undecided: list[str] = []
     double_approved: list[str] = []
+    contradictory: list[str] = []
     tampered: list[str] = []
     fixed_ids: list[str] = []
     broke_ids: list[str] = []
     neither_ids: list[str] = []
+    equivalent_ids: list[str] = []
     exhaust_rows: list[dict[str, str]] = []
     needs_gold_rows: list[dict[str, str]] = []
 
@@ -497,10 +563,25 @@ def compute_diff_verdict(
         reason_a = (row_a.get("reason") or "").strip().lower()
         reason_b = (row_b.get("reason") or "").strip().lower()
 
+        a_equiv = keep_a in EQUIVALENT_LABELS or reason_a in EQUIVALENT_LABELS
+        b_equiv = keep_b in EQUIVALENT_LABELS or reason_b in EQUIVALENT_LABELS
         a_yes = keep_a in YES or keep_a in ("approve", "approved")
         b_yes = keep_b in YES or keep_b in ("approve", "approved")
         a_no = keep_a in NO or keep_a in ("neither", "wrong_definition", "not_a_question") or reason_a == "neither"
         b_no = keep_b in NO or keep_b in ("neither", "wrong_definition", "not_a_question") or reason_b == "neither"
+
+        # Refuse contradictory single-option cells (e.g., keep=yes with reason=neither).
+        if (a_yes and a_no) or (b_yes and b_no):
+            contradictory.append(qid)
+            continue
+
+        # Support explicit "both_equivalent" tie adjudication (diff = 0, no needs_gold entry).
+        if a_equiv and b_equiv:
+            equivalent_ids.append(qid)
+            continue
+        if a_equiv != b_equiv:
+            contradictory.append(qid)
+            continue
 
         if a_yes and b_yes:
             double_approved.append(qid)
@@ -559,12 +640,19 @@ def compute_diff_verdict(
         raise DiffReviewError(
             f"diff verdict refused: SQL changed after blinding for {', '.join(tampered[:5])}"
         )
+    if contradictory:
+        shown = ", ".join(contradictory[:5])
+        more = f" and {len(contradictory) - 5} more" if len(contradictory) > 5 else ""
+        raise DiffReviewError(
+            f"diff verdict refused: contradictory decision(s) ({shown}{more}); "
+            "do not combine keep=yes with reason=neither or mark only one side both_equivalent"
+        )
     if double_approved:
         shown = ", ".join(double_approved[:5])
         more = f" and {len(double_approved) - 5} more" if len(double_approved) > 5 else ""
         raise DiffReviewError(
             f"diff verdict refused: contradictory double-approved pair(s) ({shown}{more}); "
-            "approve at most one option per question, or mark both rejected/neither"
+            "approve at most one option per question, or mark both rejected/neither or both_equivalent"
         )
     if undecided:
         shown = ", ".join(undecided[:5])
@@ -575,44 +663,87 @@ def compute_diff_verdict(
         )
 
     golds_exhaust_path = sheet.with_name("golds_exhaust.csv")
-    with golds_exhaust_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(
-            handle, fieldnames=["id", "question", "gold_sql", "table", "source"]
-        )
-        writer.writeheader()
-        for row in exhaust_rows:
-            writer.writerow(csv_safe_row(row, skip_columns=("gold_sql",)))
+    ex_buf = io.StringIO()
+    writer = csv.DictWriter(
+        ex_buf, fieldnames=["id", "question", "gold_sql", "table", "source"]
+    )
+    writer.writeheader()
+    for row in exhaust_rows:
+        writer.writerow(csv_safe_row(row, skip_columns=("gold_sql",)))
+    atomic_write_text(golds_exhaust_path, ex_buf.getvalue(), encoding="utf-8")
 
     needs_gold_path = sheet.with_name("needs_gold.csv")
-    with needs_gold_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=["id", "question", "table", "option_a_sql", "option_b_sql", "comment"],
+    ng_buf = io.StringIO()
+    writer = csv.DictWriter(
+        ng_buf,
+        fieldnames=["id", "question", "table", "option_a_sql", "option_b_sql", "comment"],
+    )
+    writer.writeheader()
+    for row in needs_gold_rows:
+        writer.writerow(
+            csv_safe_row(row, skip_columns=("option_a_sql", "option_b_sql"))
         )
-        writer.writeheader()
-        for row in needs_gold_rows:
-            writer.writerow(
-                csv_safe_row(row, skip_columns=("option_a_sql", "option_b_sql"))
-            )
+    atomic_write_text(needs_gold_path, ng_buf.getvalue(), encoding="utf-8")
 
-    c = len(fixed_ids)
-    b = len(broke_ids)
+    all_ids: list[str] = list(key_data.get("all_ids") or [])
+    has_reps = any("#rep" in qid for qid in (all_ids or list(pairs.keys())))
+    n_questions_val: int | None = None
+    n_reps_val: int | None = None
+
+    if has_reps and all_ids:
+        # Cluster repetitions per base question so repeated reps never inflate
+        # sample size or produce pseudoreplicated McNemar p-values.
+        fixed_set = set(fixed_ids)
+        broke_set = set(broke_ids)
+        per_q: dict[str, list[float]] = {}
+        for qid in all_ids:
+            base = qid.split("#rep")[0]
+            delta = 1.0 if qid in fixed_set else (-1.0 if qid in broke_set else 0.0)
+            per_q.setdefault(base, []).append(delta)
+        diffs = [sum(vals) / len(vals) for vals in per_q.values()]
+        n_questions_val = len(diffs)
+        n_reps_val = max(len(vals) for vals in per_q.values()) if per_q else 1
+        c = sum(1 for d in diffs if d > 1e-12)
+        b = sum(1 for d in diffs if d < -1e-12)
+        lift = (sum(diffs) / len(diffs)) if diffs else 0.0
+        ci_low, ci_high = cluster_paired_interval(diffs)
+        p_val = cluster_sign_flip_p(diffs)
+        eff_n = n_questions_val
+    else:
+        c = len(fixed_ids)
+        b = len(broke_ids)
+        lift = ((c - b) / n_total) if n_total else 0.0
+        ci_low, ci_high = paired_difference_interval(b, c, n_total)
+        p_val = mcnemar_exact(b, c).p_value
+        eff_n = n_total
+
     neither_count = len(neither_ids)
-    lift = ((c - b) / n_total) if n_total else 0.0
-    ci_low, ci_high = paired_difference_interval(b, c, n_total)
-    mc = mcnemar_exact(b, c)
     needed = questions_for_target(target_pp)
 
-    if (b + c) > 0 and mc.p_value < 0.05 and lift != 0.0:
+    if (b + c) > 0 and p_val < 0.05 and lift != 0.0:
         verdict_word = "REAL GAIN" if lift > 0 else "REAL LOSS"
-    elif needed and n_total < needed:
+    elif needed and eff_n < needed:
         verdict_word = "UNDERPOWERED"
     elif (b + c) == 0:
         verdict_word = "NO CHANGE"
     else:
         verdict_word = "NOT PROVEN"
 
-    s_word, s_reason = safety_word(c, b, None, n_total, half="adjudicated")
+    s_word, s_reason = safety_word(c, b, None, eff_n, half="adjudicated")
+    warnings: list[str] = []
+    if verdict_word == "UNDERPOWERED" and lift < 0:
+        warnings.append(
+            f"moved {lift * 100:+.1f} pts ({c} fixed, {b} broke); too few questions "
+            "to prove a statistical loss, do not ship without fixing regressions"
+        )
+    if floor_changed is not None and floor_total and n_total:
+        floor_rate = floor_changed / floor_total
+        changed_rate = n_changed / n_total
+        if changed_rate <= floor_rate:
+            warnings.append(
+                f"changed rate ({changed_rate:.1%}) does not exceed the control rerun "
+                f"noise floor ({floor_rate:.1%}); observed differences may be run-to-run instability"
+            )
 
     return DiffVerdictResult(
         method="ADJUDICATED",
@@ -628,16 +759,20 @@ def compute_diff_verdict(
         lift_points=lift * 100.0,
         ci_low_points=ci_low * 100.0,
         ci_high_points=ci_high * 100.0,
-        p_value=mc.p_value,
+        p_value=p_val,
         target_pp=target_pp,
         questions_needed=needed,
         fixed_ids=fixed_ids,
         broke_ids=broke_ids,
         neither_ids=neither_ids,
+        equivalent_ids=equivalent_ids,
         golds_exhaust_path=str(golds_exhaust_path),
         needs_gold_path=str(needs_gold_path),
         floor_changed=floor_changed,
         floor_total=floor_total,
+        n_questions=n_questions_val,
+        n_reps=n_reps_val,
+        warnings=warnings,
     )
 
 
@@ -686,6 +821,9 @@ def format_diff_verdict(res: DiffVerdictResult) -> str:
             f"  about {res.questions_needed} questions needed to resolve a "
             f"{res.target_pp:.0f}-point shift"
         )
+    if res.warnings:
+        for warn in res.warnings:
+            lines.append(f"  warning: {warn}")
     lines.append(f"  wrote {res.golds_exhaust_path} ({res.fixed + res.broke} approved gold(s))")
     lines.append(f"  wrote {res.needs_gold_path} ({res.neither} neither/unanswered pair(s))")
     return "\n".join(lines)

@@ -35,6 +35,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 import math
+import random
 
 
 @dataclass(frozen=True)
@@ -161,8 +162,10 @@ def betainc(a: float, b: float, x: float) -> float:
     Accurate to ~1e-14 across the domain; feeds both exact binomial CDFs
     (power.py) and Student's t CDFs (cluster-level paired inference).
     """
-    if a <= 0.0 or b <= 0.0:
-        raise ValueError(f"betainc requires a > 0 and b > 0, got a={a}, b={b}")
+    if not (math.isfinite(a) and math.isfinite(b)) or a <= 0.0 or b <= 0.0:
+        raise ValueError(f"betainc requires finite a > 0 and b > 0, got a={a}, b={b}")
+    if math.isnan(x):
+        raise ValueError("betainc requires non-NaN x")
     if x <= 0.0:
         return 0.0
     if x >= 1.0:
@@ -179,10 +182,14 @@ def betainc(a: float, b: float, x: float) -> float:
 
 def student_t_two_sided_p(t_stat: float, df: float) -> float:
     """Exact two-sided p-value for Student's t distribution with `df` degrees of freedom."""
+    if math.isnan(t_stat) or math.isnan(df):
+        raise ValueError(f"student_t_two_sided_p requires non-NaN inputs, got t_stat={t_stat}, df={df}")
     if df <= 0.0:
         return 1.0
-    if not math.isfinite(t_stat):
+    if math.isinf(t_stat):
         return 0.0
+    if math.isinf(df):
+        return min(1.0, max(0.0, math.erfc(abs(t_stat) / math.sqrt(2.0))))
     x = df / (df + t_stat * t_stat)
     return min(1.0, max(0.0, betainc(df / 2.0, 0.5, x)))
 
@@ -191,8 +198,10 @@ def student_t_critical(df: float, confidence: float = 0.95) -> float:
     """Two-sided critical value t_{1 - alpha/2, df} via monotone bisection."""
     if not 0.0 < confidence < 1.0:
         raise ValueError(f"confidence must be in (0, 1), got {confidence}")
-    if df <= 0.0:
+    if math.isnan(df) or df <= 0.0:
         raise ValueError(f"df must be positive, got {df}")
+    if math.isinf(df):
+        return z_for_confidence(confidence)
     alpha = 1.0 - confidence
     lo, hi = 0.0, 1.0
     while student_t_two_sided_p(hi, df) > alpha:
@@ -255,6 +264,45 @@ def proportion(k: int, n: int, confidence: float = 0.95) -> Proportion:
     return Proportion(k=k, n=n, point=point, low=low, high=high)
 
 
+def clustered_proportion(
+    hits_per_cluster: Sequence[int],
+    sizes_per_cluster: Sequence[int],
+    confidence: float = 0.95,
+) -> Proportion:
+    """Ratio-estimator proportion with a cluster-level Rao-Scott Wilson CI.
+
+    Repeated observations within one question (either K repetitions or multiple
+    table mentions) are correlated, so a pooled Wilson interval over total
+    observations understates CI width by up to sqrt(K). Computes Cochran's
+    cluster-robust ratio variance to derive an effective sample size
+    `n_eff <= total_size`, then builds a Wilson interval at `n_eff` (strictly
+    in [0, 1], falling back to `n_clusters` effective trials at boundary rates
+    0 or 1).
+    """
+    active = [(int(h), int(m)) for h, m in zip(hits_per_cluster, sizes_per_cluster) if int(m) > 0]
+    total_hits = sum(h for h, _ in active)
+    total_size = sum(m for _, m in active)
+    if total_size == 0 or not active:
+        return Proportion(k=0, n=0, point=0.0, low=0.0, high=1.0)
+    p_hat = total_hits / total_size
+    n_clusters = len(active)
+    if n_clusters == 1:
+        n_eff = 1.0
+    else:
+        v_srs = p_hat * (1.0 - p_hat) / total_size
+        if v_srs <= 0.0:
+            # Boundary rate (0 or 1): worst-case rho = 1 gives 1 effective
+            # trial per cluster rather than per observation.
+            n_eff = float(n_clusters)
+        else:
+            sum_sq = sum((h - p_hat * m) ** 2 for h, m in active)
+            v_cluster = (n_clusters / ((n_clusters - 1) * total_size * total_size)) * sum_sq
+            deff = max(1.0, v_cluster / v_srs)
+            n_eff = min(float(total_size), total_size / deff)
+    low, high = wilson_interval_rate(min(1.0, max(0.0, p_hat)), n_eff, confidence)
+    return Proportion(k=total_hits, n=total_size, point=p_hat, low=low, high=high)
+
+
 def mcnemar_exact(b: int, c: int) -> McNemarResult:
     """McNemar's exact paired test from the two discordant counts.
 
@@ -292,13 +340,14 @@ def paired_difference_interval(b: int, c: int, n: int,
     from the discordant counts alone: `b` first right and second wrong, `c`
     the reverse, `n` pairs in all.
 
-    Uses Tango's (1998) asymptotic score interval with Edwards's 1/n
-    continuity correction for paired binary proportions (Fagerland et al.,
-    Stat Med 2014). Replacing the unadjusted Wald interval avoids severe
-    finite-sample undercoverage (~80.85% at small n) and guarantees
-    consistency with exact McNemar's test (never falsely excluding 0 when
-    exact McNemar does not reject, e.g., at (0, 4, n) or (0, 5, n), while
-    maintaining >= 95% exact coverage across the parameter space).
+    Uses Tango's (1998) asymptotic score interval with an Edwards-style 1/n
+    continuity correction for paired binary proportions (see Fagerland et al.,
+    Stat Med 2014 for comparative evaluation of paired score intervals). Adding
+    the 1/n correction avoids severe finite-sample undercoverage (~80.85% at
+    small n under unadjusted Wald) and guarantees consistency with exact
+    McNemar's test (never falsely excluding 0 when exact McNemar does not
+    reject, e.g., at (0, 4, n) or (0, 5, n), while maintaining >= 95% exact
+    coverage across the parameter space).
 
     n == 0 returns (-1.0, 1.0).
     """
@@ -399,6 +448,34 @@ def newcombe_paired_interval(n11: int, b: int, c: int, n00: int,
     return (max(-1.0, diff - dl), min(1.0, diff + du))
 
 
+def _exact_sign_flip_tail_count(weights: list[float], target: float) -> int:
+    """Count sign assignments on `weights[1:]` (fixing `s_0 = +1`) with
+    `|w_0 + sum_{i>=1} s_i w_i| >= target - 1e-12`, using branch-and-bound
+    suffix pruning. By symmetry of `+S` and `-S`, fixing `s_0 = +1` counts
+    exact half-space tail outcomes so `p = count / 2^(m - 1)`.
+    """
+    m = len(weights)
+    ordered = sorted(weights, reverse=True)
+    suffix = [0.0] * (m + 1)
+    for idx in range(m - 1, -1, -1):
+        suffix[idx] = suffix[idx + 1] + ordered[idx]
+    eps = 1e-12
+    threshold = target - eps
+
+    def dfs(idx: int, cur: float) -> int:
+        rem = suffix[idx]
+        if abs(cur) + rem < threshold:
+            return 0
+        if abs(cur) - rem >= threshold:
+            return 1 << (m - idx)
+        if idx == m:
+            return 1 if abs(cur) >= threshold else 0
+        w = ordered[idx]
+        return dfs(idx + 1, cur + w) + dfs(idx + 1, cur - w)
+
+    return dfs(1, ordered[0])
+
+
 def cluster_sign_flip_p(diffs: Sequence[float]) -> float:
     """Exact two-sided paired cluster sign-flip permutation p-value over
     per-question paired differences d_i = y_bar_{i,treat} - y_bar_{i,ctrl}.
@@ -407,68 +484,103 @@ def cluster_sign_flip_p(diffs: Sequence[float]) -> float:
     sign of each cluster's difference is an independent fair coin flip.
     - When all |d_i| are equal (including K=1 or identical copies across K),
       this reduces identically to exact McNemar's test.
-    - When K > 1 with fractional pass rates (steps of 1/K), exact K-binomial
-      convolution computes the exact finite-sample null tail deterministically
-      in O(K * n * S) without Monte Carlo jitter or discarding even-K ties.
-    - Falls back to the exact CLT sign-flip normal approximation only when
-      denominators or support exceed the exact convolution cap.
+    - When K > 1 with exact small-denominator fractional pass rates, exact
+      K-binomial convolution computes the exact finite-sample null tail
+      deterministically in O(K * n * S).
+    - When exact convolution does not apply (large denominators, tiny non-zero
+      magnitudes, or high support), uses exact branch-and-bound enumeration
+      for m <= 18 non-zero clusters, and deterministic seeded Monte Carlo
+      sign-flip permutation (B = 10,000, Phipson-Smyth (k + 1) / (B + 1))
+      for m > 18 so small-n or high-leverage sets never suffer CLT Type I
+      error inflation.
     """
-    nz = [float(d) for d in diffs if abs(float(d)) > 1e-12]
+    raw = [float(d) for d in diffs]
+    if any(not math.isfinite(d) for d in raw):
+        raise ValueError("cluster_sign_flip_p requires all differences to be finite")
+    nz = [d for d in raw if abs(d) > 1e-12]
     if not nz:
         return 1.0
     total_obs = sum(nz)
-    if abs(total_obs) <= 1e-12:
+    obs_abs = abs(total_obs)
+    if obs_abs <= 1e-12:
         return 1.0
-    abs_vals = [round(abs(d), 12) for d in nz]
-    if len(set(abs_vals)) == 1:
+    abs_vals = [abs(d) for d in nz]
+    if max(abs_vals) - min(abs_vals) <= 1e-12:
         b = sum(1 for d in nz if d < 0.0)
         c = sum(1 for d in nz if d > 0.0)
         return mcnemar_exact(b, c).p_value
 
     fracs = [Fraction(d).limit_denominator(1000) for d in nz]
+    exact_rational = all(
+        f != 0 and abs(float(f) - d) <= 1e-12
+        for f, d in zip(fracs, nz)
+    )
     lcm_den = 1
-    for f in fracs:
-        lcm_den = math.lcm(lcm_den, f.denominator)
-        if lcm_den > 100:
-            break
+    if exact_rational:
+        for f in fracs:
+            lcm_den = math.lcm(lcm_den, f.denominator)
+            if lcm_den > 100:
+                break
 
-    if lcm_den <= 100:
+    if exact_rational and lcm_den <= 100:
         scaled = [int(f * lcm_den) for f in fracs]
         obs_int = abs(sum(scaled))
         if obs_int == 0:
             return 1.0
         weights = [abs(w) for w in scaled]
-        s_max = sum(weights)
-        thresh = (s_max - obs_int) // 2
-        if thresh <= 25000:
-            counts = Counter(weights)
-            dist = [0.0] * (thresh + 1)
-            dist[0] = 1.0
-            for v, cv in sorted(counts.items()):
-                max_k = min(cv, thresh // v)
-                log2_cv = cv * math.log(2.0)
-                lg_cv = math.lgamma(cv + 1)
-                nz_pmf: list[tuple[int, float]] = []
-                for k in range(max_k + 1):
-                    lp = lg_cv - math.lgamma(k + 1) - math.lgamma(cv - k + 1) - log2_cv
-                    if lp > -700.0:
-                        nz_pmf.append((k * v, math.exp(lp)))
-                new_dist = [0.0] * (thresh + 1)
-                for s, ps in enumerate(dist):
-                    if ps == 0.0:
-                        continue
-                    for kv, pk in nz_pmf:
-                        ns = s + kv
-                        if ns <= thresh:
-                            new_dist[ns] += ps * pk
-                        else:
-                            break
-                dist = new_dist
-            return min(1.0, max(0.0, 2.0 * sum(dist)))
+        if all(w > 0 for w in weights):
+            s_max = sum(weights)
+            thresh = (s_max - obs_int) // 2
+            if thresh <= 25000:
+                counts = Counter(weights)
+                dist = [0.0] * (thresh + 1)
+                dist[0] = 1.0
+                for v, cv in sorted(counts.items()):
+                    max_k = min(cv, thresh // v)
+                    log2_cv = cv * math.log(2.0)
+                    lg_cv = math.lgamma(cv + 1)
+                    nz_pmf: list[tuple[int, float]] = []
+                    for k in range(max_k + 1):
+                        lp = lg_cv - math.lgamma(k + 1) - math.lgamma(cv - k + 1) - log2_cv
+                        if lp > -700.0:
+                            nz_pmf.append((k * v, math.exp(lp)))
+                    new_dist = [0.0] * (thresh + 1)
+                    for s, ps in enumerate(dist):
+                        if ps == 0.0:
+                            continue
+                        for kv, pk in nz_pmf:
+                            ns = s + kv
+                            if ns <= thresh:
+                                new_dist[ns] += ps * pk
+                            else:
+                                break
+                    dist = new_dist
+                return min(1.0, max(0.0, 2.0 * sum(dist)))
 
-    # CLT limit of the exact sign-flip null distribution: Var(sum S_i d_i) = sum d_i^2.
-    z_stat = abs(total_obs) / math.sqrt(sum(d * d for d in nz))
-    return min(1.0, max(0.0, math.erfc(z_stat / math.sqrt(2.0))))
+    m = len(abs_vals)
+    if m <= 18:
+        tail_count = _exact_sign_flip_tail_count(abs_vals, obs_abs)
+        return min(1.0, max(0.0, tail_count / (1 << (m - 1))))
+
+    # Deterministic Monte Carlo sign-flip permutation with Phipson-Smyth
+    # (k + 1) / (B + 1) correction (guarantees valid exact-level Type I control).
+    n_draws = 10_000
+    rng = random.Random(20260401)
+    threshold = obs_abs - 1e-12
+    exceed = 0
+    for _ in range(n_draws):
+        bits = rng.getrandbits(m)
+        s = 0.0
+        for idx, w in enumerate(abs_vals):
+            if (bits >> idx) & 1:
+                s += w
+            else:
+                s -= w
+        if abs(s) >= threshold:
+            exceed += 1
+    p_mc = (exceed + 1) / (n_draws + 1)
+    min_exact = 2.0 * (0.5 ** m) if m < 1074 else 0.0
+    return min(1.0, max(min_exact, p_mc))
 
 
 def cluster_paired_interval(diffs: Sequence[float],
@@ -479,13 +591,19 @@ def cluster_paired_interval(diffs: Sequence[float],
     - When all d_i are in {-1, 0, +1} (K=1 or identical copies across reps),
       delegates to `paired_difference_interval` (continuity-corrected Tango
       score CI), so duplicating identical runs never narrows the CI.
-    - When K > 1 with within-question variance, uses the Obuchowski / paired
-      cluster Student-t CI with df = n - 1 over {d_i}, clamped to [-1, 1],
-      with finite-sample zero-variance protection and exact sign-flip
-      consistency so the CI never excludes 0 when `cluster_sign_flip_p >= alpha`
-      and never disagrees in sign with d_bar.
+    - When K > 1 with zero empirical variance at an interior constant
+      0 < |mean| < 1, maps u = (mean + 1) / 2 through `wilson_interval_rate`
+      at n clusters and maps back to [-1, 1], keeping non-zero upper and lower
+      margins instead of clamping the outer bound onto `mean`.
+    - When K > 1 with positive within-question variance, uses the Obuchowski /
+      paired cluster Student-t CI with df = n - 1 over {d_i}, clamped to
+      [-1, 1], with exact sign-flip consistency so the CI never excludes 0
+      when `cluster_sign_flip_p >= alpha` and never disagrees in sign with
+      d_bar.
     """
     vals = [float(d) for d in diffs]
+    if any(not math.isfinite(d) for d in vals):
+        raise ValueError("cluster_paired_interval requires all differences to be finite")
     n = len(vals)
     if n == 0:
         return (-1.0, 1.0)
@@ -501,19 +619,17 @@ def cluster_paired_interval(diffs: Sequence[float],
     if var <= 1e-24:
         if abs(mean) <= 1e-12:
             return paired_difference_interval(0, 0, n, confidence)
-        lo_u, hi_u = paired_difference_interval(
-            0 if mean > 0.0 else n,
-            n if mean > 0.0 else 0,
-            n,
-            confidence,
-        )
-        scale = abs(mean)
-        return (max(-1.0, lo_u * scale), min(1.0, hi_u * scale))
-
-    se = math.sqrt(var / n)
-    tc = student_t_critical(n - 1, confidence)
-    low = max(-1.0, mean - tc * se)
-    high = min(1.0, mean + tc * se)
+        # Affine map [-1, 1] -> [0, 1]: Wilson score bounds at n clusters stay
+        # strictly inside [-1, 1] with non-zero margins on both sides of mean.
+        u_hat = min(1.0, max(0.0, 0.5 * (mean + 1.0)))
+        u_lo, u_hi = wilson_interval_rate(u_hat, float(n), confidence)
+        low = max(-1.0, 2.0 * u_lo - 1.0)
+        high = min(1.0, 2.0 * u_hi - 1.0)
+    else:
+        se = math.sqrt(var / n)
+        tc = student_t_critical(n - 1, confidence)
+        low = max(-1.0, mean - tc * se)
+        high = min(1.0, mean + tc * se)
 
     # Guarantee consistency with the exact paired cluster sign-flip test:
     # never exclude 0 when the exact test does not reject at alpha = 1 - confidence.
@@ -568,6 +684,33 @@ def mcnemar_from_vectors(
     return mcnemar_exact(b, c)
 
 
+def mover_difference_interval(
+    theta1: float,
+    ci1: tuple[float, float],
+    theta2: float,
+    ci2: tuple[float, float],
+    *,
+    bounds: tuple[float, float] = (-2.0, 2.0),
+) -> tuple[float, float]:
+    """MOVER (Method of Variance Estimates Recovery; Zou & Donner, Stat Med 2008)
+    confidence interval for the difference `theta1 - theta2` of two independent
+    estimates given their individual intervals `ci1 = (l1, u1)` and `ci2 = (l2, u2)`.
+
+    Recovers asymmetric score/t-interval variances from each side separately,
+    avoiding zero-width Wald collapse at boundary counts and preserving nominal
+    coverage on small disjoint samples.
+    """
+    l1, u1 = ci1
+    l2, u2 = ci2
+    diff = theta1 - theta2
+    dl = math.sqrt(max(0.0, (theta1 - l1) ** 2 + (u2 - theta2) ** 2))
+    du = math.sqrt(max(0.0, (u1 - theta1) ** 2 + (theta2 - l2) ** 2))
+    lo_bound, hi_bound = bounds
+    low = max(lo_bound, min(hi_bound, diff - dl))
+    high = max(lo_bound, min(hi_bound, diff + du))
+    return (low, high)
+
+
 def independent_difference_interval(
         first: tuple[int, int, int], second: tuple[int, int, int],
         confidence: float = 0.95) -> tuple[float, float]:
@@ -576,26 +719,19 @@ def independent_difference_interval(
 
     This is the generalization gap: the working-set lift minus the held-out
     lift. Each lift sits in [-1.0, 1.0], so their difference has mathematical
-    domain [-2.0, 2.0]. Clamping to [-1.0, 1.0] previously corrupted valid
-    gaps exceeding 100 percentage points and could invert (low > high).
-
-    Disjoint is what makes this simple. The two sets share no question by
-    construction, so the two differences are independent and the variance of
-    their difference is the sum of the two variances.
+    domain [-2.0, 2.0]. Combines each set's continuity-corrected Tango paired
+    score interval via Zou & Donner's (2008) MOVER method so zero-variance
+    boundary counts (e.g. (0, 6, 6) vs (0, 0, 6)) never collapse to a
+    zero-width interval and H0 false-positive rates stay controlled.
     """
-    def parts(counts: tuple[int, int, int]) -> tuple[float, float]:
-        b, c, n = counts
-        _validate_paired_counts(b, c, n)
-        if n == 0:
-            return 0.0, float("inf")
-        return (c - b) / n, math.sqrt(max(b + c - (c - b) ** 2 / n, 0.0)) / n
-
-    first_d, first_se = parts(first)
-    second_d, second_se = parts(second)
-    if math.isinf(first_se) or math.isinf(second_se):
+    b1, c1, n1 = first
+    b2, c2, n2 = second
+    _validate_paired_counts(b1, c1, n1)
+    _validate_paired_counts(b2, c2, n2)
+    if n1 == 0 or n2 == 0:
         return (-2.0, 2.0)
-    margin = z_for_confidence(confidence) * math.sqrt(first_se ** 2 + second_se ** 2)
-    difference = first_d - second_d
-    low = max(-2.0, min(2.0, difference - margin))
-    high = max(-2.0, min(2.0, difference + margin))
-    return (low, high)
+    d1 = (c1 - b1) / n1
+    d2 = (c2 - b2) / n2
+    ci1 = paired_difference_interval(b1, c1, n1, confidence)
+    ci2 = paired_difference_interval(b2, c2, n2, confidence)
+    return mover_difference_interval(d1, ci1, d2, ci2, bounds=(-2.0, 2.0))

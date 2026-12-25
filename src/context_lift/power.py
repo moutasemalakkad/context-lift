@@ -32,6 +32,7 @@ imports from here, so the gate and the report cannot drift.
 from __future__ import annotations
 
 import math
+import threading
 from functools import lru_cache
 
 from .metrics import betainc, mcnemar_exact
@@ -80,11 +81,11 @@ def two_sided_p(fixed: int, broke: int) -> float:
 
 
 def floor_on_disagreements(alpha: float = 0.05) -> int:
-    """Fewest disagreements that can reach `alpha` even when unanimous."""
+    """Fewest disagreements that can reach strict `p < alpha` even when unanimous."""
     if not 0.0 < alpha < 1.0:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
     d = 1
-    while two_sided_p(d, 0) > alpha:
+    while two_sided_p(d, 0) >= alpha:
         d += 1
     return d
 
@@ -92,27 +93,29 @@ def floor_on_disagreements(alpha: float = 0.05) -> int:
 # Cached incremental table of McNemar rejection thresholds k(d, alpha).
 # Because k(d + 1) is always either k(d) or k(d) + 1, building the entire
 # table up to max_d takes O(max_d) total time (each step is O(1) via betainc)
-# instead of O(max_d^3).
+# instead of O(max_d^3). Guarded by a lock for multi-threaded callers.
 _THRESHOLD_TABLES: dict[float, list[int]] = {}
+_THRESHOLD_LOCK = threading.Lock()
 
 
 def _reject_thresholds_up_to(max_d: int, alpha: float) -> list[int]:
     """Return cached list `t` where `t[d]` is the largest minority count
-    `k <= d // 2` with `two_sided_p(k, d - k) <= alpha`, or -1 if none."""
+    `k <= d // 2` with strict `two_sided_p(k, d - k) < alpha`, or -1 if none."""
     if not 0.0 < alpha < 1.0:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
-    table = _THRESHOLD_TABLES.setdefault(alpha, [-1])
-    while len(table) <= max_d:
-        d = len(table)
-        prev = table[-1]
-        cand = prev + 1
-        if cand <= d // 2 and two_sided_p(cand, d - cand) <= alpha:
-            table.append(cand)
-        elif prev >= 0 and prev <= d // 2 and two_sided_p(prev, d - prev) <= alpha:
-            table.append(prev)
-        else:
-            table.append(-1)
-    return table
+    with _THRESHOLD_LOCK:
+        table = _THRESHOLD_TABLES.setdefault(alpha, [-1])
+        while len(table) <= max_d:
+            d = len(table)
+            prev = table[-1]
+            cand = prev + 1
+            if cand <= d // 2 and two_sided_p(cand, d - cand) < alpha:
+                table.append(cand)
+            elif prev >= 0 and prev <= d // 2 and two_sided_p(prev, d - prev) < alpha:
+                table.append(prev)
+            else:
+                table.append(-1)
+        return list(table)
 
 
 def _reject_threshold(d: int, alpha: float) -> int:
@@ -188,27 +191,42 @@ def power(n: int, fix_rate: float, break_rate: float,
     return min(1.0, out)
 
 
-def rates_for(points: float, break_rate: float = 0.02) -> tuple[float, float]:
-    """(fix rate, break rate) for a target lift, clamped to be a probability.
+def rates_for(points: float, break_rate: float = 0.02, *, strict: bool = False) -> tuple[float, float]:
+    """(fix rate, break rate) for a target lift in percentage points.
 
-    A synthetic test can simulate a 100-point effect, and `points/100 +
-    break_rate` would then exceed 1. Clamping keeps the caller from having to
-    know that, and the clamp only ever bites above 98 points, where the
-    answer is "every question moves" either way.
+    A paired net lift of `points / 100` with break probability `break_rate`
+    requires `fix_rate = points / 100 + break_rate`, which is feasible iff
+    `points / 100 + 2 * break_rate <= 1`.
+    - When `strict=True`, raises `ValueError` on mathematically infeasible
+      `(points, break_rate)` pairs instead of silently altering either rate.
+    - When `strict=False` (default, used for synthetic 100-point targets),
+      caps `break_rate` at `(1 - points / 100) / 2` so `fix_rate - break_rate`
+      never silently shrinks the requested `points`.
     """
-    if break_rate < 0.0:
-        raise ValueError(f"break_rate must be >= 0, got {break_rate}")
-    clamped_break = min(break_rate, 0.5)
-    fix_rate = max(0.0, min(points / 100.0 + clamped_break, 1.0 - clamped_break))
-    return fix_rate, clamped_break
+    if break_rate < 0.0 or break_rate > 0.5:
+        raise ValueError(f"break_rate must be in [0, 0.5], got {break_rate}")
+    if points < 0.0 or points > 100.0:
+        raise ValueError(f"points must be in [0, 100], got {points}")
+    delta = points / 100.0
+    if delta + 2.0 * break_rate > 1.0 + 1e-12:
+        if strict:
+            raise ValueError(
+                f"infeasible target lift +{points:g} points with break_rate={break_rate}: "
+                f"maximum achievable lift is +{(1.0 - 2.0 * break_rate) * 100:.1f} points"
+            )
+        clamped_break = max(0.0, (1.0 - delta) / 2.0)
+        return min(1.0, delta + clamped_break), clamped_break
+    return min(1.0, delta + break_rate), break_rate
 
 
 def smallest_resolvable(n: int, break_rate: float = 0.02,
                         alpha: float = 0.05, want: float = 0.80) -> float | None:
     """Smallest lift, in points, this n reaches `want` power on.
 
-    `break_rate` is the share of questions the context damages. 2% is the
-    rate this project measured on the BEAVER holdout (19 broken of 596).
+    `break_rate` is the share of questions the context damages. 2% is a
+    conservative rounded baseline informed by the BEAVER holdout
+    (19 broken observations across 1,779 pooled holdout reps, ~1.1% per
+    observation across 596 questions).
     """
     if break_rate < 0.0 or break_rate > 0.5:
         raise ValueError(f"break_rate must be in [0, 0.5], got {break_rate}")
@@ -226,8 +244,11 @@ def smallest_resolvable(n: int, break_rate: float = 0.02,
 def questions_needed(points: float, break_rate: float = 0.02,
                      alpha: float = 0.05, want: float = 0.80,
                      cap: int = 1500) -> int | None:
-    """Guaranteed smallest n <= cap that reaches `want` exact McNemar power
-    on a lift of `points` percentage points.
+    """Guaranteed smallest n <= cap that reaches `want` (default 80%) exact
+    McNemar power on a lift of `points` percentage points.
+
+    Returns `None` when `points / 100 + 2 * break_rate > 1` (impossible lift
+    for that break rate) or when no `n <= cap` reaches `want` power.
 
     Uses a sliding-window binomial DP scan over n = 1..cap rather than binary
     search, because discrete exact McNemar power exhibits a non-monotone
@@ -235,13 +256,15 @@ def questions_needed(points: float, break_rate: float = 0.02,
     miss the true smallest n or spuriously return None. Runs in O(cap * sqrt(cap))
     (< 0.1s for cap = 1500).
     """
-    if points <= 0.0 or cap <= 0:
+    if points <= 0.0 or points > 100.0 or cap <= 0:
         return None
-    if break_rate < 0.0:
-        raise ValueError(f"break_rate must be >= 0, got {break_rate}")
+    if break_rate < 0.0 or break_rate > 0.5:
+        raise ValueError(f"break_rate must be in [0, 0.5], got {break_rate}")
     if not 0.0 < want <= 1.0:
         raise ValueError(f"want must be in (0, 1], got {want}")
-    fix_rate, br = rates_for(points, break_rate)
+    if points / 100.0 + 2.0 * break_rate > 1.0 + 1e-12:
+        return None
+    fix_rate, br = rates_for(points, break_rate, strict=True)
     disagree = fix_rate + br
     if disagree <= 0.0 or fix_rate <= br:
         return None
@@ -303,8 +326,14 @@ def min_questions_best_case(target_points: float, alpha: float = 0.05,
 
 def questions_to_prove_rates(b: int, c: int, n: int, alpha: float = 0.05,
                              cap: int = 5000) -> int | None:
-    """Single source of truth for scaling observed discordant counts (b, c) out
-    of n questions until exact McNemar drops below `alpha`.
+    """Single source of truth for the ~50%-power threshold sample size: scales
+    observed discordant counts `(b, c)` out of `n` questions until the exact
+    McNemar test on the scaled point counts `(round(b*size/n), round(c*size/n))`
+    crosses strict `p < alpha`.
+
+    Note: this is the minimum sample size at which an observed swing of the
+    same rates becomes barely significant (roughly 50% power at the boundary).
+    For 80% design power before running an evaluation, use `questions_needed`.
 
     Scans sequentially from n..cap using the cached O(1) rejection threshold
     table so discrete rounding sawtooths in round(b * size / n) vs
@@ -351,7 +380,8 @@ def expected_disagreements(n: int, points: float,
 # enterprise warehouse 13.3% to 20.2% on a 596-question reserved half.
 DEFAULT_TARGET_POINTS = 6.9
 
-# 19 broken of 596 on that same reserved half.
+# Conservative rounded break-rate baseline (~1.1% observed across 1,779 pooled
+# holdout reps on the 596-question BEAVER holdout: 19 broken observations).
 DEFAULT_BREAK_RATE = 0.02
 
 # Minimum exact McNemar power required by the `resolvable_lift` gate before
@@ -372,11 +402,20 @@ def can_resolve(n: int, target_points: float = DEFAULT_TARGET_POINTS,
     `power_at_break_rate >= min_power` guarantees monotonicity in `break_rate`:
     more broken questions can never make an underpowered set pass.
     """
-    if n <= 0:
-        return True, 0.0, 0.0
-    if target_points <= 0.0:
+    if n <= 0 or target_points <= 0.0 or target_points > 100.0:
         return False, 0.0, 0.0
+    if break_rate < 0.0 or break_rate > 0.5:
+        raise ValueError(f"break_rate must be in [0, 0.5], got {break_rate}")
     best_case = power(n, *rates_for(target_points, 0.0), alpha=alpha)
-    reached = power(n, *rates_for(target_points, break_rate), alpha=alpha)
+    # Infeasible target/break_rate combination (fix_rate + break_rate > 1):
+    # allow only synthetic total-effect target_points == 100 at the default
+    # break_rate (where zero breaks is the unique physically feasible rate).
+    if target_points / 100.0 + 2.0 * break_rate > 1.0 + 1e-12:
+        if target_points >= 100.0 and break_rate <= DEFAULT_BREAK_RATE:
+            reached = best_case
+        else:
+            return False, 0.0, best_case
+    else:
+        reached = power(n, *rates_for(target_points, break_rate, strict=True), alpha=alpha)
     resolvable = best_case >= min_power and reached >= min_power
     return resolvable, reached, best_case

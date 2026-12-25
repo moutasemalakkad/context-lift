@@ -41,7 +41,7 @@ def test_the_examples_class_is_the_only_one_that_clears_the_power_floor(text):
     assert "the arm is better WITHOUT it" in text
 
     for smaller in ("terms", "authored descriptions", "rules"):
-        line = [l for l in text.splitlines() if l.strip().startswith(smaller)]
+        line = [ln for ln in text.splitlines() if ln.strip().startswith(smaller)]
         assert line, f"no line for {smaller}"
         assert "not shown either way" in line[0], line[0]
 

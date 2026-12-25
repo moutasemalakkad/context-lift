@@ -26,9 +26,8 @@ floor doubles from 4.0 points to 8.0.
 """
 from __future__ import annotations
 
-import pytest
 
-from context_lift.ablate import (PROVE_CAP, questions_for_target,
+from context_lift.ablate import (questions_for_target,
                                  questions_to_prove)
 from context_lift.power import questions_needed, smallest_resolvable
 
@@ -91,7 +90,7 @@ def test_a_not_proven_line_carries_the_floor_and_the_realistic_count():
     line = _line(b=2, c=6, n=60, lift=0.05)
 
     assert "can only prove a lift above about" in line, line
-    assert "1/sqrt(60)" in line, line
+    assert "80% exact McNemar power" in line, line
     assert "you would need about" in line or "more than" in line, line
 
 

@@ -23,7 +23,6 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
-from .compare import row_to_positional_tuple
 from .harness import EvalReport, QuestionResult
 
 UNCLASSIFIED = "UNCLASSIFIED"

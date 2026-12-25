@@ -26,13 +26,13 @@ from __future__ import annotations
 import csv
 import pathlib
 
-import pytest
 
 from context_lift.review import (COLUMN_ORDER, COMMENT_COLUMN,
-                                 HARVEST_PROVENANCE, MODEL_COLUMNS, agreement,
-                                 agreement_text, comments_in, harvest,
-                                 harvest_lines, harvest_prompt,
-                                 ordered_columns)
+                                 HARVEST_PROVENANCE, MODEL_COLUMNS,
+                                 MODEL_DRAFTED, agreement, agreement_text,
+                                 comments_in, harvest, harvest_prompt,
+                                 model_family, ordered_columns,
+                                 self_review_refusal)
 
 GOLDS = [("q1", "How many complete orders were there?",
           "SELECT COUNT(*) FROM orders WHERE status = 'Complete'")]
@@ -231,8 +231,6 @@ def test_yes_and_no_are_read_the_way_the_sheet_writes_them():
 
 # ---------------------------------------------------------------------------
 # refusing a review that is not independent (task #27)
-
-from context_lift.review import MODEL_DRAFTED, model_family, self_review_refusal
 
 DRAFTED = [{"author": "model draft, reviewed against the live schema"}] * 10
 

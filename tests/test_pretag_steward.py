@@ -463,7 +463,7 @@ def test_bundle_zero_baseline_does_not_render_green_safe_and_keeps_zero_js_csp()
     }
 
     html_text = bundle.render(verdict)
-    assert '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">' in html_text
+    assert f'<meta http-equiv="Content-Security-Policy" content="{bundle.BUNDLE_HTML_CSP}">' in html_text
     assert "<script" not in html_text.lower()
     assert "<div class='v green'>SAFE</div>" not in html_text
     assert "<div class='card v-green'><div class='k'>Safety</div>" not in html_text

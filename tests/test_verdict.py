@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from context_lift.ablate import (AblationReport, DISCORDANT_PAIRS_FOR_SIGNIFICANCE,
                              questions_for_target, verdict)
-from context_lift.metrics import McNemarResult, mcnemar_exact, proportion
+from context_lift.metrics import mcnemar_exact, proportion
 
 
 def report(b: int, c: int, n: int, lift: float) -> AblationReport:

@@ -119,11 +119,19 @@ def item_loo_refusal(n_working: int) -> str | None:
     """
     if n_working >= ITEM_LOO_MINIMUM:
         return None
-    return (f"{n_working} working questions cannot resolve one item: a set "
-            f"that size sees a lift above about {100 / max(n_working, 1) ** 0.5:.0f} "
-            f"points and a single item is smaller than that. {ITEM_LOO_MINIMUM} "
-            "questions would. Price a whole class instead, which is one change "
-            "big enough for this set to see")
+    from .power import smallest_resolvable
+    min_pp = smallest_resolvable(n_working)
+    if min_pp is not None:
+        res_note = (
+            f"a set that size needs a lift above about {min_pp:.0f} points "
+            "for 80% exact McNemar power"
+        )
+    else:
+        res_note = "a set that size cannot reach 80% exact McNemar power on any lift"
+    return (f"{n_working} working questions cannot resolve one item: {res_note} "
+            f"and a single item is smaller than that. At least {ITEM_LOO_MINIMUM} "
+            "questions are required. Price a whole class instead, which is one "
+            "change big enough for this set to see")
 
 
 def summary(removed: list[Removed], n_working: int) -> str:
@@ -232,7 +240,7 @@ def price(full_report, removed_reports: dict) -> list[Priced]:
 
     out = []
     for name, (report, held) in sorted(removed_reports.items()):
-        comparison = ablate(full_report, report)
+        comparison = ablate(full_report, report, pair_common=True)
         low, high = comparison.lift_interval()
         test = comparison.clustered or comparison.mcnemar
         out.append(Priced(
