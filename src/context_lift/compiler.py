@@ -388,7 +388,13 @@ def compile_spec(
 
     att_data: dict[str, Any] | None = None
     if isinstance(attestation, (str, pathlib.Path)):
-        att_data = json.loads(pathlib.Path(attestation).read_text(encoding="utf-8"))
+        try:
+            loaded = json.loads(pathlib.Path(attestation).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"could not read attestation file {attestation}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise SystemExit(f"attestation file {attestation} must contain a JSON object")
+        att_data = loaded
     elif isinstance(attestation, dict):
         att_data = dict(attestation)
 
@@ -409,6 +415,10 @@ def compile_spec(
     if require_signature and not att_ok:
         raise SystemExit(
             f"compile refused (--require-signature): {'; '.join(att_errs) or 'attestation verification failed'}"
+        )
+    if require_signature and arm_matches is not True:
+        raise SystemExit(
+            "compile refused (--require-signature): spec or arm does not match the signed attestation"
         )
 
     signed = bool(att_data and isinstance(att_data.get("signature"), dict))

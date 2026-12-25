@@ -21,10 +21,12 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from .backends_db import executor_dialect
 from .csv_safe import csv_safe_row, strip_csv_guard_row
 from .executor import Executor, read_only_violation
 from .io_atomic import atomic_write_text
 from .review import COLUMN_ORDER
+from .workspace import redact_uri_secrets
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
@@ -44,14 +46,25 @@ _SAFE_ID_COLUMN_BEFORE_RE = re.compile(
     r"\s*(?:(?:=|!=|<>|<=|>=|<|>)\s*|\bIN\s*\(\s*(?:\d+\s*,\s*)*)$",
     re.I,
 )
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\d)")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\d)"
+    r"|(?<!\d)\+[2-9]\d{0,2}[-.\s]?\d{2,4}[-.\s]?\d{3,4}[-.\s]?\d{3,4}(?!\d)"
+)
+_PEM_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
 _TOKEN_RE = re.compile(
     r"(?:"
-    r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"
+    r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}"
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
-    r"|\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|"
+    r"|\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|"
+    r"AIza[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}|"
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-    r"xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|dapi[a-f0-9]{16,})\b"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{32,}|"
+    r"dapi[a-f0-9]{16,})\b"
     r")"
 )
 
@@ -106,6 +119,8 @@ def _redact_cards(text: str) -> str:
 def redact_pii(text: str) -> str:
     """Redact common PII and credential patterns from free text or SQL literals."""
     s = str(text or "")
+    s = _PEM_KEY_RE.sub("[REDACTED_KEY]", s)
+    s = redact_uri_secrets(s)
     s = _TOKEN_RE.sub("[REDACTED_TOKEN]", s)
     s = _EMAIL_RE.sub("[REDACTED_EMAIL]", s)
     s = _SSN_RE.sub("[REDACTED_SSN]", s)
@@ -198,7 +213,17 @@ def ingest_failures(
         feedback = redact_pii(str(rec.get("user_feedback") or "").strip())
         expected = redact_pii(str(rec.get("expected_note") or "").strip())
         thumbs_down = bool(rec.get("thumbs_down", True))
-        rec_dialect = str(rec.get("warehouse_dialect") or dialect or "").strip() or None
+        # Prioritize the connected executor's real dialect (or explicit CLI dialect)
+        # over untrusted JSONL `warehouse_dialect`, preventing dialect confusion bypasses.
+        exec_dialect = executor_dialect(executor) if executor is not None else ""
+        if exec_dialect == "unknown":
+            exec_dialect = ""
+        rec_dialect = (
+            exec_dialect
+            or str(dialect or "").strip()
+            or str(rec.get("warehouse_dialect") or "").strip()
+            or None
+        )
         ts = redact_pii(str(rec.get("timestamp") or "").strip())
 
         dedup_key = (

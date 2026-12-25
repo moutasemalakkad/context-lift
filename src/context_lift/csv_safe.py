@@ -25,12 +25,25 @@ LEADING_TRIGGERS = ("=", "+", "-", "@", "\t", "\r", "\n")
 GUARD_PREFIX = "'"
 
 
+def _strip_leading_ignorable(text: str) -> str:
+    """Strip leading whitespace, Unicode format chars (Cf: BOM, zero-width), and control chars."""
+    idx = 0
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if ch.isspace() or unicodedata.category(ch) in ("Cf", "Cc"):
+            idx += 1
+        else:
+            break
+    return text[idx:]
+
+
 def needs_csv_guard(text: str) -> bool:
     """Return True if `text` would be interpreted as a spreadsheet formula.
 
-    Matches OWASP CSV injection vectors after NFKC normalization and Unicode
-    whitespace stripping (catching full-width `＝`, `＋`, `－`, `＠`, and
-    non-breaking spaces like `\\xa0=` in addition to ASCII triggers).
+    Matches OWASP CSV injection vectors after NFKC normalization and stripping
+    leading whitespace, Unicode format characters (BOM `\\ufeff`, zero-width
+    space `\\u200b`, word joiner `\\u2060`), and control characters.
     """
     if not text:
         return False
@@ -39,7 +52,7 @@ def needs_csv_guard(text: str) -> bool:
         return False
     if normalized[0] in LEADING_TRIGGERS:
         return True
-    stripped = normalized.lstrip()
+    stripped = _strip_leading_ignorable(normalized)
     return bool(stripped) and stripped[0] in FORMULA_TRIGGERS
 
 

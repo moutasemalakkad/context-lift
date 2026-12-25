@@ -27,10 +27,10 @@ import os
 import pathlib
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
-import threading
 import traceback
 from collections import Counter
 from typing import Any, Sequence
@@ -200,14 +200,16 @@ def serialize_gold_cache(
 ) -> dict:
     """Serialize a gold cache to JSON-ready dict.
 
-    When `hash_only=True`, writes only canonical row digests, row counts, and
+    Redacts embedded URI credentials from `db` before persistence. When
+    `hash_only=True`, writes only canonical row digests, row counts, and
     column names keyed by `sha256(sql)` so neither raw PII rows nor raw SQL
     literals are persisted to disk.
     """
+    safe_db = redact_uri_secrets(db) if isinstance(db, str) else db
     if not hash_only:
         return {
             "schema_version": SCHEMA_VERSION,
-            "db": db,
+            "db": safe_db,
             "mode": "rows",
             "golds": {
                 sql: {
@@ -233,7 +235,7 @@ def serialize_gold_cache(
         }
     return {
         "schema_version": SCHEMA_VERSION,
-        "db": db,
+        "db": safe_db,
         "mode": "hash-only",
         "golds": entries,
     }
@@ -250,15 +252,18 @@ def write_gold_cache(
     """Merge and write a gold cache file atomically under FileLock with 0o600 permissions."""
     file = pathlib.Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
+    safe_db = redact_uri_secrets(db) if isinstance(db, str) else db
     fresh = _json_safe(
-        serialize_gold_cache(db, cache, hash_only=hash_only, prior_hashes=prior_hashes)
+        serialize_gold_cache(safe_db, cache, hash_only=hash_only, prior_hashes=prior_hashes)
     )
 
     def _merge(current):
         if not isinstance(current, dict) or not current:
             return fresh
         _validate_schema_version(current, file)
-        if current.get("db") != db:
+        cur_db = current.get("db")
+        cur_safe_db = redact_uri_secrets(cur_db) if isinstance(cur_db, str) else cur_db
+        if cur_safe_db != safe_db:
             return fresh
         merged_golds: dict = {}
         existing = current.get("golds") or {}
@@ -316,8 +321,10 @@ def load_gold_cache(
         return {}, {}, False, None
     _validate_schema_version(stored, file)
     stored_db = stored.get("db")
-    if stored_db != db:
-        return {}, {}, True, stored_db
+    safe_db = redact_uri_secrets(db) if isinstance(db, str) else db
+    safe_stored_db = redact_uri_secrets(stored_db) if isinstance(stored_db, str) else stored_db
+    if safe_stored_db != safe_db:
+        return {}, {}, True, safe_stored_db
     row_cache: dict = {}
     hash_entries: dict = {}
     for sql, entry in (stored.get("golds") or {}).items():
@@ -379,6 +386,9 @@ def new_run_id(runs_dir: pathlib.Path, command: str,
     return candidate
 
 
+_REMOTE_DB_KINDS = frozenset({"bigquery", "postgres", "snowflake", "databricks"})
+
+
 def _resolve_db_spec(db_spec: str) -> tuple[str, str | None]:
     """Resolve a `--db` value via `parse_db_spec` into `(kind, local_file_path)`."""
     from .backends_db import parse_db_spec
@@ -390,9 +400,15 @@ def _resolve_db_spec(db_spec: str) -> tuple[str, str | None]:
     except ValueError:
         if db_spec.startswith("bq://"):
             return "bigquery", None
+        if db_spec.startswith(("postgresql://", "postgres://")):
+            return "postgres", None
+        if db_spec.startswith("snowflake://"):
+            return "snowflake", None
+        if db_spec.startswith("databricks://"):
+            return "databricks", None
         return "sqlite", db_spec
-    if parsed.kind == "bigquery":
-        return "bigquery", None
+    if parsed.kind in _REMOTE_DB_KINDS:
+        return parsed.kind, None
     raw_path = parsed.spec
     if parsed.kind == "duckdb":
         from .backends_db import normalize_duckdb_path
@@ -402,23 +418,48 @@ def _resolve_db_spec(db_spec: str) -> tuple[str, str | None]:
     return parsed.kind, raw_path
 
 
-_SECRET_OPTION_KEYS = frozenset({"sign_key", "approval_token", "api_key"})
-_SECRET_CLI_FLAGS = frozenset({"--sign-key", "--approval-token", "--api-key"})
+_SECRET_OPTION_KEYS = frozenset({
+    "sign_key",
+    "approval_token",
+    "api_key",
+    "token",
+    "password",
+    "client_secret",
+    "private_key_passphrase",
+    "bearer_token",
+})
+_SECRET_CLI_FLAGS = frozenset({
+    "--sign-key",
+    "--approval-token",
+    "--api-key",
+    "--token",
+    "--password",
+    "--client-secret",
+    "--bearer-token",
+})
 _URI_USERPASS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*):([^@\s/]+)@")
 _URI_TOKEN_RE = re.compile(r"(databricks://)([^@\s/:]+)@")
 _URI_QUERY_SECRET_RE = re.compile(
     r"([?&](?:password|passwd|pwd|sslpassword|private_key_file_pwd|token|access_token|secret|api_key|key)=)([^&#\s]+)",
     re.IGNORECASE,
 )
+_LIBPQ_SECRET_RE = re.compile(
+    r"((?:^|\s)(?:password|sslpassword)\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|[^\s&#]+)",
+    re.IGNORECASE,
+)
 
 
 def redact_uri_secrets(value: str) -> str:
-    """Scrub embedded password/token credentials from database or endpoint URIs."""
-    if not isinstance(value, str) or "://" not in value:
+    """Scrub embedded password/token credentials from database URIs or libpq DSNs."""
+    if not isinstance(value, str):
         return value
-    out = _URI_USERPASS_RE.sub(r"\1:[REDACTED]@", value)
-    out = _URI_TOKEN_RE.sub(r"\1[REDACTED]@", out)
-    out = _URI_QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = value
+    if "://" in out:
+        out = _URI_USERPASS_RE.sub(r"\1:[REDACTED]@", out)
+        out = _URI_TOKEN_RE.sub(r"\1[REDACTED]@", out)
+        out = _URI_QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
+    if "password=" in out.lower() or "sslpassword=" in out.lower():
+        out = _LIBPQ_SECRET_RE.sub(r"\1[REDACTED]", out)
     return out
 
 
@@ -461,6 +502,12 @@ def _sanitize_option_value(key: str, value: Any) -> Any:
         return "[REDACTED]" if value else value
     if isinstance(value, str):
         return _redact_uri_secrets(value)
+    if isinstance(value, list):
+        return [_sanitize_option_value("", item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_option_value("", item) for item in value)
+    if isinstance(value, dict):
+        return {k: _sanitize_option_value(str(k), v) for k, v in value.items()}
     return value
 
 
@@ -632,6 +679,7 @@ def read_workspace_meta(workspace: str | os.PathLike) -> dict | None:
 WORKSPACE_GITIGNORE = (
     "runs/\narms/\ncache/\n*.sqlite\n*.duckdb\n*.db\n"
     "verdict.*\npseudonyms.json\nholdout_ledger.json\n"
+    ".diff_key.json\nsteward_review.html\n"
     ".chat_history\nindex.json\ncontextlift.json\n*.lock\n"
 )
 
@@ -661,7 +709,7 @@ def _ensure_workspace(workspace: pathlib.Path) -> None:
     # written once; a person may edit it afterwards and the edit is kept
     gitignore = workspace / ".gitignore"
     if not gitignore.exists():
-        gitignore.write_text(WORKSPACE_GITIGNORE)
+        gitignore.write_text(WORKSPACE_GITIGNORE, encoding="utf-8")
 
 
 # `*` ignores everything in the directory holding this file, including the
@@ -691,7 +739,7 @@ def protect_runs_from_git(runs_dir: pathlib.Path) -> bool:
     if marker.exists():
         return False
     try:
-        marker.write_text(_RUNS_GITIGNORE)
+        marker.write_text(_RUNS_GITIGNORE, encoding="utf-8")
         return True
     except OSError:
         # A read-only or exotic filesystem. This is a safety net, not a gate:
@@ -720,6 +768,8 @@ _SENSITIVE_ARTIFACTS = {
     "verdict.*": "verdict HTML and JSON bundles carrying questions, SQL, and row previews",
     "pseudonyms.json": "real-name to alias lookup map, which undoes pseudonymization if published",
     "holdout_ledger.json": "reserved-question read counts for this workspace",
+    ".diff_key.json": "blinded diff-review unblinding key (maps Option A/B back to control/treatment)",
+    "steward_review.html": "interactive steward review pack carrying customer questions, SQL, and row previews",
     "*.duckdb": "local DuckDB database file holding table data",
     "*.sqlite": "local SQLite database file holding table data",
 }
@@ -766,7 +816,14 @@ def git_exposure_warning(workspace: pathlib.Path) -> list[str]:
         for name in sorted(_ROOT_FILES):
             if not _git_is_ignored(workspace, name):
                 exposed.append(name)
-        for direct in ("cache/", "arms/", "pseudonyms.json", "holdout_ledger.json"):
+        for direct in (
+            "cache/",
+            "arms/",
+            "pseudonyms.json",
+            "holdout_ledger.json",
+            ".diff_key.json",
+            "steward_review.html",
+        ):
             probe = workspace / direct.rstrip("/")
             if probe.exists() and not _git_is_ignored(workspace, direct):
                 exposed.append(direct)
@@ -931,10 +988,19 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
     write_manifest(run_dir, manifest)
     started = dt.datetime.now()
 
+    def _open_private_log(log_path: pathlib.Path):
+        fd = os.open(str(log_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        return os.fdopen(fd, "w", encoding="utf-8")
+
     code: int = 1
     error: BaseException | None = None
-    with open(run_dir / "stdout.txt", "w") as out_handle, \
-            open(run_dir / "stderr.txt", "w") as err_handle, \
+    with _open_private_log(run_dir / "stdout.txt") as out_handle, \
+            _open_private_log(run_dir / "stderr.txt") as err_handle, \
             contextlib.redirect_stdout(_Tee(sys.stdout, out_handle)), \
             contextlib.redirect_stderr(_Tee(sys.stderr, err_handle)):
         try:
@@ -984,9 +1050,17 @@ def record_run(args: argparse.Namespace, argv: list[str]) -> int:
     if confirmations:
         sanitized_confirmations = []
         for entry in confirmations:
-            if isinstance(entry, dict) and isinstance(entry.get("argv"), (list, tuple)):
+            if isinstance(entry, dict):
                 copied = dict(entry)
-                copied["argv"] = _sanitize_argv(entry["argv"])
+                raw_argv = entry.get("argv")
+                if isinstance(raw_argv, (list, tuple)):
+                    copied["argv"] = _sanitize_argv(raw_argv)
+                elif isinstance(raw_argv, str) and raw_argv.strip():
+                    try:
+                        tokens = shlex.split(raw_argv)
+                        copied["argv"] = " ".join(shlex.quote(a) for a in _sanitize_argv(tokens))
+                    except ValueError:
+                        copied["argv"] = _redact_uri_secrets(raw_argv)
                 sanitized_confirmations.append(copied)
             else:
                 sanitized_confirmations.append(entry)
@@ -1355,7 +1429,12 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
         if not db_rec_kind and isinstance(db_rec_path, str) and db_rec_path:
             db_rec_kind, _ = _resolve_db_spec(db_rec_path)
         db_rec_sha = db_record.get("sha256")
-        if not db_rec_sha and isinstance(db_rec_path, str) and db_rec_path and db_rec_kind != "bigquery":
+        if (
+            not db_rec_sha
+            and isinstance(db_rec_path, str)
+            and db_rec_path
+            and db_rec_kind not in _REMOTE_DB_KINDS
+        ):
             _, resolved_local = _resolve_db_spec(db_rec_path)
             if resolved_local:
                 try:
@@ -1363,9 +1442,12 @@ def rebuild_index(workspace: str | os.PathLike) -> dict:
                         db_rec_sha = sha256_of_file(resolved_local)
                 except OSError:
                     pass
-        # identity: the file hash, or the bq:// spec (no file to hash)
+        # identity: the file hash for local DBs, or the redacted URI for remote warehouses
         db_identity = db_rec_sha or (
-            db_rec_path if db_rec_kind == "bigquery" else None)
+            redact_uri_secrets(db_rec_path)
+            if db_rec_kind in _REMOTE_DB_KINDS and isinstance(db_rec_path, str)
+            else None
+        )
         if db_identity:
             db_hashes[db_identity] += 1
         entry = {

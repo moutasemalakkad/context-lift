@@ -31,16 +31,11 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import pathlib
-import tempfile
 import threading
 from typing import Iterator
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
+from .io_atomic import FileLock, atomic_write_text
 
 DEFAULT_LEDGER_FILENAME = "holdout_ledger.json"
 
@@ -60,28 +55,17 @@ def _thread_lock_for(path: pathlib.Path) -> threading.Lock:
 
 @contextlib.contextmanager
 def _ledger_lock(target: pathlib.Path) -> Iterator[None]:
-    """Serialize ledger read-modify-write across threads and processes.
+    """Serialize ledger read-modify-write across threads and processes (POSIX + Windows).
 
-    Locks a dedicated sidecar lock file rather than `target` itself so atomic
-    `os.replace` swaps of `target` never split concurrent callers onto
-    different inodes.
+    Locks a dedicated sidecar lock file via `io_atomic.FileLock` rather than
+    `target` itself so atomic `os.replace` swaps of `target` never split
+    concurrent callers onto different inodes.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     tlock = _thread_lock_for(target)
     lock_path = target.parent / f".{target.name}.lock"
-    with tlock:
-        if fcntl is None:
-            yield
-            return
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    with tlock, FileLock(lock_path, mode=0o600):
+        yield
 
 
 def workspace_ledger_path(
@@ -152,30 +136,7 @@ def prior_reads(ledger: dict[str, int], ids: list[str]) -> int:
 def _atomic_write_json(target: pathlib.Path, counts: dict[str, int]) -> None:
     """Write sorted JSON atomically via temp file + fsync + os.replace (0o600)."""
     payload = json.dumps(dict(sorted(counts.items())), indent=1) + "\n"
-    tmp_name: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_name = tmp.name
-            if os.name != "nt":
-                os.chmod(tmp_name, 0o600)
-            tmp.write(payload)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_name, target)
-        tmp_name = None
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+    atomic_write_text(target, payload, mode=0o600, encoding="utf-8")
 
 
 def record_reads(

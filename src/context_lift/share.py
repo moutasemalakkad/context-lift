@@ -119,9 +119,14 @@ class Pseudonyms:
         return sorted(self.mapping, key=len, reverse=True)
 
     def save(self, path: str | pathlib.Path) -> None:
-        pathlib.Path(path).write_text(
+        from .io_atomic import atomic_write_text
+
+        atomic_write_text(
+            path,
             json.dumps(self.mapping, indent=1, sort_keys=True, ensure_ascii=False),
-            encoding="utf-8")
+            mode=0o600,
+            encoding="utf-8",
+        )
 
     @classmethod
     def load(cls, path: str | pathlib.Path, prefix: str = "table") -> "Pseudonyms":

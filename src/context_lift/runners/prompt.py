@@ -124,6 +124,15 @@ class PromptRunner:
             )
         sql = clean_sql(raw or "")
         if not sql:
+            usage = getattr(self.backend, "usage", None)
+            if isinstance(usage, dict) and usage.get("stopped_at_budget"):
+                return Prediction(
+                    question_id=question_id,
+                    arm_id=arm.arm_id,
+                    pred_sql=None,
+                    error_class="budget_exceeded",
+                    note="prompt backend stopped at budget limit",
+                )
             return Prediction(
                 question_id=question_id,
                 arm_id=arm.arm_id,

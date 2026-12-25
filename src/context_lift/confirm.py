@@ -233,7 +233,10 @@ class Decision:
         if self.approval:
             entry["approval"] = self.approval
         if self.waived and self.argv:
-            entry["argv"] = "contextlift " + " ".join(shlex.quote(a) for a in self.argv)
+            from .workspace import _sanitize_argv
+
+            safe_argv = _sanitize_argv(self.argv)
+            entry["argv"] = "contextlift " + " ".join(shlex.quote(a) for a in safe_argv)
         return entry
 
 

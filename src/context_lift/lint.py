@@ -432,6 +432,7 @@ def _read_domain_dir(domain_dir: pathlib.Path, domain_name: str):
         SCHEMA_DIR,
         VOCABULARY_DIR,
         Spec,
+        _ensure_within_root,
         _read_examples,
         _read_schema,
         _read_vocabulary,
@@ -439,17 +440,23 @@ def _read_domain_dir(domain_dir: pathlib.Path, domain_name: str):
     )
     from .runners import Term
 
+    domain_resolved = domain_dir.resolve()
     sub = Spec(root=domain_dir)
     rules_dir = domain_dir / RULES_DIR
     if rules_dir.is_dir():
+        _ensure_within_root(rules_dir, domain_resolved)
         for path in sorted(rules_dir.glob("*.md")):
+            _ensure_within_root(path, domain_resolved)
             sub.rules.append((f"{DOMAINS_DIR}/{domain_name}/{path.stem}",
                               path.read_text(encoding="utf-8")))
     for path in _structured_files(domain_dir / SCHEMA_DIR):
+        _ensure_within_root(path, domain_resolved)
         _read_schema(path, sub, sub.schemas)
     for path in _structured_files(domain_dir / AUTHORED_DIR):
+        _ensure_within_root(path, domain_resolved)
         _read_schema(path, sub, sub.authored)
     for path in _structured_files(domain_dir / VOCABULARY_DIR):
+        _ensure_within_root(path, domain_resolved)
         _read_vocabulary(path, sub)
     tagged_terms = []
     for term in sub.terms:
@@ -464,7 +471,9 @@ def _read_domain_dir(domain_dir: pathlib.Path, domain_name: str):
     sub.terms = tagged_terms
     examples_dir = domain_dir / EXAMPLES_DIR
     if examples_dir.is_dir():
+        _ensure_within_root(examples_dir, domain_resolved)
         for path in sorted(examples_dir.glob("*.jsonl")):
+            _ensure_within_root(path, domain_resolved)
             _read_examples(path, sub)
     return sub
 
@@ -492,9 +501,16 @@ def load_domain_spec(
 
     requested = [domain] if isinstance(domain, str) else list(domain)
     available = list_domains(root_path)
+    available_set = set(available)
+    domains_root = (root_path / DOMAINS_DIR).resolve()
     for name in requested:
         domain_dir = root_path / DOMAINS_DIR / name
-        if not domain_dir.is_dir():
+        if (
+            not name
+            or name not in available_set
+            or not domain_dir.is_dir()
+            or not domain_dir.resolve().is_relative_to(domains_root)
+        ):
             avail_text = ", ".join(available) if available else "(none)"
             raise ValueError(
                 f"unknown domain {name!r} under {root_path / DOMAINS_DIR}; "

@@ -15,7 +15,7 @@ import pytest
 
 from context_lift.ablate import ablate
 from context_lift.executor import SQLiteExecutor
-from context_lift.harness import QuestionResult, evaluate, load_report, save_report
+from context_lift.harness import evaluate, load_report, save_report
 from context_lift.runners import (
     REFUSED,
     AnthropicRunner,

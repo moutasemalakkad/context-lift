@@ -668,7 +668,11 @@ def _write_page(store, key, text, entry, entry_name, result, *, dry_run, previou
         result.counts["replaced_unstamped"] += 1
         if previous_out:
             previous_out.mkdir(parents=True, exist_ok=True)
-            (previous_out / f"{key}.md").write_text(stored)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(key)).strip("._") or "page"
+            target = (previous_out / f"{safe_name}.md").resolve()
+            if not target.is_relative_to(previous_out.resolve()):
+                raise ValueError(f"refusing to write backup outside {previous_out}: {key!r}")
+            target.write_text(stored, encoding="utf-8")
     if dry_run:
         entry["status"] = "would write"
         return None

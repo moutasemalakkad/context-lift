@@ -17,12 +17,17 @@ billed separately, enforces `--budget`, and checks `0o600` permissions on key fi
 """
 from __future__ import annotations
 
+import email.utils
+import http.client
 import ipaddress
 import json
+import math
 import os
 import pathlib
+import random
 import re
 import socket
+import ssl
 import stat
 import threading
 import time
@@ -37,6 +42,7 @@ from .prompt import render_arm_schema_and_context
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 ANTHROPIC_API_VERSION = "2023-06-01"
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB response ceiling
 
 # Approximate USD per 1M (input, output) tokens for cost_sheet() estimation.
 # Always reported as model-token cost only; warehouse SQL execution is separate.
@@ -45,12 +51,24 @@ MODEL_PRICES_PER_M: dict[str, tuple[float, float]] = {
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4.1": (2.00, 8.00),
     "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-5": (1.25, 10.00),
+    "gpt-5-mini": (0.25, 2.00),
+    "o1": (15.00, 60.00),
+    "o3": (2.00, 8.00),
     "o3-mini": (1.10, 4.40),
+    "o4-mini": (1.10, 4.40),
+    "claude-opus-4": (15.00, 75.00),
+    "claude-sonnet-4-5": (3.00, 15.00),
     "claude-sonnet-4-20250514": (3.00, 15.00),
+    "claude-sonnet-4": (3.00, 15.00),
+    "claude-haiku-4-5": (1.00, 5.00),
     "claude-3-7-sonnet-latest": (3.00, 15.00),
     "claude-3-5-sonnet-latest": (3.00, 15.00),
     "claude-3-5-haiku-latest": (0.80, 4.00),
 }
+
+_REASONING_MODEL_RE = re.compile(r"^(?:o1|o3|o4|gpt-5)(?:$|-)", re.IGNORECASE)
 
 _EST_PROMPT_TOKENS_PER_CALL = 1800
 _EST_OUTPUT_TOKENS_PER_CALL = 250
@@ -88,7 +106,59 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise ValueError(f"HTTP redirects are blocked by SSRF guard (status {code})")
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+def _build_ssl_context() -> ssl.SSLContext:
+    cafile = (os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE") or "").strip() or None
+    capath = (os.environ.get("SSL_CERT_DIR") or "").strip() or None
+    if cafile or capath:
+        return ssl.create_default_context(cafile=cafile, capath=capath)
+    return ssl.create_default_context()
+
+
+def _build_pinned_opener(
+    pinned_ip: str | None = None,
+    *,
+    use_env_proxy: bool = False,
+) -> urllib.request.OpenerDirector:
+    """Build an opener with redirect blocking, custom CA bundle, proxy disabled by
+    default, and optional DNS-pinning to defeat DNS rebinding TOCTOU SSRF."""
+    ssl_ctx = _build_ssl_context()
+    handlers: list[Any] = [_NoRedirectHandler()]
+    if not use_env_proxy:
+        handlers.append(urllib.request.ProxyHandler({}))
+
+    if pinned_ip:
+        class _PinnedHTTPConn(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = socket.create_connection(
+                    (pinned_ip, self.port),
+                    self.timeout,
+                    self.source_address,
+                )
+
+        class _PinnedHTTPSConn(http.client.HTTPSConnection):
+            def connect(self):
+                raw_sock = socket.create_connection(
+                    (pinned_ip, self.port),
+                    self.timeout,
+                    self.source_address,
+                )
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+        class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(_PinnedHTTPConn, req)
+
+        class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(_PinnedHTTPSConn, req, context=ssl_ctx)
+
+        handlers.extend([_PinnedHTTPHandler(), _PinnedHTTPSHandler()])
+    else:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    return urllib.request.build_opener(*handlers)
+
+
+_NO_REDIRECT_OPENER = _build_pinned_opener()
 
 
 def _is_noncanonical_ip_host(host: str) -> bool:
@@ -146,14 +216,15 @@ def _resolve_and_validate_host(
     *,
     allow_private_endpoint: bool = False,
     resolver: Callable[..., Any] = socket.getaddrinfo,
-) -> None:
-    """Resolve DNS hostnames and validate every returned IP against SSRF rules."""
+) -> str | None:
+    """Resolve DNS hostnames, validate every returned IP against SSRF rules,
+    and return the first validated IP string for connection pinning."""
     if allow_private_endpoint:
-        return
+        return None
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or host == "localhost":
-        return
+        return None
     ip_literal = host.split("%", 1)[0]
     try:
         ip = ipaddress.ip_address(ip_literal)
@@ -161,7 +232,7 @@ def _resolve_and_validate_host(
         ip = None
     if ip is not None:
         _validate_ip_address(ip, url, allow_loopback=True)
-        return
+        return str(ip)
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     try:
         infos = resolver(host, port, type=socket.SOCK_STREAM)
@@ -170,6 +241,7 @@ def _resolve_and_validate_host(
             f"refusing base_url {url!r}: DNS lookup failed for {host!r} ({exc}); "
             "cannot verify target IP is public (SSRF protection)"
         ) from exc
+    validated_ips: list[str] = []
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
@@ -180,18 +252,32 @@ def _resolve_and_validate_host(
         except ValueError:
             continue
         _validate_ip_address(resolved_ip, url, allow_loopback=False)
+        validated_ips.append(str(resolved_ip))
+    return validated_ips[0] if validated_ips else None
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
 
 
 def _validate_base_url(
     url: str,
     *,
     allow_private_endpoint: bool = False,
+    allow_insecure_http: bool = False,
     resolve_dns: bool = False,
     resolver: Callable[..., Any] = socket.getaddrinfo,
 ) -> str:
-    """Validate that a runner endpoint uses http:// or https://, has no control
-    chars, rejects non-canonical numeric/octal/hex hosts, and does not target
-    cloud metadata, link-local, or non-loopback private network addresses unless
+    """Validate that a runner endpoint uses https:// (or http:// on loopback or
+    explicitly opted-in private/insecure endpoints), has no control chars,
+    rejects non-canonical numeric/octal/hex hosts, and does not target cloud
+    metadata, link-local, or non-loopback private network addresses unless
     `allow_private_endpoint=True`.
 
     Loopback (`localhost`, `127.0.0.1`, `::1`) is always allowed so local
@@ -203,7 +289,8 @@ def _validate_base_url(
     if any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
         raise ValueError(f"invalid base_url {url!r}: contains control or whitespace characters")
     parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"invalid base_url {url!r}: expected http:// or https:// URL with host")
 
     host = (parsed.hostname or "").strip().lower().rstrip(".")
@@ -231,20 +318,32 @@ def _validate_base_url(
             _validate_ip_address(ip, url, allow_loopback=True)
         elif resolve_dns:
             _resolve_and_validate_host(cleaned, allow_private_endpoint=False, resolver=resolver)
+
+    if (
+        scheme == "http"
+        and not allow_private_endpoint
+        and not allow_insecure_http
+        and not _is_loopback_host(host)
+    ):
+        raise ValueError(
+            f"refusing cleartext http:// base_url {url!r} for remote host {host!r}; "
+            "use https:// so API keys are encrypted in transit (loopback http:// is always allowed)"
+        )
     return cleaned
 
 
 def read_secret_file(path: str | pathlib.Path) -> str:
-    """Read an API key from a local file, refusing world- or group-readable permissions."""
+    """Read an API key from a local file, refusing world- or group-readable permissions on POSIX."""
     p = pathlib.Path(path)
     if not p.is_file():
         raise ValueError(f"API key file not found: {p}")
-    mode = stat.S_IMODE(p.stat().st_mode)
-    if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise PermissionError(
-            f"refusing to read API key from {p} with permissions {oct(mode)}; "
-            "run `chmod 600` first"
-        )
+    if os.name != "nt":
+        mode = stat.S_IMODE(p.stat().st_mode)
+        if mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise PermissionError(
+                f"refusing to read API key from {p} with permissions {oct(mode)}; "
+                "run `chmod 600` first"
+            )
     secret = p.read_text(encoding="utf-8").strip()
     if not secret:
         raise ValueError(f"API key file is empty: {p}")
@@ -276,9 +375,35 @@ def _price_for_model(model: str) -> tuple[float, float] | None:
     norm = (model or "").strip().lower()
     if norm in MODEL_PRICES_PER_M:
         return MODEL_PRICES_PER_M[norm]
-    for prefix, rates in MODEL_PRICES_PER_M.items():
+    # Sort longest-first so "gpt-4o-mini" matches before "gpt-4o", "gpt-4.1-mini" before "gpt-4.1", etc.
+    for prefix in sorted(MODEL_PRICES_PER_M, key=len, reverse=True):
         if norm.startswith(prefix):
-            return rates
+            return MODEL_PRICES_PER_M[prefix]
+    return None
+
+
+def _parse_retry_after(exc: urllib.error.HTTPError) -> float | None:
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if not raw:
+        return None
+    raw_s = str(raw).strip()
+    try:
+        secs = float(raw_s)
+        if math.isfinite(secs) and secs >= 0.0:
+            return min(secs, 60.0)
+    except ValueError:
+        pass
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(raw_s)
+        if parsed_dt is not None:
+            delay = parsed_dt.timestamp() - time.time()
+            if math.isfinite(delay) and delay >= 0.0:
+                return min(delay, 60.0)
+    except (TypeError, ValueError):
+        pass
     return None
 
 
@@ -321,8 +446,13 @@ class _HttpJsonRunnerBase:
     ):
         if not model or not model.strip():
             raise ValueError("model must not be empty")
-        if budget_usd is not None and budget_usd < 0:
-            raise ValueError("budget_usd must be non-negative")
+        if budget_usd is not None and (
+            isinstance(budget_usd, bool)
+            or not isinstance(budget_usd, (int, float))
+            or not math.isfinite(float(budget_usd))
+            or float(budget_usd) < 0.0
+        ):
+            raise ValueError("budget_usd must be a finite non-negative number")
         self.model = model.strip()
         self.base_url = _validate_base_url(base_url, allow_private_endpoint=allow_private_endpoint)
         self._api_key = api_key
@@ -330,7 +460,7 @@ class _HttpJsonRunnerBase:
         self.schema = schema
         self.timeout = float(timeout)
         self.max_retries = max(0, int(max_retries))
-        self.budget_usd = budget_usd
+        self.budget_usd = float(budget_usd) if budget_usd is not None else None
         self.usd_per_call = usd_per_call
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
@@ -341,6 +471,7 @@ class _HttpJsonRunnerBase:
         self.name = f"{provider_name}:{self.model}"
         self.retries = 0
         self._lock = threading.Lock()
+        self._reserved_usd = 0.0
         self.usage: dict[str, Any] = {
             "calls": 0,
             "prompt_tokens": 0,
@@ -395,23 +526,45 @@ class _HttpJsonRunnerBase:
     def _extract_reply(self, body: dict[str, Any]) -> tuple[str, int, int]:
         raise NotImplementedError
 
+    def _estimated_call_reserve(self) -> float:
+        if self.usd_per_call is not None:
+            return max(0.0, float(self.usd_per_call))
+        rates = _price_for_model(self.model)
+        if rates is not None:
+            return (
+                _EST_PROMPT_TOKENS_PER_CALL * rates[0]
+                + self.max_tokens * rates[1]
+            ) / 1_000_000.0
+        return 0.0
+
     def _post_json(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
-        if not self._allow_private_endpoint and self._uses_default_urlopen:
-            _resolve_and_validate_host(url, allow_private_endpoint=False)
         data = json.dumps(payload).encode("utf-8")
         req_headers = {"Content-Type": "application/json", **headers}
         attempts = 0
         call_retries = 0
         while True:
+            opener_fn = self._urlopen
+            if not self._allow_private_endpoint and self._uses_default_urlopen:
+                # Re-validate DNS on every attempt and pin the socket to the validated IP
+                # to prevent DNS-rebinding TOCTOU SSRF.
+                pinned_ip = _resolve_and_validate_host(url, allow_private_endpoint=False)
+                opener_fn = _build_pinned_opener(pinned_ip=pinned_ip).open
             req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
             try:
-                with self._urlopen(req, timeout=self.timeout) as resp:
+                with opener_fn(req, timeout=self.timeout) as resp:
                     status_code = getattr(resp, "status", getattr(resp, "code", 200))
                     if isinstance(status_code, int) and 300 <= status_code < 400:
                         raise ValueError(
                             f"HTTP redirects are blocked by SSRF guard (status {status_code})"
                         )
-                    raw = resp.read()
+                    try:
+                        raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                    except TypeError:
+                        raw = resp.read()
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        raise ValueError(
+                            f"HTTP response exceeded {MAX_RESPONSE_BYTES:,} byte ceiling"
+                        )
                 parsed = json.loads(raw.decode("utf-8"))
                 return parsed, call_retries
             except urllib.error.HTTPError as exc:
@@ -420,40 +573,56 @@ class _HttpJsonRunnerBase:
                     raise ValueError(
                         f"HTTP redirects are blocked by SSRF guard (status {status})"
                     ) from exc
-                if status in (429, 500, 502, 503, 504) and attempts < self.max_retries:
+                if status in (429, 500, 502, 503, 504, 529) and attempts < self.max_retries:
                     attempts += 1
                     call_retries += 1
-                    self._sleep(min(2.0 * attempts, 10.0))
+                    retry_after = _parse_retry_after(exc)
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else min(2.0 ** attempts, 30.0) + random.uniform(0.0, 0.5)
+                    )
+                    self._sleep(delay)
                     continue
                 detail = ""
                 try:
-                    detail = exc.read().decode("utf-8", errors="replace")[:300]
+                    detail = exc.read(1024).decode("utf-8", errors="replace")[:300]
                 except Exception:  # noqa: BLE001
                     pass
                 raise RuntimeError(f"HTTP {status}: {detail or exc.reason}") from exc
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError):
                 if attempts < self.max_retries:
                     attempts += 1
                     call_retries += 1
-                    self._sleep(min(2.0 * attempts, 10.0))
+                    self._sleep(min(2.0 ** attempts, 30.0) + random.uniform(0.0, 0.5))
                     continue
                 raise
 
     def answer(self, question_id: str, question: str, arm: Arm) -> Prediction:
         from ..generate import build_prompt, clean_sql
 
+        reserve = 0.0
         with self._lock:
-            if self.budget_usd is not None and self.usage["cost_usd"] >= self.budget_usd:
-                return Prediction(
-                    question_id=question_id,
-                    arm_id=arm.arm_id,
-                    pred_sql=None,
-                    error_class="budget_exceeded",
-                    note=(
-                        f"stopped: cumulative runner spend ${self.usage['cost_usd']:.4f} "
-                        f"reached budget ${self.budget_usd:.4f}"
-                    ),
-                )
+            if self.budget_usd is not None:
+                if (
+                    self.usage["cost_usd"] >= self.budget_usd
+                    or (
+                        self._reserved_usd > 0.0
+                        and self.usage["cost_usd"] + self._reserved_usd >= self.budget_usd
+                    )
+                ):
+                    return Prediction(
+                        question_id=question_id,
+                        arm_id=arm.arm_id,
+                        pred_sql=None,
+                        error_class="budget_exceeded",
+                        note=(
+                            f"stopped: cumulative runner spend ${self.usage['cost_usd']:.4f} "
+                            f"reached budget ${self.budget_usd:.4f}"
+                        ),
+                    )
+                reserve = self._estimated_call_reserve()
+                self._reserved_usd += reserve
 
         schema_text, context_text = render_arm_schema_and_context(arm, self.schema)
         prompt = build_prompt(question, schema_text, context_text, dialect=self.dialect)
@@ -464,6 +633,7 @@ class _HttpJsonRunnerBase:
             raw_text, prompt_tokens, completion_tokens = self._extract_reply(body)
         except Exception as exc:  # noqa: BLE001
             with self._lock:
+                self._reserved_usd = max(0.0, self._reserved_usd - reserve)
                 self.usage["calls"] += 1
                 self.usage["failures"] += 1
             return Prediction(
@@ -479,6 +649,7 @@ class _HttpJsonRunnerBase:
             call_cost = self.usd_per_call
 
         with self._lock:
+            self._reserved_usd = max(0.0, self._reserved_usd - reserve)
             self.usage["calls"] += 1
             self.usage["prompt_tokens"] += prompt_tokens
             self.usage["completion_tokens"] += completion_tokens
@@ -575,16 +746,33 @@ class OpenAICompatRunner(_HttpJsonRunnerBase):
         )
 
     def _build_request(self, prompt: str) -> tuple[str, dict[str, str], dict[str, Any]]:
-        url = f"{self.base_url}/chat/completions"
+        parsed = urllib.parse.urlparse(self.base_url)
+        base_path = parsed.path.rstrip("/")
+        if not base_path.endswith("/chat/completions"):
+            base_path = f"{base_path}/chat/completions"
+        url = urllib.parse.urlunparse(parsed._replace(path=base_path))
+        host = (parsed.hostname or "").lower()
+        is_azure = host.endswith(".openai.azure.com") or host.endswith(".cognitiveservices.azure.com")
         headers: dict[str, str] = {}
         if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-        payload = {
-            "model": self.model,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-            "messages": [{"role": "user", "content": prompt}],
-        }
+            if is_azure:
+                headers["api-key"] = self._api_key
+            else:
+                headers["Authorization"] = f"Bearer {self._api_key}"
+        is_reasoning = bool(_REASONING_MODEL_RE.match(self.model))
+        if is_reasoning:
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "max_completion_tokens": self.max_tokens,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+        else:
+            payload = {
+                "model": self.model,
+                "temperature": self.temperature,
+                "max_tokens": self.max_tokens,
+                "messages": [{"role": "user", "content": prompt}],
+            }
         return url, headers, payload
 
     def _extract_reply(self, body: dict[str, Any]) -> tuple[str, int, int]:

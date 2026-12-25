@@ -28,9 +28,11 @@ generated or a stored example run as written.
 from __future__ import annotations
 
 import re
+import threading
 import time
 
 from .. import identity
+from ..backends import refuse_forbidden_project
 
 from . import Arm, CostSheet, Prediction
 
@@ -346,7 +348,7 @@ class CaApiRunner:
                  max_billed_bytes: int | None = None,
                  usd_per_call: float | None = None,
                  chat_timeout: float | None = CHAT_TIMEOUT_SECONDS):
-        self.project = project
+        self.project = refuse_forbidden_project(project, "Conversational Analytics API")
         self.location = location
         self.max_billed_bytes = max_billed_bytes
         self.usd_per_call = usd_per_call
@@ -357,6 +359,7 @@ class CaApiRunner:
         # a run that needed thirty retries is telling you something about the
         # service that a run of the same length without them is not.
         self.retries = 0
+        self._lock = threading.Lock()
         self._client = None
 
     def cost_sheet(self, n_questions: int, n_arms: int, k: int) -> CostSheet:
@@ -372,16 +375,17 @@ class CaApiRunner:
                          f"measured pilot rate, ${self.usd_per_call:.4f} per call")
 
     def _chat_client(self):
-        if self._client is None:
-            try:
-                from google.cloud import geminidataanalytics
-            except ImportError as exc:      # the extra is not installed
-                raise RuntimeError(
-                    "the ca_api runner needs the [ca] extra: "
-                    'pip install "contextlift[ca]"') from exc
-            self._client = geminidataanalytics.DataChatServiceClient(
-                client_info=identity.client_info())
-        return self._client
+        with self._lock:
+            if self._client is None:
+                try:
+                    from google.cloud import geminidataanalytics
+                except ImportError as exc:      # the extra is not installed
+                    raise RuntimeError(
+                        "the ca_api runner needs the [ca] extra: "
+                        'pip install "contextlift[ca]"') from exc
+                self._client = geminidataanalytics.DataChatServiceClient(
+                    client_info=identity.client_info())
+            return self._client
 
     def _request(self, question: str, arm: Arm) -> dict:
         context = build_inline_context(arm)
@@ -418,7 +422,8 @@ class CaApiRunner:
             except Exception as problem:  # noqa: BLE001 - classified below
                 if not _is_transient(problem) or attempt == RETRY_ATTEMPTS - 1:
                     raise
-                self.retries += 1
+                with self._lock:
+                    self.retries += 1
                 time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
         raise AssertionError("unreachable: the loop either returns or raises")
 

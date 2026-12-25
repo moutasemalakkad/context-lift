@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import csv
-import datetime as dt
 import importlib.util
 import json
 import os
@@ -22,22 +21,20 @@ import time
 import types
 
 import duckdb
-import pytest
 
 from context_lift import ablate as ablate_mod
 from context_lift import bisect as bisect_mod
-from context_lift import bundle, cli, conventions, harness, history, lint, loop, review
+from context_lift import bundle, cli, conventions, harness, history, lint, loop
 from context_lift import round as round_mod
 from context_lift.backends import _raw_cost_usd, gemini_backend
 from context_lift.backends_db import describe_tables
 from context_lift.compare import compare, has_order_by
-from context_lift.confirm import confirm_holdout_read, confirm_paid
+from context_lift.confirm import confirm_holdout_read
 from context_lift.executor import DuckDBExecutor, ExecResult, SQLiteExecutor, is_read_only
 from context_lift.export import read_spec
 from context_lift.harness import (
     PRED_ROW_CAP_EXCEEDED,
     EvalReport,
-    Prediction,
     QuestionResult,
     evaluate,
 )
@@ -836,7 +833,7 @@ def test_bundle_identical_hash_k3_reps_strict_csp_and_no_script(tmp_path, capsys
     capsys.readouterr()
     html = v_html.read_text(encoding="utf-8")
     assert "<script" not in html.lower()
-    assert '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">' in html
+    assert f'<meta http-equiv="Content-Security-Policy" content="{bundle.BUNDLE_HTML_CSP}">' in html
     assert "3 repetitions" in html
 
 

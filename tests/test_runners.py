@@ -11,7 +11,7 @@ import enum
 
 import pytest
 
-from context_lift.runners import Arm, Example, Prediction, Term
+from context_lift.runners import Arm, Example, Term
 from context_lift.runners.ca_api import (THOUGHT_FORMS, build_inline_context,
                                      is_thought, parse_stream)
 from context_lift.sentinel import where_seen

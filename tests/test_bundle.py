@@ -477,7 +477,8 @@ def test_the_bundle_says_what_this_many_questions_can_prove_under_the_word(tmp_p
     assert verdict["verdict_sentences"] == [
         "at 3 questions this set could not have shown a 10-point lift even if "
         "nothing broke, and about 60 questions could; "
-        "to prove the +66.7% seen here you would need about 9 questions"]   # 6 fixed of 9: p = 2/64
+        "to reach significance on the +66.7% seen here you would need about "
+        "9 questions (threshold size; plan higher for 80% power)"]   # 6 fixed of 9: p = 2/64
     assert verdict["verdict_sentences"][0] in render(verdict)
     assert verdict["rounds"][0]["label"] == "docs v1"
 

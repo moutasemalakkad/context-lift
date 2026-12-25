@@ -22,7 +22,6 @@ from context_lift import (
     csv_safe,
     executor,
     ingest,
-    lint,
     mcp_server,
     pr_summary,
     steward_review,

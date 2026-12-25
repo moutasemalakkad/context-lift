@@ -30,6 +30,7 @@ from __future__ import annotations
 import csv
 import dataclasses
 import difflib
+import hmac
 import html
 import json
 import os
@@ -42,15 +43,16 @@ from . import __version__
 from .ablate import (UNGATED_WORD, AblationReport, ablate, pool,
                      question_level_lift, questions_for_target, safety_word,
                      verdict_word)
-from .attest import certification_status, verify_attestation
+from .attest import certification_status, sha256_path, verify_attestation
 from .attribute import attribute, parse_rules
 from .backends_db import parse_db_spec
 from .harness import EvalReport, load_report
+from .io_atomic import atomic_write_text
 from .metrics import McNemarResult, Proportion, proportion
 from .review import NO, YES, answer_key_caveat
 from .triage import BUCKET_MEANINGS, triage
 from .workspace import (answer_key_review, fully_scored, has_context, input_paths,
-                        only_holdout, rebuild_index, reserved_pair)
+                        only_holdout, rebuild_index, redact_uri_secrets, reserved_pair)
 
 GATE_MEANINGS = {
     "NON_SELECT": "not a read-only SELECT/WITH",
@@ -83,8 +85,19 @@ def fmt_p(p: float) -> str:
     return f"{p:.2g}"
 
 
+def _safe_run_copy(workspace: pathlib.Path, run_id: str, rel_copy: str) -> pathlib.Path:
+    """Resolve a manifest `copy` path strictly inside `<workspace>/runs/<run_id>`."""
+    if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+        raise ValueError(f"invalid run_id: {run_id!r}")
+    run_root = (workspace / "runs" / run_id).resolve()
+    target = (run_root / rel_copy).resolve()
+    if not target.is_relative_to(run_root):
+        raise ValueError(f"manifest copy path escapes run directory: {rel_copy!r}")
+    return target
+
+
 def _manifest(workspace: pathlib.Path, run_id: str) -> dict:
-    return json.loads((workspace / "runs" / run_id / "manifest.json").read_text(encoding="utf-8"))
+    return json.loads(_safe_run_copy(workspace, run_id, "manifest.json").read_text(encoding="utf-8"))
 
 
 def _predictions_file(workspace: pathlib.Path, runs: dict, run_id: str) -> str:
@@ -121,25 +134,28 @@ def _arm_material(workspace: pathlib.Path, index: dict, arm: dict) -> dict:
     db_hashes: set[str] = set()
     for run_id in score_runs:
         manifest = _manifest(workspace, run_id)
-        run_dir = workspace / "runs" / run_id
         report_copy = manifest["outputs"]["save_report"][0]["copy"]
-        reports.append(load_report(run_dir / report_copy))
+        reports.append(load_report(_safe_run_copy(workspace, run_id, report_copy)))
         preds_copy = manifest["inputs"]["predictions"]["copy"]
-        with open(run_dir / preds_copy, newline="", encoding="utf-8") as handle:
+        with open(_safe_run_copy(workspace, run_id, preds_copy), newline="", encoding="utf-8") as handle:
             predictions.append({
                 row["id"]: (row["question"], row["gold_sql"], row["pred_sql"])
                 for row in csv.DictReader(handle)
             })
-        db_sha = (manifest["inputs"].get("db") or {}).get("sha256")
+        db_rec = manifest["inputs"].get("db") or {}
+        db_sha = db_rec.get("sha256")
         if db_sha:
             db_hashes.add(db_sha)
+        elif db_rec.get("kind") in ("bigquery", "postgres", "snowflake", "databricks") and db_rec.get("path"):
+            db_hashes.add(f"{db_rec['kind']}:{redact_uri_secrets(str(db_rec['path']))}")
     context_text = None
     context_file = ""
     first = _manifest(workspace, arm["generate_runs"][0])
     context_record = first["inputs"].get("context")
     if context_record and context_record.get("copy"):
-        context_text = (workspace / "runs" / first["run_id"]
-                        / context_record["copy"]).read_text(encoding="utf-8")
+        context_text = _safe_run_copy(
+            workspace, first["run_id"], context_record["copy"]
+        ).read_text(encoding="utf-8")
     if context_record and context_record.get("path"):
         context_file = pathlib.Path(context_record["path"]).name
     on_holdout = bool(score_runs) and all(runs[rid]["on_holdout"] for rid in score_runs)
@@ -342,6 +358,7 @@ def _round_context_info(workspace: pathlib.Path, index: dict, cand_arm: dict) ->
         "gold_error_ids": gold_error_ids,
         "allow_lint_refusals": allow_lint_refusals,
         "lint_refusals": lint_refusals,
+        "spec_path": (matched_manifest.get("options") or {}).get("spec"),
     }
 
 
@@ -413,12 +430,11 @@ def _safe_broke_shapes(
             continue
         candidate_path = None
         if rec.get("copy") and run_id:
-            p = workspace / "runs" / run_id / rec["copy"]
-            if p.is_file():
-                candidate_path = p
-        if candidate_path is None and rec.get("path"):
-            p = pathlib.Path(rec["path"])
-            if p.is_file():
+            try:
+                p = _safe_run_copy(workspace, run_id, rec["copy"])
+            except ValueError:
+                p = None
+            if p is not None and p.is_file():
                 candidate_path = p
         if candidate_path is None:
             continue
@@ -796,7 +812,8 @@ def _strict_tolerate(base_reports: list[EvalReport], cand_reports: list[EvalRepo
                     tolerate += 1
                 elif result.verdict == "MISMATCH" and _more_columns(result.detail):
                     extra_missed += 1
-        rate = (lambda k: (k / n) if n else 0.0)
+        def rate(k: int) -> float:
+            return (k / n) if n else 0.0
         return {"n": n, "strict": strict, "tolerate": tolerate,
                 "extra_matched": extra_matched, "extra_missed": extra_missed,
                 "strict_text": f"{rate(strict):.1%}", "tolerate_text": f"{rate(tolerate):.1%}"}
@@ -891,7 +908,8 @@ def _mask_rows_preview(rows_preview: dict | None) -> dict | None:
 
 def collect(workspace: str | pathlib.Path, baseline: str | None = None,
             candidate: str | None = None, include_rows: bool = True,
-            sign_key: str | None = None) -> dict:
+            sign_key: str | None = None,
+            attestation_path: str | pathlib.Path | None = None) -> dict:
     """Everything verdict.html shows, as one JSON-serializable dict.
 
     With include_rows off, each `scorer_saw` keeps the verdict and the
@@ -1063,7 +1081,7 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
             }
         else:
             leak = {
-                "status": "clean",
+                "status": "not checked",
                 "run_id": round_info.get("run_id"),
                 "source": "round",
             }
@@ -1132,22 +1150,24 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
     }
 
     attestation_info = None
-    attestation_path = workspace / "attestation.json"
-    if attestation_path.is_file():
+    att_file = pathlib.Path(attestation_path) if attestation_path else (workspace / "attestation.json")
+    if att_file.is_file():
         try:
-            att_raw = json.loads(attestation_path.read_text(encoding="utf-8"))
+            att_raw = json.loads(att_file.read_text(encoding="utf-8"))
+            if not isinstance(att_raw, dict):
+                raise ValueError("attestation must be a JSON object")
             resolved_key = sign_key if sign_key is not None else (os.environ.get("CONTEXTLIFT_SIGN_KEY") or None)
             if resolved_key == "":
                 resolved_key = None
             att_ok, att_errors = verify_attestation(att_raw, sign_key=resolved_key)
-            sig = att_raw.get("signature") if isinstance(att_raw, dict) else None
+            sig = att_raw.get("signature")
             signed_no_key = bool(
                 isinstance(sig, dict)
                 and resolved_key is None
                 and att_errors
                 and all("no --sign-key" in e for e in att_errors)
             )
-            policy_blk = att_raw.get("policy") if isinstance(att_raw, dict) else None
+            policy_blk = att_raw.get("policy")
             policy_passed = (
                 policy_blk.get("passed")
                 if isinstance(policy_blk, dict) and policy_blk.get("enforced")
@@ -1158,16 +1178,41 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
                 if isinstance(policy_blk, dict) and policy_blk.get("enforced")
                 else []
             )
+            # Bind attestation to the candidate arm's spec/context hash instead of
+            # trusting arm_matches=True blindly.
+            att_spec_sha = str((att_raw.get("hashes") or {}).get("spec_sha256") or "").strip()
+            att_treat_arm = str((att_raw.get("arms") or {}).get("treatment_arm_id") or "").strip()
+            local_spec_shas: list[str] = []
+            cand_ctx_sha = str(arms[candidate].get("context_sha256") or "").strip()
+            if cand_ctx_sha:
+                local_spec_shas.append(cand_ctx_sha)
+            round_spec_path = (round_info or {}).get("spec_path")
+            if isinstance(round_spec_path, str) and round_spec_path:
+                try:
+                    live_sha = sha256_path(round_spec_path)
+                    if live_sha:
+                        local_spec_shas.append(live_sha)
+                except (OSError, ValueError):
+                    pass
+            if att_spec_sha and local_spec_shas:
+                arm_matches = any(
+                    hmac.compare_digest(att_spec_sha, local_sha) for local_sha in local_spec_shas
+                )
+            elif att_treat_arm:
+                arm_matches = hmac.compare_digest(att_treat_arm, str(candidate))
+            else:
+                arm_matches = False
             cert_ok, cert_reason = certification_status(
-                att_raw if isinstance(att_raw, dict) else None,
-                arm_matches=True,
+                att_raw,
+                arm_matches=arm_matches,
                 integrity_ok=bool(att_ok),
                 require_signature=True,
             )
             attestation_info = {
                 "present": True,
                 "ok": bool(att_ok),
-                "bundle_sha256": str(att_raw.get("content_sha256") or "")[:12] if isinstance(att_raw, dict) else "",
+                "arm_matches": bool(arm_matches),
+                "bundle_sha256": str(att_raw.get("content_sha256") or "")[:12],
                 "signed": bool(isinstance(sig, dict)),
                 "signed_no_key": signed_no_key,
                 "certified": bool(cert_ok),
@@ -1180,6 +1225,7 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
             attestation_info = {
                 "present": True,
                 "ok": False,
+                "arm_matches": False,
                 "bundle_sha256": "",
                 "signed": False,
                 "signed_no_key": False,
@@ -1275,9 +1321,14 @@ def collect(workspace: str | pathlib.Path, baseline: str | None = None,
 # (holdout), "answer-key check" (gate), "without context / with <file>"
 # (arms). The technical word stays in the statistician fold.
 
+BUNDLE_HTML_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'; object-src 'none';"
+)
+
 _PAGE = string.Template("""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<meta http-equiv="Content-Security-Policy" content=""" + '"' + BUNDLE_HTML_CSP + '"' + """>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>$headline</title>
 <style>
@@ -2769,15 +2820,19 @@ def bundle_inventory(verdict: dict) -> dict:
 def write_bundle(workspace: str | pathlib.Path, out: str | None = None,
                  baseline: str | None = None, candidate: str | None = None,
                  include_rows: bool = True,
-                 sign_key: str | None = None) -> tuple[pathlib.Path, pathlib.Path]:
-    from .workspace import chmod_600
-
+                 sign_key: str | None = None,
+                 attestation_path: str | pathlib.Path | None = None) -> tuple[pathlib.Path, pathlib.Path]:
     workspace = pathlib.Path(workspace)
-    verdict = collect(workspace, baseline, candidate, include_rows=include_rows, sign_key=sign_key)
+    verdict = collect(
+        workspace,
+        baseline,
+        candidate,
+        include_rows=include_rows,
+        sign_key=sign_key,
+        attestation_path=attestation_path,
+    )
     html_path = pathlib.Path(out) if out else workspace / "verdict.html"
     json_path = html_path.with_suffix(".json")
-    json_path.write_text(json.dumps(verdict, indent=1, default=str), encoding="utf-8")
-    chmod_600(json_path)
-    html_path.write_text(render(verdict), encoding="utf-8")
-    chmod_600(html_path)
+    atomic_write_text(json_path, json.dumps(verdict, indent=1, default=str), mode=0o600, encoding="utf-8")
+    atomic_write_text(html_path, render(verdict), mode=0o600, encoding="utf-8")
     return html_path, json_path

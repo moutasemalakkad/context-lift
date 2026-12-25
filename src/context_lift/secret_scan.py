@@ -37,10 +37,16 @@ EXAMPLE = """# One regex per line, case-insensitive. Lines starting with # are i
 
 BUILTIN_SECRET_PATTERNS: tuple[re.Pattern, ...] = (
     re.compile(r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"),
+    re.compile(r"sk_(?:live|test)_[0-9A-Za-z]{20,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"ya29\.[0-9A-Za-z_-]{20,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{36,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
     re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),
+    re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
+    re.compile(r"\bpypi-[A-Za-z0-9_-]{32,}\b"),
     re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
     re.compile(r"\bdapi[a-f0-9]{32}\b"),
     re.compile(r"Bearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
@@ -98,6 +104,7 @@ def tree_hits(
         ["git", "ls-files", "-z"],
         cwd=root,
         capture_output=True,
+        timeout=60,
     )
     if listed.returncode:
         err = listed.stderr.decode("utf-8", errors="replace").strip()[:200]
@@ -115,16 +122,38 @@ def tree_hits(
     for name in names:
         path = root / name
         try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue  # binary or unreadable: a .sqlite is not authored text
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:8192]:
+            continue  # binary file (sqlite, png, etc.)
+        text = raw.decode("utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), 1):
             for rule in rules:
                 if rule.search(line):
-                    snippet = _mask_and_truncate(rule, line, 100)
+                    snippet = _mask_and_truncate(rule, line, 100, all_rules=rules)
                     found.append((rule.pattern, f"{name}:{number}: {snippet}"))
                     break
     return found
+
+
+def _run_git_text(cmd: list[str], root: pathlib.Path, label: str) -> str:
+    done = subprocess.run(
+        cmd,
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if done.returncode:
+        err = (done.stderr or "").strip()[:200]
+        raise SystemExit(
+            f"cannot {label}: {err}\n"
+            "A scan that cannot read git diff/history must not report clean."
+        )
+    return done.stdout
 
 
 def text_to_scan(
@@ -136,56 +165,45 @@ def text_to_scan(
     """Return the git diff text to scan for the selected mode.
 
     - `scan_all=True`: full git history (`git log --all -p --unified=0`).
-    - `since=REF`: range `REF..HEAD` (refuses with SystemExit if unresolved).
+    - `since=REF`: range `REF..HEAD` (refuses leading `-` or unresolved refs).
     - default: staged diff (`git diff --cached`), or working tree (`git diff HEAD`).
     """
     root = pathlib.Path(repo)
     if scan_all:
-        return subprocess.run(
+        return _run_git_text(
             ["git", "log", "--all", "-p", "--unified=0"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        ).stdout
-    if since:
-        done = subprocess.run(
-            ["git", "diff", "--unified=0", f"{since}..HEAD"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            root,
+            "read git history",
         )
-        if done.returncode:
+    if since:
+        cleaned_since = str(since).strip()
+        if not cleaned_since or cleaned_since.startswith("-"):
             raise SystemExit(
-                f"cannot diff against {since!r}: {done.stderr.strip()[:200]}\n"
-                f"A scan that cannot read its range must not report clean."
+                f"invalid --since ref {since!r}: ref must not be empty or start with '-'."
             )
-        return done.stdout
-    staged = subprocess.run(
-        ["git", "diff", "--cached"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    ).stdout
-    return staged or subprocess.run(
-        ["git", "diff", "HEAD"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    ).stdout
+        return _run_git_text(
+            ["git", "diff", "--unified=0", f"{cleaned_since}..HEAD", "--"],
+            root,
+            f"diff against {since!r}",
+        )
+    staged = _run_git_text(["git", "diff", "--cached"], root, "read staged diff")
+    if staged:
+        return staged
+    return _run_git_text(["git", "diff", "HEAD"], root, "read working-tree diff")
 
 
-def _mask_and_truncate(rule: re.Pattern, line: str, limit: int) -> str:
-    """Mask matched secret spans on the full line before truncating to `limit`."""
+def _mask_and_truncate(
+    rule: re.Pattern,
+    line: str,
+    limit: int,
+    all_rules: list[re.Pattern] | None = None,
+) -> str:
+    """Mask all matched secret spans on the full line before truncating to `limit`."""
     marker = "[REDACTED_SECRET]"
-    masked = rule.sub(marker, line.strip())
+    masked = line.strip()
+    rules_to_mask = all_rules if all_rules else [rule]
+    for r in rules_to_mask:
+        masked = r.sub(marker, masked)
     if len(masked) <= limit:
         return masked
     idx = masked.find(marker)
@@ -208,7 +226,7 @@ def diff_hits(
             continue  # only what this change ADDS
         for rule in rules:
             if rule.search(line):
-                hits.append((rule.pattern, _mask_and_truncate(rule, line, 120)))
+                hits.append((rule.pattern, _mask_and_truncate(rule, line, 120, all_rules=rules)))
                 break
     return hits
 
@@ -234,6 +252,7 @@ def run_scan(
     scan_all: bool = False,
     since: str | None = None,
     tree: bool = False,
+    fmt: str = "text",
     out: TextIO | None = None,
     rules: list[re.Pattern] | None = None,
     tree_fn: Callable[[list[re.Pattern]], list[tuple[str, str]]] | None = None,
@@ -252,6 +271,10 @@ def run_scan(
         using_builtin_only = len(custom_rules) == 0
 
     if not active_rules:
+        if fmt == "sarif":
+            from .ci_formats import dumps_sarif, scan_hits_to_sarif
+            stream.write(dumps_sarif(scan_hits_to_sarif([], mask_fn=_mask_secret_hit)))
+            return 0
         try:
             where = pat_path.relative_to(root)
         except ValueError:
@@ -270,6 +293,11 @@ def run_scan(
             else text_to_scan(root, scan_all=scan_all, since=since)
         )
         hits = diff_hits(active_rules, diff_text, scan_all=scan_all)
+
+    if fmt == "sarif":
+        from .ci_formats import dumps_sarif, scan_hits_to_sarif
+        stream.write(dumps_sarif(scan_hits_to_sarif(hits, mask_fn=_mask_secret_hit)))
+        return 0 if not hits else 1
 
     if not hits:
         where = (

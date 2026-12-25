@@ -13,9 +13,9 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import math
 import os
 import pathlib
-import re
 from typing import Any
 
 from . import __version__
@@ -35,7 +35,11 @@ _IGNORED_HASH_FILENAMES = frozenset({".DS_Store", "Thumbs.db"})
 
 
 def sha256_path(path: str | pathlib.Path | None) -> str | None:
-    """Deterministic SHA-256 of a file or directory tree (sorted POSIX relative paths)."""
+    """Deterministic SHA-256 of a file or directory tree (length-prefixed POSIX paths).
+
+    Rejects symlinks that resolve outside the directory root so an attacker
+    cannot hash arbitrary host files via a crafted spec directory.
+    """
     if not path:
         return None
     p = pathlib.Path(path)
@@ -45,19 +49,32 @@ def sha256_path(path: str | pathlib.Path | None) -> str | None:
     if p.is_file():
         h.update(p.read_bytes())
         return h.hexdigest()
+    root_resolved = p.resolve()
     files = [
         f for f in p.rglob("*")
         if f.is_file() and f.name not in _IGNORED_HASH_FILENAMES
     ]
     for child in sorted(files, key=lambda f: f.relative_to(p).as_posix()):
-        rel = child.relative_to(p).as_posix()
-        h.update(rel.encode("utf-8") + b"\x00")
-        h.update(child.read_bytes() + b"\x00")
+        resolved_child = child.resolve()
+        if not resolved_child.is_relative_to(root_resolved):
+            raise ValueError(
+                f"refusing to hash {child}: resolves outside root {root_resolved}"
+            )
+        rel_bytes = child.relative_to(p).as_posix().encode("utf-8")
+        data = resolved_child.read_bytes()
+        h.update(f"{len(rel_bytes)}:".encode("ascii") + rel_bytes + b"\x00")
+        h.update(f"{len(data)}:".encode("ascii") + data + b"\x00")
     return h.hexdigest()
 
 
 def _canonical_json(data: dict[str, Any]) -> bytes:
-    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return json.dumps(
+        data,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def _unsigned_payload(attestation: dict[str, Any]) -> dict[str, Any]:
@@ -70,13 +87,26 @@ def _unsigned_payload(attestation: dict[str, Any]) -> dict[str, Any]:
 
 VALID_POLICY_KEYS = frozenset({
     "min_lift",
+    "min_ci_low",
     "max_regressions",
     "max_holdout_reads",
+    "min_holdout_n",
+    "min_k_reps",
     "require_holdout",
     "require_lint_clean",
     "require_leak_clean",
+    "require_signed",
+    "max_cost_delta_usd",
+    "max_latency_delta_ms",
     "allowed_verdicts",
 })
+
+
+def _validate_finite_number(val: Any, key: str, *, non_negative: bool = False) -> None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise ValueError(f"policy.{key} must be a finite number, got {val!r}")
+    if non_negative and float(val) < 0.0:
+        raise ValueError(f"policy.{key} must be non-negative, got {val!r}")
 
 
 def validate_policy_config(policy: Any) -> dict[str, Any]:
@@ -91,19 +121,22 @@ def validate_policy_config(policy: Any) -> dict[str, Any]:
             f"unknown policy key(s): {', '.join(unknown)} "
             f"(valid keys: {', '.join(sorted(VALID_POLICY_KEYS))})"
         )
-    if "min_lift" in policy and policy["min_lift"] is not None:
-        val = policy["min_lift"]
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            raise ValueError(f"policy.min_lift must be a number, got {val!r}")
+    for fkey in ("min_lift", "min_ci_low"):
+        if fkey in policy and policy[fkey] is not None:
+            _validate_finite_number(policy[fkey], fkey)
+    for fkey in ("max_cost_delta_usd", "max_latency_delta_ms"):
+        if fkey in policy and policy[fkey] is not None:
+            _validate_finite_number(policy[fkey], fkey, non_negative=True)
     if "max_regressions" in policy and policy["max_regressions"] is not None:
         val = policy["max_regressions"]
         if isinstance(val, bool) or not isinstance(val, int) or val < 0:
             raise ValueError(f"policy.max_regressions must be a non-negative integer, got {val!r}")
-    if "max_holdout_reads" in policy and policy["max_holdout_reads"] is not None:
-        val = policy["max_holdout_reads"]
-        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
-            raise ValueError(f"policy.max_holdout_reads must be a positive integer, got {val!r}")
-    for bkey in ("require_holdout", "require_lint_clean", "require_leak_clean"):
+    for pos_ikey in ("max_holdout_reads", "min_holdout_n", "min_k_reps"):
+        if pos_ikey in policy and policy[pos_ikey] is not None:
+            val = policy[pos_ikey]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"policy.{pos_ikey} must be a positive integer, got {val!r}")
+    for bkey in ("require_holdout", "require_lint_clean", "require_leak_clean", "require_signed"):
         if bkey in policy and policy[bkey] is not None and not isinstance(policy[bkey], bool):
             raise ValueError(f"policy.{bkey} must be a boolean, got {policy[bkey]!r}")
     if "allowed_verdicts" in policy and policy["allowed_verdicts"] is not None:
@@ -118,10 +151,17 @@ def evaluate_policy(metrics: dict[str, Any], policy: dict[str, Any] | None) -> d
 
     Supported keys in `policy`:
       - min_lift: float (minimum held-out lift in percentage points)
+      - min_ci_low: float (minimum lower bound of 95% lift CI in percentage points)
       - max_regressions: int (maximum held-out questions broken by context)
+      - max_holdout_reads: int (maximum times the holdout may be read; enforced even without require_holdout)
+      - min_holdout_n: int (minimum scored held-out questions)
+      - min_k_reps: int (minimum repetitions per question)
       - require_holdout: bool (must have scored held-out questions)
       - require_lint_clean: bool (zero lint refusals / no unwaived refusals)
       - require_leak_clean: bool (zero leaked holdout answers)
+      - require_signed: bool (attestation must be HMAC-signed)
+      - max_cost_delta_usd: float (maximum increase in cost per run in USD)
+      - max_latency_delta_ms: float (maximum increase in median latency in ms)
       - allowed_verdicts: list[str] (optional explicit verdict allowlist)
     """
     verdict_word = str(metrics.get("verdict") or "")
@@ -135,16 +175,15 @@ def evaluate_policy(metrics: dict[str, Any], policy: dict[str, Any] | None) -> d
             }
         return {"enforced": False, "passed": True, "violations": [], "policy": {}}
 
+    validate_policy_config(policy)
     violations: list[str] = []
     holdout_n = int(metrics.get("holdout_n") or 0)
     holdout_reads = int(metrics.get("holdout_reads") or 0)
     holdout_forced = bool(metrics.get("holdout_forced", False))
-    max_holdout_reads = (
-        int(policy["max_holdout_reads"])
-        if "max_holdout_reads" in policy and policy["max_holdout_reads"] is not None
-        else 1
-    )
+    explicit_max_reads = "max_holdout_reads" in policy and policy["max_holdout_reads"] is not None
+    max_holdout_reads = int(policy["max_holdout_reads"]) if explicit_max_reads else 1
     lift_pts = metrics.get("lift_points")
+    lift_ci = metrics.get("lift_ci_points")
     broke = int(metrics.get("broke") or 0)
     lint_clean = bool(metrics.get("lint_clean", True))
     leak_clean = bool(metrics.get("leak_clean", True))
@@ -157,6 +196,29 @@ def evaluate_policy(metrics: dict[str, Any], policy: dict[str, Any] | None) -> d
             violations.append(
                 f"require_holdout: holdout read {reads_disp} times (exceeds max_holdout_reads={max_holdout_reads})"
             )
+    elif explicit_max_reads and (
+        holdout_reads > max_holdout_reads or (holdout_forced and max_holdout_reads <= 1)
+    ):
+        reads_disp = max(holdout_reads, 2 if holdout_forced else holdout_reads)
+        violations.append(
+            f"max_holdout_reads: holdout read {reads_disp} times (exceeds max_holdout_reads={max_holdout_reads})"
+        )
+
+    if "min_holdout_n" in policy and policy["min_holdout_n"] is not None:
+        min_hn = int(policy["min_holdout_n"])
+        if holdout_n < min_hn:
+            violations.append(
+                f"min_holdout_n: scored {holdout_n} held-out question(s), below policy minimum {min_hn}"
+            )
+
+    if "min_k_reps" in policy and policy["min_k_reps"] is not None:
+        min_k = int(policy["min_k_reps"])
+        k_reps = int(metrics.get("k_reps") or 1)
+        if k_reps < min_k:
+            violations.append(
+                f"min_k_reps: ran k={k_reps} repetition(s), below policy minimum {min_k}"
+            )
+
     if policy.get("require_lint_clean") and not lint_clean:
         violations.append("require_lint_clean: context lint recorded hard refusal(s)")
     if policy.get("require_leak_clean") and not leak_clean:
@@ -164,11 +226,25 @@ def evaluate_policy(metrics: dict[str, Any], policy: dict[str, Any] | None) -> d
 
     if "min_lift" in policy and policy["min_lift"] is not None:
         min_lift = float(policy["min_lift"])
-        if lift_pts is None:
+        if lift_pts is None or not math.isfinite(float(lift_pts)):
             violations.append(f"min_lift: lift is unavailable (required >= {min_lift:+.1f} pts)")
         elif float(lift_pts) < min_lift - 1e-9:
             violations.append(
                 f"min_lift: measured lift {float(lift_pts):+.1f} pts is below policy minimum {min_lift:+.1f} pts"
+            )
+
+    if "min_ci_low" in policy and policy["min_ci_low"] is not None:
+        min_ci_low = float(policy["min_ci_low"])
+        ci_low = (
+            float(lift_ci[0])
+            if isinstance(lift_ci, (list, tuple)) and len(lift_ci) >= 2 and lift_ci[0] is not None
+            else None
+        )
+        if ci_low is None or not math.isfinite(ci_low):
+            violations.append(f"min_ci_low: lift CI lower bound is unavailable (required >= {min_ci_low:+.1f} pts)")
+        elif ci_low < min_ci_low - 1e-9:
+            violations.append(
+                f"min_ci_low: lift CI lower bound {ci_low:+.1f} pts is below policy minimum {min_ci_low:+.1f} pts"
             )
 
     if "max_regressions" in policy and policy["max_regressions"] is not None:
@@ -176,6 +252,22 @@ def evaluate_policy(metrics: dict[str, Any], policy: dict[str, Any] | None) -> d
         if broke > max_reg:
             violations.append(
                 f"max_regressions: context broke {broke} question(s), exceeding policy maximum {max_reg}"
+            )
+
+    if "max_cost_delta_usd" in policy and policy["max_cost_delta_usd"] is not None:
+        max_cd = float(policy["max_cost_delta_usd"])
+        cd = metrics.get("cost_delta_usd")
+        if cd is not None and math.isfinite(float(cd)) and float(cd) > max_cd + 1e-9:
+            violations.append(
+                f"max_cost_delta_usd: cost delta ${float(cd):.4f} exceeds policy maximum ${max_cd:.4f}"
+            )
+
+    if "max_latency_delta_ms" in policy and policy["max_latency_delta_ms"] is not None:
+        max_ld = float(policy["max_latency_delta_ms"])
+        ld = metrics.get("latency_delta_ms")
+        if ld is not None and math.isfinite(float(ld)) and float(ld) > max_ld + 1e-9:
+            violations.append(
+                f"max_latency_delta_ms: latency delta {float(ld):.1f}ms exceeds policy maximum {max_ld:.1f}ms"
             )
 
     verdict_upper = verdict_word.strip().upper()
@@ -220,6 +312,9 @@ def build_attestation(
     gate_defects: int = 0,
     leak_clean: bool = True,
     lint_clean: bool = True,
+    k_reps: int | None = None,
+    cost_delta_usd: float | None = None,
+    latency_delta_ms: float | None = None,
     spec_path: str | pathlib.Path | None = None,
     golds_path: str | pathlib.Path | None = None,
     holdout_ids: list[str] | tuple[str, ...] | None = None,
@@ -284,6 +379,12 @@ def build_attestation(
         "leak_clean": bool(leak_clean),
         "lint_clean": bool(lint_clean),
     }
+    if k_reps is not None:
+        metrics["k_reps"] = int(k_reps)
+    if cost_delta_usd is not None and math.isfinite(float(cost_delta_usd)):
+        metrics["cost_delta_usd"] = round(float(cost_delta_usd), 6)
+    if latency_delta_ms is not None and math.isfinite(float(latency_delta_ms)):
+        metrics["latency_delta_ms"] = round(float(latency_delta_ms), 2)
     policy_eval = evaluate_policy(metrics, policy)
 
     body: dict[str, Any] = {
@@ -330,15 +431,28 @@ def build_attestation(
     body["content_sha256"] = digest
 
     resolved_key = sign_key if sign_key is not None else (os.environ.get("CONTEXTLIFT_SIGN_KEY") or None)
+    if policy_eval.get("enforced") and isinstance(policy, dict) and policy.get("require_signed") and not resolved_key:
+        policy_eval = dict(policy_eval)
+        policy_eval["violations"] = list(policy_eval.get("violations") or []) + [
+            "require_signed: attestation was not signed (provide --sign-key or CONTEXTLIFT_SIGN_KEY)"
+        ]
+        policy_eval["passed"] = False
+        body["policy"] = policy_eval
+        digest = hashlib.sha256(_canonical_json(_unsigned_payload(body))).hexdigest()
+        body["content_sha256"] = digest
+
     if resolved_key:
+        clean_key_id = str(key_id or "default")
+        sig_payload = f"v2|hmac-sha256|{clean_key_id}|{digest}".encode("utf-8")
         sig = hmac.new(
             resolved_key.encode("utf-8"),
-            digest.encode("ascii"),
+            sig_payload,
             hashlib.sha256,
         ).hexdigest()
         body["signature"] = {
+            "version": 2,
             "algorithm": "hmac-sha256",
-            "key_id": str(key_id or "default"),
+            "key_id": clean_key_id,
             "hmac_sha256": sig,
         }
     return body
@@ -358,7 +472,9 @@ def certification_status(
       2. When `require_signature` is True (the default), it carries a verified
          HMAC-SHA256 signature (unkeyed local SHA-256 alone cannot certify),
       3. The loaded spec/arm matches the attested arm and spec hash (`arm_matches is True`),
-      4. The measured verdict is `REAL GAIN`, and
+      4. The measured verdict is `REAL GAIN`, with scored held-out questions,
+         fresh holdout (`holdout_reads <= 1` and not forced), clean lint/leak/gate
+         checks, and non-regression safety, and
       5. Any configured merge policy passed (`policy.passed` is not False).
     """
     if not attestation:
@@ -380,11 +496,21 @@ def certification_status(
     verdict = str(metrics.get("verdict") or "UNKNOWN").strip()
     if verdict.upper() != "REAL GAIN":
         return False, f"verdict is {verdict} (requires REAL GAIN)"
+    if "holdout_n" in metrics and int(metrics.get("holdout_n") or 0) <= 0:
+        return False, "round has 0 scored held-out questions"
     h_reads = int(metrics.get("holdout_reads") or 0)
     h_forced = bool(metrics.get("holdout_forced", False))
     if h_reads > 1 or h_forced:
         reads_disp = max(h_reads, 2 if h_forced else h_reads)
         return False, f"holdout read {reads_disp} times (forced)"
+    if metrics.get("leak_clean") is False:
+        return False, "leakage gate failed"
+    if metrics.get("lint_clean") is False:
+        return False, "context lint recorded hard refusal(s)"
+    if int(metrics.get("gate_defects") or 0) > 0:
+        return False, f"answer key had {int(metrics.get('gate_defects') or 0)} gate defect(s)"
+    if str(metrics.get("safety") or "").strip().upper() == "REGRESSION":
+        return False, "safety status is REGRESSION"
     policy = attestation.get("policy") or {}
     if policy.get("passed") is False:
         return False, "merge policy failed"
@@ -452,18 +578,80 @@ def write_attestation(attestation: dict[str, Any], path: str | pathlib.Path) -> 
     return atomic_write_json(path, attestation, indent=2)
 
 
+def parse_verify_keyring(raw: str | None = None) -> dict[str, str]:
+    """Parse `CONTEXTLIFT_VERIFY_KEYS` (JSON object or comma-separated `kid=secret` pairs)."""
+    text = (os.environ.get("CONTEXTLIFT_VERIFY_KEYS") if raw is None else raw) or ""
+    text = text.strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+        except ValueError:
+            return {}
+        if isinstance(loaded, dict):
+            return {str(k): str(v) for k, v in loaded.items() if str(k) and isinstance(v, str) and v}
+        return {}
+    keyring: dict[str, str] = {}
+    for entry in text.split(","):
+        if "=" in entry:
+            kid, secret = entry.split("=", 1)
+            kid = kid.strip()
+            secret = secret.strip()
+            if kid and secret:
+                keyring[kid] = secret
+    return keyring
+
+
+def _parse_verify_keyring() -> dict[str, str]:
+    return parse_verify_keyring()
+
+
+def _resolve_verify_key(sign_key: str | None, key_id: str | None) -> str | None:
+    if sign_key is not None:
+        return sign_key or None
+    keyring = _parse_verify_keyring()
+    if keyring:
+        kid = str(key_id or "default")
+        if kid in keyring:
+            return keyring[kid]
+    return os.environ.get("CONTEXTLIFT_SIGN_KEY") or None
+
+
+def _parse_iso_utc(value: Any) -> dt.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
 def verify_attestation(
     source: dict[str, Any] | str | pathlib.Path,
     *,
     sign_key: str | None = None,
     require_signature: bool = False,
     prev_attestation: dict[str, Any] | str | pathlib.Path | None = None,
+    max_age_seconds: float | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify hash integrity, optional HMAC signature, and optional hash chain."""
+    """Verify hash integrity, optional HMAC signature (with keyring rotation),
+    optional hash chain, and optional attestation freshness TTL."""
     if isinstance(source, (str, pathlib.Path)):
-        data = json.loads(pathlib.Path(source).read_text(encoding="utf-8"))
-    else:
+        try:
+            data = json.loads(pathlib.Path(source).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return False, [f"invalid attestation JSON ({source}): {exc}"]
+    elif isinstance(source, dict):
         data = dict(source)
+    else:
+        return False, ["attestation payload is not a JSON object"]
 
     errors: list[str] = []
     if not isinstance(data, dict):
@@ -473,34 +661,63 @@ def verify_attestation(
     if not claimed_sha:
         errors.append("missing content_sha256 field")
     else:
-        expected_sha = hashlib.sha256(_canonical_json(_unsigned_payload(data))).hexdigest()
-        if not hmac.compare_digest(claimed_sha.encode("utf-8"), expected_sha.encode("utf-8")):
-            errors.append(
-                f"tampered attestation: content_sha256 {claimed_sha[:12]} != recomputed {expected_sha[:12]}"
-            )
+        try:
+            expected_sha = hashlib.sha256(_canonical_json(_unsigned_payload(data))).hexdigest()
+        except ValueError as exc:
+            errors.append(f"non-canonical attestation payload: {exc}")
+        else:
+            if not hmac.compare_digest(claimed_sha.encode("utf-8"), expected_sha.encode("utf-8")):
+                errors.append(
+                    f"tampered attestation: content_sha256 {claimed_sha[:12]} != recomputed {expected_sha[:12]}"
+                )
+
+    if max_age_seconds is not None:
+        if isinstance(max_age_seconds, bool) or not math.isfinite(float(max_age_seconds)) or float(max_age_seconds) <= 0:
+            errors.append(f"invalid max_age_seconds: {max_age_seconds!r}")
+        else:
+            ts = _parse_iso_utc(data.get("timestamp"))
+            if ts is None:
+                errors.append("attestation is missing a valid ISO-8601 timestamp for freshness check")
+            else:
+                age = (dt.datetime.now(dt.timezone.utc) - ts).total_seconds()
+                if age > float(max_age_seconds):
+                    errors.append(
+                        f"attestation expired: age {int(age)}s exceeds max_age_seconds={int(max_age_seconds)}s"
+                    )
+                elif age < -300.0:
+                    errors.append(
+                        f"attestation timestamp is {-int(age)}s in the future (exceeds 300s clock skew limit)"
+                    )
 
     if prev_attestation is not None:
         if isinstance(prev_attestation, (str, pathlib.Path)):
-            prev_data = json.loads(pathlib.Path(prev_attestation).read_text(encoding="utf-8"))
-        else:
+            try:
+                prev_data = json.loads(pathlib.Path(prev_attestation).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                errors.append(f"invalid previous attestation JSON ({prev_attestation}): {exc}")
+                prev_data = None
+        elif isinstance(prev_attestation, dict):
             prev_data = dict(prev_attestation)
-        expected_prev = str(prev_data.get("content_sha256") or "")
-        actual_prev = str(data.get("prev_attestation_sha256") or "")
-        if not expected_prev or not hmac.compare_digest(
-            actual_prev.encode("utf-8"), expected_prev.encode("utf-8")
-        ):
-            errors.append(
-                f"hash-chain mismatch: prev_attestation_sha256 {actual_prev[:12]!r} "
-                f"!= expected {expected_prev[:12]!r}"
-            )
+        else:
+            errors.append("previous attestation payload is not a JSON object")
+            prev_data = None
+        if isinstance(prev_data, dict):
+            expected_prev = str(prev_data.get("content_sha256") or "")
+            actual_prev = str(data.get("prev_attestation_sha256") or "")
+            if not expected_prev or not hmac.compare_digest(
+                actual_prev.encode("utf-8"), expected_prev.encode("utf-8")
+            ):
+                errors.append(
+                    f"hash-chain mismatch: prev_attestation_sha256 {actual_prev[:12]!r} "
+                    f"!= expected {expected_prev[:12]!r}"
+                )
 
     sig_block = data.get("signature")
-    resolved_key = sign_key if sign_key is not None else (os.environ.get("CONTEXTLIFT_SIGN_KEY") or None)
-    if resolved_key == "":
-        resolved_key = None
+    key_id = sig_block.get("key_id") if isinstance(sig_block, dict) else None
+    resolved_key = _resolve_verify_key(sign_key, key_id)
 
     if require_signature and resolved_key is None:
-        errors.append("cannot satisfy --require-signature without --sign-key or CONTEXTLIFT_SIGN_KEY")
+        errors.append("cannot satisfy --require-signature without --sign-key, CONTEXTLIFT_SIGN_KEY, or CONTEXTLIFT_VERIFY_KEYS")
 
     if not isinstance(sig_block, dict):
         if require_signature:
@@ -508,17 +725,24 @@ def verify_attestation(
         elif resolved_key is not None:
             errors.append("attestation is unsigned but a signing key is configured")
     else:
-        if sig_block.get("algorithm") != "hmac-sha256":
-            errors.append(f"unsupported signature algorithm: {sig_block.get('algorithm')!r}")
+        alg = sig_block.get("algorithm")
+        if alg != "hmac-sha256":
+            errors.append(f"unsupported signature algorithm: {alg!r}")
         elif resolved_key is None:
             errors.append(
-                "attestation is signed but no --sign-key or CONTEXTLIFT_SIGN_KEY was provided"
+                "attestation is signed but no --sign-key, CONTEXTLIFT_SIGN_KEY, or matching CONTEXTLIFT_VERIFY_KEYS entry was provided"
             )
         else:
             claimed_sig = str(sig_block.get("hmac_sha256") or "")
+            sig_ver = sig_block.get("version")
+            if sig_ver == 2:
+                kid = str(sig_block.get("key_id") or "default")
+                payload_bytes = f"v2|{alg}|{kid}|{claimed_sha}".encode("utf-8")
+            else:
+                payload_bytes = claimed_sha.encode("utf-8")
             expected_sig = hmac.new(
                 resolved_key.encode("utf-8"),
-                claimed_sha.encode("utf-8"),
+                payload_bytes,
                 hashlib.sha256,
             ).hexdigest()
             if not hmac.compare_digest(claimed_sig.encode("utf-8"), expected_sig.encode("utf-8")):
@@ -584,12 +808,9 @@ def _derive_ablate_verdict_and_safety(
         else:
             verdict = "NOT PROVEN"
 
-    if broke == 0:
-        safety = "SAFE"
-    elif fixed == 0:
-        safety = "REGRESSION"
-    else:
-        safety = "MIXED"
+    from .ablate import safety_word
+
+    safety = safety_word(fixed, broke, None, n_questions)[0]
     return verdict, safety
 
 
@@ -605,8 +826,12 @@ def build_otel_export(
     OpenTelemetry SDK dependencies so Datadog, Braintrust, MLflow, or Langfuse
     pipelines can ingest contextlift verdicts directly.
     """
+    from .ablate import safety_word
+
     source = _unwrap_otel_source(source)
-    now_ns = str(int(dt.datetime.now(dt.timezone.utc).timestamp() * 1e9))
+    parsed_ts = _parse_iso_utc(source.get("timestamp") or source.get("generated_at"))
+    ts_dt = parsed_ts if parsed_ts is not None else dt.datetime.now(dt.timezone.utc)
+    now_ns = str(int(ts_dt.timestamp() * 1e9))
     round_block = source.get("round") if isinstance(source.get("round"), dict) else {}
     ablation_block = source.get("ablation") if isinstance(source.get("ablation"), dict) else {}
     round_gates_block = source.get("round_gates") if isinstance(source.get("round_gates"), dict) else {}
@@ -640,12 +865,16 @@ def build_otel_export(
     if mcnemar_p is None and isinstance(source.get("holdout"), dict):
         mcnemar_p = source["holdout"].get("mcnemar_p") or source["holdout"].get("p_value")
 
+    # Prioritize question-level `per_question` counts over observation-level
+    # `fixed_ids`/`broke_ids` so K > 1 OTel metrics never inflate by K.
     per_q = metrics_block.get("per_question")
     fixed_val = metrics_block.get("fixed")
-    if fixed_val is None and isinstance(metrics_block.get("fixed_ids"), list):
-        fixed_val = len(metrics_block["fixed_ids"])
     if fixed_val is None and isinstance(per_q, list) and per_q:
         fixed_val = sum(1 for e in per_q if isinstance(e, dict) and e.get("status") == "fixed")
+    if fixed_val is None and isinstance(metrics_block.get("clustered"), dict) and "c" in metrics_block["clustered"]:
+        fixed_val = metrics_block["clustered"]["c"]
+    if fixed_val is None and isinstance(metrics_block.get("fixed_ids"), list):
+        fixed_val = len(metrics_block["fixed_ids"])
     if fixed_val is None and isinstance(metrics_block.get("mcnemar"), dict) and "c" in metrics_block["mcnemar"]:
         fixed_val = metrics_block["mcnemar"]["c"]
     if fixed_val is None and isinstance(source.get("holdout"), dict):
@@ -653,10 +882,12 @@ def build_otel_export(
     fixed = int(fixed_val or 0)
 
     broke_val = metrics_block.get("broke")
-    if broke_val is None and isinstance(metrics_block.get("broke_ids"), list):
-        broke_val = len(metrics_block["broke_ids"])
     if broke_val is None and isinstance(per_q, list) and per_q:
         broke_val = sum(1 for e in per_q if isinstance(e, dict) and e.get("status") == "broke")
+    if broke_val is None and isinstance(metrics_block.get("clustered"), dict) and "b" in metrics_block["clustered"]:
+        broke_val = metrics_block["clustered"]["b"]
+    if broke_val is None and isinstance(metrics_block.get("broke_ids"), list):
+        broke_val = len(metrics_block["broke_ids"])
     if broke_val is None and isinstance(metrics_block.get("mcnemar"), dict) and "b" in metrics_block["mcnemar"]:
         broke_val = metrics_block["mcnemar"]["b"]
     if broke_val is None and isinstance(source.get("holdout"), dict):
@@ -717,7 +948,7 @@ def build_otel_export(
         if raw_safety:
             safety = str(raw_safety)
         elif is_ablate_like:
-            safety = "SAFE" if broke == 0 else ("REGRESSION" if fixed == 0 else "MIXED")
+            safety = safety_word(fixed, broke, None, holdout_n)[0]
         else:
             safety = "UNKNOWN"
 

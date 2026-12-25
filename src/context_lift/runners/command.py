@@ -34,7 +34,9 @@ import math
 import os
 import re
 import shlex
+import signal
 import subprocess
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -362,6 +364,7 @@ class CommandRunner:
         self.clarifier_argv = clarifier_argv
         self.pass_env: tuple[str, ...] = tuple(str(x) for x in (pass_env or ()))
         self.retries = 0
+        self._lock = threading.Lock()
         self.usage: dict[str, Any] = {
             "calls": 0,
             "failures": 0,
@@ -415,20 +418,53 @@ class CommandRunner:
         return _answer_clarification_from_arm(clarification_prompt, arm)
 
     def _invoke_once(self, payload_dict: dict[str, Any], question_id: str, arm: Arm) -> Prediction | None:
-        self.usage["calls"] += 1
+        from ..ingest import redact_pii
+
+        with self._lock:
+            self.usage["calls"] += 1
+        use_pg = os.name != "nt"
         try:
-            done = subprocess.run(
+            proc = subprocess.Popen(
                 self.argv,
                 shell=False,
-                input=json.dumps(payload_dict),
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
-                timeout=self.timeout,
+                errors="replace",
                 env=safe_subprocess_env(self.pass_env),
+                start_new_session=use_pg,
+            )
+        except OSError as exc:
+            with self._lock:
+                self.usage["failures"] += 1
+            return Prediction(
+                question_id=question_id,
+                arm_id=arm.arm_id,
+                pred_sql=None,
+                error_class="runner_error",
+                note=redact_pii(f"{type(exc).__name__}: {exc}")[:400],
+            )
+        try:
+            stdout, stderr = proc.communicate(
+                input=json.dumps(payload_dict),
+                timeout=self.timeout,
             )
         except subprocess.TimeoutExpired:
-            self.usage["timeouts"] += 1
+            if use_pg:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+            with self._lock:
+                self.usage["timeouts"] += 1
             return Prediction(
                 question_id=question_id,
                 arm_id=arm.arm_id,
@@ -437,16 +473,17 @@ class CommandRunner:
                 note=f"runner timed out after {self.timeout}s",
             )
 
-        if done.returncode != 0:
-            self.usage["failures"] += 1
+        if proc.returncode != 0:
+            with self._lock:
+                self.usage["failures"] += 1
             return Prediction(
                 question_id=question_id,
                 arm_id=arm.arm_id,
                 pred_sql=None,
                 error_class="runner_error",
-                note=(done.stderr or "").strip()[:400],
+                note=redact_pii((stderr or "").strip())[:400],
             )
-        return parse_agent_response(done.stdout, question_id, arm.arm_id)
+        return parse_agent_response(stdout or "", question_id, arm.arm_id)
 
     def answer(self, question_id: str, question: str, arm: Arm) -> Prediction:
         base_payload = build_agent_payload(question_id, question, arm)
@@ -484,7 +521,8 @@ class CommandRunner:
                 and step.error_class not in ("timeout", "runner_error")
                 and turn_idx < self.max_turns
             ):
-                self.usage["clarifications"] += 1
+                with self._lock:
+                    self.usage["clarifications"] += 1
                 clar_q = step.note or question
                 conversation.append({"role": "assistant", "content": clar_q})
                 clar_ans = self._clarify(question_id, question, clar_q, arm)
@@ -513,11 +551,12 @@ class CommandRunner:
                 note=pred.note,
             )
 
-        self.retries += pred.retries
-        self.usage["total_turns"] += pred.turns
-        self.usage["total_tool_calls"] += len(pred.tool_calls)
-        if pred.cost_usd is not None:
-            self.usage["total_cost_usd"] += pred.cost_usd
-        if pred.is_refusal:
-            self.usage["refusals"] += 1
+        with self._lock:
+            self.retries += pred.retries
+            self.usage["total_turns"] += pred.turns
+            self.usage["total_tool_calls"] += len(pred.tool_calls)
+            if pred.cost_usd is not None:
+                self.usage["total_cost_usd"] += pred.cost_usd
+            if pred.is_refusal:
+                self.usage["refusals"] += 1
         return pred

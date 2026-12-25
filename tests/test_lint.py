@@ -21,10 +21,9 @@ from __future__ import annotations
 
 import pathlib
 
-import pytest
 
 from context_lift.export import read_spec
-from context_lift.lint import REFUSE, WARN, identifiers_in, lint, no_subject
+from context_lift.lint import REFUSE, identifiers_in, lint, no_subject
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 THELOOK = REPO_ROOT / "examples" / "thelook" / "spec"

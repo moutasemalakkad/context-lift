@@ -6,7 +6,6 @@ from __future__ import annotations
 import csv
 import io
 import json
-import os
 import pathlib
 import re
 import sqlite3
@@ -14,7 +13,7 @@ import sys
 
 import pytest
 
-from context_lift import attest, bundle, compiler, config, executor, ingest, lint, pr_summary, review, semantic, steward_review, suggest
+from context_lift import attest, bundle, compiler, config, executor, ingest, lint, pr_summary, review, semantic, steward_review
 from context_lift.backends_db import make_executor, normalize_duckdb_path
 from context_lift.cli import main
 from context_lift.export import read_spec

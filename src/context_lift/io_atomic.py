@@ -14,6 +14,7 @@ import os
 import pathlib
 import tempfile
 import threading
+import time
 from typing import Any, Callable, Iterator
 
 # Lock a single sentinel byte beyond any lock-file JSON metadata so Windows
@@ -46,10 +47,15 @@ def atomic_write_text(
         prefix=f".{target.name}.",
         suffix=".tmp",
     )
+    fd_owned = True
     try:
         if mode is not None and os.name != "nt":
-            os.chmod(tmp_name, mode)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)
+            else:
+                os.chmod(tmp_name, mode)
         with os.fdopen(fd, "w", encoding=encoding) as handle:
+            fd_owned = False
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -57,6 +63,11 @@ def atomic_write_text(
             os.chmod(tmp_name, mode)
         os.replace(tmp_name, target)
     except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -72,9 +83,10 @@ def atomic_write_json(
     mode: int | None = None,
     indent: int = 2,
     ensure_ascii: bool = False,
+    sort_keys: bool = False,
 ) -> pathlib.Path:
     """Serialize `data` as JSON and write it atomically."""
-    payload = json.dumps(data, indent=indent, ensure_ascii=ensure_ascii) + "\n"
+    payload = json.dumps(data, indent=indent, ensure_ascii=ensure_ascii, sort_keys=sort_keys) + "\n"
     return atomic_write_text(path, payload, mode=mode)
 
 
@@ -113,17 +125,27 @@ class FileLock:
                 op = fcntl.LOCK_EX | (fcntl.LOCK_NB if self.non_blocking else 0)
                 fcntl.flock(fd, op)
             elif msvcrt is not None:  # pragma: no cover - Windows locking
-                os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
-                lock_mode = msvcrt.LK_NBLCK if self.non_blocking else msvcrt.LK_LOCK
-                try:
-                    msvcrt.locking(fd, lock_mode, 1)
-                except (PermissionError, OSError) as exc:
-                    if self.non_blocking and (
-                        isinstance(exc, PermissionError)
-                        or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
-                    ):
-                        raise BlockingIOError(errno.EAGAIN, "lock busy") from exc
-                    raise
+                deadline = time.monotonic() + 60.0
+                while True:
+                    os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+                    lock_mode = msvcrt.LK_NBLCK if self.non_blocking else msvcrt.LK_LOCK
+                    try:
+                        msvcrt.locking(fd, lock_mode, 1)
+                        break
+                    except (PermissionError, OSError) as exc:
+                        if self.non_blocking and (
+                            isinstance(exc, PermissionError)
+                            or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+                        ):
+                            raise BlockingIOError(errno.EAGAIN, "lock busy") from exc
+                        if (
+                            not self.non_blocking
+                            and exc.errno == errno.EDEADLK
+                            and time.monotonic() < deadline
+                        ):
+                            time.sleep(0.05)
+                            continue
+                        raise
         except BaseException:
             os.close(fd)
             raise
@@ -349,9 +371,10 @@ class JsonlCheckpoint:
         return repaired
 
     def append(self, record: dict) -> None:
-        """Append one JSON record in O(1) time with flush and fsync."""
+        """Append one JSON record in O(1) time with flush, fsync, and cross-process locking."""
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-        with self._lock:
+        lock_file = pathlib.Path(f"{self.path}.lock")
+        with self._lock, FileLock(lock_file):
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if not self._tail_cleaned:
                 if self.path.exists():
@@ -362,7 +385,10 @@ class JsonlCheckpoint:
             fd = os.open(str(self.path), flags, file_mode)
             try:
                 if self.mode is not None and os.name != "nt":
-                    os.chmod(self.path, self.mode)
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, self.mode)
+                    else:
+                        os.chmod(self.path, self.mode)
                 data = line.encode("utf-8")
                 written = 0
                 while written < len(data):

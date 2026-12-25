@@ -14,8 +14,6 @@ read since it was written, and the record carried a number nobody had counted.
 """
 from __future__ import annotations
 
-import json
-import pathlib
 
 import pytest
 

@@ -13,6 +13,7 @@ LSP-style framing and newline-delimited JSON-RPC 2.0 on stdin/stdout.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import pathlib
 import re
@@ -25,7 +26,10 @@ from .export import Spec, build_arms
 from .runners import Arm
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_MCP_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 MAX_CONTENT_LENGTH_BYTES = 10 * 1024 * 1024  # 10 MiB framing cap
+MAX_HEADER_COUNT = 32
+MAX_HEADER_LINE_BYTES = 8192
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -105,6 +109,8 @@ class CertifiedContextMCPServer:
         sign_key: str | None = None,
         require_signature: bool = False,
         require_certified: bool = False,
+        max_age_seconds: float | None = None,
+        audit_log: str | pathlib.Path | None = None,
     ):
         self.spec = spec
         _, arm = build_arms(spec)
@@ -113,6 +119,8 @@ class CertifiedContextMCPServer:
         self.sign_key = sign_key
         self.require_signature = bool(require_signature)
         self.require_certified = bool(require_certified)
+        self.max_age_seconds = max_age_seconds
+        self.audit_log = pathlib.Path(audit_log) if audit_log else None
         self.attestation: dict[str, Any] | None = None
         self.attestation_verified: bool | None = None
         self.attestation_errors: list[str] = []
@@ -121,13 +129,17 @@ class CertifiedContextMCPServer:
             if not p.is_file():
                 raise SystemExit(f"attestation file not found: {p}")
             try:
-                self.attestation = json.loads(p.read_text(encoding="utf-8"))
+                loaded_att = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"could not read attestation file {p}: {exc}") from exc
+            if not isinstance(loaded_att, dict):
+                raise SystemExit(f"attestation file {p} must contain a JSON object")
+            self.attestation = loaded_att
             ok, errs = verify_attestation(
                 self.attestation,
                 sign_key=sign_key,
                 require_signature=self.require_signature,
+                max_age_seconds=self.max_age_seconds,
             )
             self.attestation_verified = ok
             self.attestation_errors = errs
@@ -138,12 +150,36 @@ class CertifiedContextMCPServer:
             detail = "; ".join(self.attestation_errors) or "signature verification failed"
             raise SystemExit(f"serve-mcp refused (--require-signature): {detail}")
 
+        if self.require_signature:
+            arm_matches, _cur_sha, _att_sha, _matched = attestation_spec_match(
+                self.spec, self.arm.arm_id, self.attestation
+            )
+            if arm_matches is not True:
+                raise SystemExit(
+                    "serve-mcp refused (--require-signature): spec or arm does not match the signed attestation"
+                )
+
         if self.require_certified:
             status = self.call_tool("get_attestation_status")
             if not status.get("certified"):
                 raise SystemExit(
                     f"serve-mcp refused (--require-certified): {status.get('certification_reason')}"
                 )
+
+    def _audit(self, event: dict[str, Any]) -> None:
+        if self.audit_log is None:
+            return
+        record = {
+            "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "arm_id": self.arm.arm_id,
+            **event,
+        }
+        try:
+            self.audit_log.parent.mkdir(parents=True, exist_ok=True)
+            with self.audit_log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+        except OSError:
+            pass
 
     def _tokens(self, text: str) -> set[str]:
         return {t for t in re.findall(r"[a-z0-9_]+", (text or "").lower()) if len(t) >= 2}
@@ -167,6 +203,8 @@ class CertifiedContextMCPServer:
         args = arguments or {}
         if name == "search_schema":
             q = str(args.get("query") or "").strip().lower()
+            if not q:
+                raise ValueError("search_schema requires a non-empty 'query' string")
             limit = self._parse_limit(args.get("limit"), 10)
             q_toks = self._tokens(q)
             scored: list[tuple[int, dict[str, Any]]] = []
@@ -175,8 +213,8 @@ class CertifiedContextMCPServer:
                 cols = self.arm.field_descriptions.get(tbl, {})
                 hay = f"{tbl} {tdesc} " + " ".join(f"{c} {d}" for c, d in cols.items())
                 hay_l = hay.lower()
-                score = (5 if q and q in hay_l else 0) + len(q_toks & self._tokens(hay_l))
-                if not q or score > 0:
+                score = (5 if q in hay_l else 0) + len(q_toks & self._tokens(hay_l))
+                if score > 0:
                     scored.append((score, {
                         "table": tbl,
                         "description": tdesc,
@@ -188,10 +226,12 @@ class CertifiedContextMCPServer:
         if name == "get_metric":
             q = str(args.get("name") or "").strip().lower()
             q_norm = re.sub(r"[^a-z0-9]+", " ", q).strip()
+            if not q or not q_norm:
+                raise ValueError("get_metric requires a non-empty 'name' string")
             hits: list[dict[str, Any]] = []
             for term in self.arm.terms:
                 tnorm = re.sub(r"[^a-z0-9]+", " ", term.name.lower()).strip()
-                if q_norm in tnorm or tnorm in q_norm or q in term.definition.lower():
+                if (tnorm and (q_norm in tnorm or tnorm in q_norm)) or q in term.definition.lower():
                     hits.append({
                         "source": "term",
                         "name": term.name,
@@ -206,6 +246,8 @@ class CertifiedContextMCPServer:
 
         if name == "get_join_path":
             t1 = str(args.get("from_table") or "").strip().lower()
+            if not t1:
+                raise ValueError("get_join_path requires a non-empty 'from_table' string")
             t2 = str(args.get("to_table") or "").strip().lower()
             found = []
             for rel in self.arm.relationships:
@@ -222,17 +264,19 @@ class CertifiedContextMCPServer:
                 if line.strip().startswith(("-", "*"))
             ]
             if topic:
-                lines = [l for l in lines if topic in l.lower()]
+                lines = [rule for rule in lines if topic in rule.lower()]
             return {"arm_id": self.arm.arm_id, "rules": lines}
 
         if name == "lookup_verified_example":
             q = str(args.get("question") or "").strip()
+            if not q:
+                raise ValueError("lookup_verified_example requires a non-empty 'question' string")
             limit = self._parse_limit(args.get("limit"), 3)
             q_toks = self._tokens(q)
             ranked: list[tuple[int, dict[str, str]]] = []
             for ex in self.arm.examples:
                 overlap = len(q_toks & self._tokens(ex.question))
-                if not q_toks or overlap > 0:
+                if overlap > 0:
                     ranked.append((overlap, {"question": ex.question, "sql": ex.sql}))
             ranked.sort(key=lambda pair: -pair[0])
             return {"arm_id": self.arm.arm_id, "examples": [item for _, item in ranked[:limit]]}
@@ -271,15 +315,40 @@ class CertifiedContextMCPServer:
 
     def handle_request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 request and return the response dict (or None for notifications)."""
-        method = msg.get("method")
+        is_notification = "id" not in msg
         req_id = msg.get("id")
+        if not is_notification and req_id is not None and (
+            isinstance(req_id, bool) or not isinstance(req_id, (str, int, float))
+        ):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: id must be string, number, or null"},
+            }
+        if msg.get("jsonrpc") != "2.0":
+            if is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"},
+            }
+        method = msg.get("method")
+        if not isinstance(method, str) or not method:
+            if is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"},
+            }
         raw_params = msg.get("params")
         if raw_params is None:
             params: dict[str, Any] = {}
         elif isinstance(raw_params, dict):
             params = raw_params
         else:
-            if req_id is None:
+            if is_notification:
                 return None
             return {
                 "jsonrpc": "2.0",
@@ -287,15 +356,22 @@ class CertifiedContextMCPServer:
                 "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
             }
 
-        if method == "notifications/initialized":
+        if is_notification or method.startswith("notifications/"):
             return None
 
         if method == "initialize":
+            client_proto = str(params.get("protocolVersion") or "").strip()
+            negotiated = (
+                client_proto
+                if client_proto in SUPPORTED_MCP_PROTOCOL_VERSIONS
+                else MCP_PROTOCOL_VERSION
+            )
+            self._audit({"method": "initialize", "protocolVersion": negotiated})
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "protocolVersion": negotiated,
                     "capabilities": {"tools": {}},
                     "serverInfo": {
                         "name": "contextlift-mcp",
@@ -309,6 +385,7 @@ class CertifiedContextMCPServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
+            self._audit({"method": "tools/list"})
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_DEFINITIONS}}
 
         if method == "tools/call":
@@ -323,6 +400,7 @@ class CertifiedContextMCPServer:
             targs = raw_targs or {}
             try:
                 result_obj = self.call_tool(tname, targs)
+                self._audit({"method": "tools/call", "tool": tname, "ok": True})
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -333,14 +411,13 @@ class CertifiedContextMCPServer:
                     },
                 }
             except (KeyError, ValueError) as exc:
+                self._audit({"method": "tools/call", "tool": tname, "ok": False, "error": str(exc)})
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {"code": -32602, "message": str(exc)},
                 }
 
-        if req_id is None:
-            return None
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -386,9 +463,63 @@ class CertifiedContextMCPServer:
                 continue
 
             framed = False
-            if stripped.lower().startswith(b"content-length:"):
+            # Support LSP/MCP headers in any order (e.g., Content-Type before Content-Length),
+            # while bounding header count and header line size fail-closed.
+            is_header_block = (
+                not stripped.startswith((b"{", b"["))
+                and b":" in stripped
+                and stripped.split(b":", 1)[0].strip().lower() in (b"content-length", b"content-type")
+            )
+            if is_header_block:
                 framed = True
-                raw_len = stripped.split(b":", 1)[1].strip()
+                headers: dict[bytes, bytes] = {}
+                header_err: str | None = None
+                cur_line = line
+                header_count = 0
+                while True:
+                    if not cur_line or cur_line in (b"\r\n", b"\n"):
+                        break
+                    header_count += 1
+                    if header_count > MAX_HEADER_COUNT:
+                        header_err = f"too many headers (max {MAX_HEADER_COUNT})"
+                        break
+                    if len(cur_line) > MAX_HEADER_LINE_BYTES:
+                        header_err = f"header line exceeds {MAX_HEADER_LINE_BYTES} byte limit"
+                        break
+                    if b":" not in cur_line:
+                        header_err = "malformed header line"
+                        break
+                    hname, hval = cur_line.split(b":", 1)
+                    hkey = hname.strip().lower()
+                    hval_clean = hval.strip()
+                    if hkey == b"content-length" and hkey in headers and headers[hkey] != hval_clean:
+                        header_err = "conflicting duplicate Content-Length headers"
+                        break
+                    headers[hkey] = hval_clean
+                    cur_line = reader.readline(MAX_HEADER_LINE_BYTES + 1)
+                if header_err is not None:
+                    self._write_frame(
+                        writer,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": header_err},
+                        },
+                        framed=True,
+                    )
+                    break
+                raw_len = headers.get(b"content-length")
+                if raw_len is None:
+                    self._write_frame(
+                        writer,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Missing Content-Length header"},
+                        },
+                        framed=True,
+                    )
+                    break
                 try:
                     length = int(raw_len)
                 except ValueError:
@@ -401,17 +532,8 @@ class CertifiedContextMCPServer:
                         },
                         framed=True,
                     )
-                    # Framing is now desynchronized; close the stdio loop fail-closed.
                     break
-                header_over_cap = False
-                while True:
-                    hdr = reader.readline(MAX_CONTENT_LENGTH_BYTES + 1)
-                    if not hdr or hdr in (b"\r\n", b"\n"):
-                        break
-                    if len(hdr) > MAX_CONTENT_LENGTH_BYTES and not hdr.endswith(b"\n"):
-                        header_over_cap = True
-                        break
-                if header_over_cap or length < 0 or length > MAX_CONTENT_LENGTH_BYTES:
+                if length < 0 or length > MAX_CONTENT_LENGTH_BYTES:
                     self._write_frame(
                         writer,
                         {
@@ -427,8 +549,6 @@ class CertifiedContextMCPServer:
                         },
                         framed=True,
                     )
-                    # Terminate immediately instead of continuing into unconsumed body bytes
-                    # (prevents JSON-RPC request smuggling after an over-cap header).
                     break
                 raw = reader.read(length)
                 if len(raw) < length:

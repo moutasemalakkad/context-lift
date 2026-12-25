@@ -45,7 +45,7 @@ def read(path: str | pathlib.Path) -> dict[str, str]:
     path = pathlib.Path(path)
     if not path.is_file():
         raise SystemExit(f"no predictions file at {path}")
-    with open(path, newline="", encoding="utf-8") as handle:
+    with open(path, newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         missing = [column for column in REQUIRED
                    if column not in (reader.fieldnames or [])]
@@ -101,7 +101,7 @@ class CsvRunner:
         # The round asks for `q1#rep0`; a predictions file is keyed by the
         # question. Repeats of a written answer are the same answer, which is
         # honest: a file has no run-to-run variation to measure.
-        base = question_id.split("#")[0]
+        base = question_id.split("#rep", 1)[0]
         rows = self._side(arm)
         sql = rows.get(base)
         if sql is None:

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
-import math
 import os
 import pathlib
 import pty
@@ -48,7 +47,6 @@ from context_lift.confirm import (
     APPROVAL_SECRET_ENV,
     APPROVAL_TOKEN_ENV,
     RUN_WORD,
-    ask_tty,
     confirm_holdout_read,
     confirm_paid,
     make_approval_token,

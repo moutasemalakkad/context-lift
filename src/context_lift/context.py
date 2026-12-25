@@ -103,6 +103,15 @@ class DirectoryContextSource:
         self.directory = pathlib.Path(directory)
         self.routes = routes
 
+    def _safe_doc_path(self, rel_name: str) -> pathlib.Path | None:
+        if not rel_name or "\x00" in rel_name:
+            return None
+        root = self.directory.resolve()
+        candidate = (self.directory / rel_name).resolve()
+        if not candidate.is_relative_to(root):
+            return None
+        return candidate
+
     def resolve(self, key: str) -> str | None:
         """The file that holds this table's documentation, or None.
 
@@ -110,14 +119,20 @@ class DirectoryContextSource:
         so this implementation cannot show that resolution is a step at all. A
         catalog has to search for it, and the search can find nothing.
         """
+        if not key or "/" in key or "\\" in key or ".." in key or "\x00" in key:
+            return None
         dataset, _, name = key.rpartition(".")
         for candidate in (f"{key}.md", f"{dataset}__{name}.md", f"{name}.md"):
-            if (self.directory / candidate).is_file():
+            safe = self._safe_doc_path(candidate)
+            if safe is not None and safe.is_file():
                 return candidate
         return None
 
     def fetch(self, document_id: str) -> str:
-        return (self.directory / document_id).read_text().strip()
+        safe = self._safe_doc_path(document_id)
+        if safe is None or not safe.is_file():
+            raise ValueError(f"document_id escapes context directory: {document_id!r}")
+        return safe.read_text(encoding="utf-8").strip()
 
     def _read(self, table: str) -> str:
         return fetch_document(self, table)
