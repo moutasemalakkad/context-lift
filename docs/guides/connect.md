@@ -4,7 +4,7 @@
 
 ## Warehouses (`--db`)
 
-Every built-in executor runs `read_only_violation()` before execution, enforces statement timeouts (`--timeout`, default `60` s) and row caps (`--row-cap`, default `500`), and blocks DDL/DML, stacked statements, data-changing CTEs, and filesystem/exfiltration functions.
+Every built-in executor runs `read_only_violation()` before execution, enforces statement timeouts (`--timeout`, default `60` s) and row caps (`--row-cap`, default `10000`), and blocks DDL/DML, stacked statements, data-changing CTEs, and filesystem/exfiltration functions.
 
 | Warehouse | Install extra | `--db` URI shape | `--db-role` enforcement | Status |
 |:--|:--|:--|:--|:--|
@@ -13,9 +13,9 @@ Every built-in executor runs `read_only_violation()` before execution, enforces 
 | BigQuery | `contextlift[bigquery]` | `bq://BILLING_PROJECT[/DATA_PROJECT.DATASET]` | Refused (use IAM principal) | GA |
 | PostgreSQL | `contextlift[postgres]` | `postgresql://ro_user@host:5432/db` | Enforced (`SET LOCAL ROLE`) | Experimental (mock-tested) |
 | Snowflake | `contextlift[snowflake]` | `snowflake://svc_user@account/db/schema?warehouse=WH&authenticator=externalbrowser` | Enforced (`role=` connection param) | Experimental (mock-tested) |
-| Databricks | `contextlift[databricks]` | `databricks://token@host/sql/1.0/warehouses/<id>?catalog=<cat>&schema=<sch>` | Refused (use scoped PAT/SP) | Experimental (mock-tested) |
+| Databricks | `contextlift[databricks]` | `databricks://host/sql/1.0/warehouses/<id>?catalog=<cat>&schema=<sch>` (pass token via `DATABRICKS_TOKEN` or OAuth M2M env vars) | Refused (use scoped SP/PAT) | Experimental (mock-tested) |
 
-Note: `PostgresExecutor`, `SnowflakeExecutor`, and `DatabricksExecutor` are currently verified offline against mocked drivers only (zero live cloud runs are committed yet). Snowflake deprecated password-only sign-in in 2026; use `?authenticator=` (such as `externalbrowser`) or wrap a custom `Executor` for OAuth or key-pair auth.
+Note: `PostgresExecutor`, `SnowflakeExecutor`, and `DatabricksExecutor` are currently verified offline against mocked drivers only (zero live cloud runs are committed yet). Pass credentials via environment variables (`PGPASSWORD`, `SNOWFLAKE_PRIVATE_KEY_PATH` / `SNOWFLAKE_TOKEN`, `DATABRICKS_CLIENT_ID` + `DATABRICKS_CLIENT_SECRET` or `DATABRICKS_TOKEN`) rather than embedding secrets in `--db` URIs. `PostgresExecutor` uses PgBouncer-safe `BEGIN TRANSACTION READ ONLY` + `SET LOCAL statement_timeout` + `SET LOCAL ROLE` with server-side named cursor streaming.
 
 ### Role scoping (`--db-role`)
 
@@ -44,7 +44,7 @@ contextlift round --runner gemini --model gemini-2.5-flash --budget 5 --out roun
 contextlift round --runner openai:qwen2.5-coder:32b --base-url http://localhost:11434/v1 --budget 1 --out round.json
 ```
 
-For SSRF defense, HTTP 3xx redirects, cloud metadata hosts (`169.254.0.0/16`, `metadata.google.internal`), IPv6 link-local (`fe80::/10`), `0.0.0.0`, non-canonical IP encodings, and non-loopback RFC1918 IPs (including DNS-resolved private IPs) are blocked by default. Opt in explicitly with `--allow-private-endpoint` only for a trusted internal VPC proxy.
+For SSRF defense, remote endpoints require `https://` by default, and HTTP 3xx redirects, cloud metadata hosts (`169.254.0.0/16`, `metadata.google.internal`), IPv6 link-local (`fe80::/10`), `0.0.0.0`, non-canonical IP encodings, and non-loopback RFC1918 IPs (including DNS-resolved private IPs) are blocked by default. Opt in explicitly with `--allow-private-endpoint` only for a trusted internal VPC proxy. Azure OpenAI (`AZURE_OPENAI_API_KEY` + `?api-version=...`), OpenAI reasoning models (`o1`, `o3`, `o4`, `gpt-5`), and corporate TLS root CAs (`SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`) are supported out of the box.
 
 ### Your own CLI agent (`--runner command`) and multi-turn clarification
 
@@ -108,7 +108,7 @@ contextlift compile --spec spec/ --target ossie --attestation .contextlift/attes
 
 ## Serving certified context over MCP (`serve-mcp`)
 
-Run the zero-dependency JSON-RPC 2.0 stdio server (no listening network port) exposing six tools: `search_schema`, `get_metric`, `get_join_path`, `list_rules`, `lookup_verified_example`, and `get_attestation_status`. Pass `--require-signature` or `--require-certified` in production so unverified or modified specs fail closed at startup.
+Run the zero-dependency JSON-RPC 2.0 stdio server (no listening network port) exposing six tools: `search_schema`, `get_metric`, `get_join_path`, `list_rules`, `lookup_verified_example`, and `get_attestation_status`. Pass `--require-signature`, `--require-certified`, and optional `--max-age-seconds` in production so unverified, stale, or modified specs fail closed at startup (use `CONTEXTLIFT_VERIFY_KEYS="k2=...,k1=..."` for zero-downtime key rotation).
 
 ### Claude Code (`.mcp.json`)
 

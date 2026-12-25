@@ -59,10 +59,12 @@ def main() -> int:
     from context_lift.perturb import inject, plan_text
 
     spec = read_spec(args.spec)
-    golds = []
+    rows: list[dict[str, str]] = []
+    golds: list[str] = []
     questions = 0
     if args.golds:
-        rows = list(csv.DictReader(open(args.golds, newline="")))
+        with open(args.golds, newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
         golds = [r["gold_sql"] for r in rows if r.get("gold_sql")]
         questions = len(rows)
 
@@ -95,16 +97,20 @@ def _run(args, spec, injected, gold_rows) -> int:
     """
     import copy
     from context_lift.ablate import ablate
+    from context_lift.backends import refuse_forbidden_project
     from context_lift.confirm import confirm_paid
     from context_lift.export import build_arms
     from context_lift.harness import evaluate
     from context_lift.round import Gold, _ask_arm
     from context_lift.runners.ca_api import CaApiRunner
 
-    if not (args.db and args.project and args.working):
-        print("--run needs --db, --project and --working curate_ids.txt")
+    if not (args.db and args.project and args.working and args.golds):
+        print("--run needs --db, --project, --golds, and --working curate_ids.txt")
         return 2
-    wanted = {l.strip() for l in open(args.working) if l.strip()}
+    refuse_forbidden_project(args.project)
+    reps = max(1, int(args.reps or 1))
+    with open(args.working, encoding="utf-8") as handle:
+        wanted = {line.strip() for line in handle if line.strip()}
     golds = [Gold(r["id"], r["question"], r["gold_sql"])
              for r in gold_rows if r["id"] in wanted]
     if not golds:
@@ -125,7 +131,7 @@ def _run(args, spec, injected, gold_rows) -> int:
 
     runner = CaApiRunner(project=args.project, location=args.location)
     sheet = runner.cost_sheet(n_questions=len(golds),
-                              n_arms=len(chosen) + 1, k=1)
+                              n_arms=len(chosen) + 1, k=reps)
     print(f"\n  {len(golds)} working question(s), {len(chosen) + 1} arm(s) "
           f"(the clean one plus {len(chosen)} defect(s))")
     print("  the reserved half is NOT read")
@@ -141,36 +147,41 @@ def _run(args, spec, injected, gold_rows) -> int:
     # one keeps that bound in force here too.
     from context_lift.cli import _executor_for
     executor = _executor_for(args)
-    done, answers, cache = {}, {}, {}
-    if args.checkpoint:
-        from context_lift.round import _read_checkpoint
-        done = _read_checkpoint(args.checkpoint)
-        if done:
-            print(f"  {len(done)} answer(s) already on disk, reused")
+    try:
+        done, answers, cache = {}, {}, {}
+        if args.checkpoint:
+            from context_lift.round import _read_checkpoint
+            done = _read_checkpoint(args.checkpoint)
+            if done:
+                print(f"  {len(done)} answer(s) already on disk, reused")
 
-    def progress(label, index, total, scored_id, reused):
-        print(f"  [{label}] {'cached' if reused else 'asked '} "
-              f"{index}/{total} {scored_id}", flush=True)
+        def progress(label, index, total, scored_id, reused):
+            print(f"  [{label}] {'cached' if reused else 'asked '} "
+                  f"{index}/{total} {scored_id}", flush=True)
 
-    base_rows = _ask_arm(golds, clean, runner.answer, 1, progress,
-                         args.checkpoint, done, answers)
-    base = evaluate(executor, base_rows, gold_cache=cache)
-    # `execution` is a Proportion (k of n, with an interval), not a float.
-    print(f"\n  clean arm {clean.arm_id}: {base.execution.k} of "
-          f"{base.execution.n} correct ({base.execution.point:.1%})\n")
+        base_rows = _ask_arm(golds, clean, runner.answer, reps, progress,
+                             args.checkpoint, done, answers)
+        base = evaluate(executor, base_rows, gold_cache=cache)
+        # `execution` is a Proportion (k of n, with an interval), not a float.
+        print(f"\n  clean arm {clean.arm_id}: {base.execution.k} of "
+              f"{base.execution.n} correct ({base.execution.point:.1%})\n")
 
-    curve = []
-    for item in chosen:
-        damaged = item.perturbation.apply(bare)
-        _c2, arm = build_arms(damaged)
-        rows = _ask_arm(golds, arm, runner.answer, 1, progress,
-                        args.checkpoint, done, answers)
-        report = evaluate(executor, rows, gold_cache=cache)
-        paired = ablate(base, report)
-        curve.append((item.perturbation, arm.arm_id, paired))
-        print(f"\n  {item.perturbation.name}: {paired.lift * 100:+.1f} points, "
-              f"broke {paired.defended.b} fixed {paired.defended.c}, "
-              f"n={paired.n_defended}\n")
+        curve = []
+        for item in chosen:
+            damaged = item.perturbation.apply(bare)
+            _c2, arm = build_arms(damaged)
+            rows = _ask_arm(golds, arm, runner.answer, reps, progress,
+                            args.checkpoint, done, answers)
+            report = evaluate(executor, rows, gold_cache=cache)
+            paired = ablate(base, report)
+            curve.append((item.perturbation, arm.arm_id, paired))
+            print(f"\n  {item.perturbation.name}: {paired.lift * 100:+.1f} points, "
+                  f"broke {paired.defended.b} fixed {paired.defended.c}, "
+                  f"n={paired.n_defended}\n")
+    finally:
+        close_fn = getattr(executor, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     print("\n  DEGRADATION CURVE, worst first")
     for perturbation, arm_id, paired in sorted(curve, key=lambda c: c[2].lift):

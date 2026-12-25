@@ -81,8 +81,9 @@ Every scored question in a saved report JSON carries one `verdict` code:
 |:--|:--|
 | `MATCH` | Predicted SQL returned the same result set as gold SQL. |
 | `MISMATCH` | Both queries ran, but result rows or column counts differed. |
-| `EMPTY_ONE` | Exactly one of gold or prediction returned 0 rows while the other returned rows. |
-| `EMPTY_BOTH` | Both gold and prediction returned 0 rows (flagged because vacuous agreement proves nothing). |
+| `EMPTY_ONE` | Gold returned rows, while predicted SQL returned 0 rows (counted incorrect). |
+| `GOLD_EMPTY` | Gold SQL returned 0 rows while predicted SQL returned rows (excluded from denominator because an empty gold cannot grade predictions). |
+| `EMPTY_BOTH` | Both gold and prediction returned 0 rows (excluded from denominator because vacuous agreement proves nothing). |
 | `PRED_ERROR` | Predicted SQL failed syntax, execution, or timeout checks. |
 | `REFUSED` | Predicted SQL was blocked by the read-only rail before execution. |
 | `GOLD_ERROR` | Gold SQL itself failed to execute. |
@@ -98,14 +99,27 @@ db: duckdb://warehouse.duckdb
 spec: spec/
 golds: golds.csv
 workspace: .contextlift
+domain: finance
+curate: curate_ids.txt
+holdout: holdout_ids.txt
 timeout: 60
 reps: 3
+budget_usd: 5.0          # ignored with --yes unless --trust-config is passed
+runner: openai:gpt-4.1   # command / MODULE:ATTR plugins require --trust-config
 policy:
   min_lift: 0.0
+  min_ci_low: 0.0
   max_regressions: 0
+  min_holdout_n: 30
+  min_k_reps: 3
+  require_signed: true
+  max_cost_delta_usd: 0.05
+  max_latency_delta_ms: 500
   require_holdout: true
   require_lint_clean: true
   require_leak_clean: true
+  max_gate_defects: 0
+  max_holdout_reads: 1
   allowed_verdicts:
     - REAL GAIN
 ```

@@ -17,12 +17,12 @@ Because Arm 0d is a strict subset of Arm 1, any accuracy delta belongs exclusive
 
 Every predicted query and every gold query runs read-only against your real database:
 
-- Result sets are compared as normalized multisets (ordered when the gold query specifies `ORDER BY`), with `1e-4` relative float tolerance, `--timeout` (default `60` s), and `--row-cap` (default `500` rows).
+- Result sets are compared as normalized multisets (ordered when the gold query specifies `ORDER BY`), with `1e-5` relative float tolerance (`1e-12` absolute; integers and exact Decimals stay exact), `--timeout` (default `60` s), and `--row-cap` (default `10000` rows). Zero-row gold queries are excluded unconditionally (`GOLD_EMPTY` / `EMPTY_BOTH`) so missingness never depends on predicted SQL.
 - `split` partitions the gold set deterministically by hash into a **working set (`curate.csv`)** for `triage`, `draft-rules`, `suggest`, and worked examples, and a **held-out set (`holdout.csv`)** recorded in `.contextlift/holdout_ledger.json`. Reading the holdout a second time requires interactive `/dev/tty` confirmation.
 
 ## Paired statistics, verdicts, and safety badges
 
-Each question is answered by both arms, producing paired flips (`c` fixed, `b` broke) and question-level lift `100 * (c - b) / n` with an exact two-sided McNemar p-value and a 95% paired Tango score interval (`metrics.paired_difference_interval`, continuity-corrected).
+Each question is answered by both arms, producing paired flips (`c` fixed, `b` broke) and question-level lift `100 * (c - b) / n`. For single-repetition runs (`K = 1`), `contextlift` computes an exact two-sided McNemar p-value and a 95% paired Tango score interval (`metrics.paired_difference_interval`, continuity-corrected). For multi-repetition runs (`K > 1`), it clusters repetitions at the question level: an exact sign-flip permutation test (`cluster_sign_flip_p`, exact up to 18 nonzero pairs with deterministic seeded Monte Carlo above that), a question-clustered paired interval (`cluster_paired_interval`), and Rao-Scott effective-sample-size (`n_eff`) clustered marginal CIs. Working-minus-holdout generalization gaps (`OVERFIT`) use the MOVER (Zou & Donner 2008) interval over the two paired intervals.
 
 Every round emits one verdict word in strict precedence order:
 
@@ -44,7 +44,7 @@ Because positive average lift can hide regressions, every verdict also carries a
 | `MIXED` | Positive net lift, but at least one previously working question broke (`c > b > 0`). Broken question IDs are printed beside the badge. |
 | `REGRESSION` | Context broke at least as many questions as it fixed (`b >= c`, `b > 0`). |
 
-Before making the first paid call, `round` runs six free refusal gates: table coverage, project match, resolvable lift, leakage and template twins, `lint` (including live `--db` enum checks), and budget/TTY confirmation. After a round, `attribute` parses SQL ASTs to rank suspect rules and `bisect` binary-searches the rule set to confirm causality.
+Before making the first paid call, `round` runs six free refusal gates: table coverage, project match, resolvable lift, leakage and template twins, `lint` (including live `--db` enum checks), and budget/TTY confirmation. After a round, `attribute` scores 4 SQL-diff structural signals (table, column, literal/value, and SQL-pattern overlap via regex/token analysis rather than a full multi-dialect AST) to rank suspect rules, and `bisect` binary-searches the rule set to confirm causality empirically.
 
 ## Results
 

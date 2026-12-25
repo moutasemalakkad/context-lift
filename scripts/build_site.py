@@ -87,6 +87,9 @@ def _slugify(text: str) -> str:
 def _resolve_href(raw_href: str, current_md: str) -> str:
     """Resolve a Markdown link target for the static site without breaking links."""
     href = raw_href.strip()
+    low = href.lower()
+    if low.startswith(("javascript:", "data:", "vbscript:")):
+        return "#"
     if href.startswith(("http://", "https://", "mailto:", "#")):
         return href
 
@@ -111,6 +114,9 @@ def _resolve_href(raw_href: str, current_md: str) -> str:
 
 def _resolve_img(raw_src: str, current_md: str) -> str:
     src = raw_src.strip()
+    low = src.lower()
+    if low.startswith(("javascript:", "data:", "vbscript:")):
+        return ""
     if src.startswith(("http://", "https://")):
         return src
     cur_dir = posixpath.dirname(current_md)

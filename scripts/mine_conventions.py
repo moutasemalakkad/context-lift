@@ -44,7 +44,6 @@ prices it like any other context.
 from __future__ import annotations
 
 import argparse
-import collections
 import csv
 import pathlib
 import re

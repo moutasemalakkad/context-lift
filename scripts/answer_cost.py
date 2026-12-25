@@ -27,33 +27,56 @@ Two confounds, both printed rather than hidden:
 from __future__ import annotations
 
 import csv
+import re
 import sys
 
 # The price, the per-arm arithmetic and the reconciliation live in the module,
 # not here. The same numbers are needed by the round that prints a cost and by
 # the test that proves the two agree, and three copies of a price is how a
 # published figure ends up depending on which copy somebody ran.
-from context_lift.cost import ON_DEMAND_USD_PER_TIB, per_arm, reconciliation_note
+from context_lift.backends import refuse_forbidden_project
+from context_lift.cost import per_arm, reconciliation_note
+
+_BQ_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_BQ_REGION_RE = re.compile(r"^[a-z0-9-]+$")
 
 
-def costs(project: str, job_ids: list[str], days: int = 180) -> dict:
-    """`{job_id: bytes_billed}` from the project's own job history."""
+def costs(project: str, job_ids: list[str], days: int = 180, region: str = "region-us") -> dict:
+    """`{job_id: (bytes_billed, slot_ms)}` from the project's own job history."""
+    if not project or not _BQ_PROJECT_RE.match(project):
+        raise ValueError(f"invalid BigQuery project identifier: {project!r}")
+    if not _BQ_REGION_RE.match(region):
+        raise ValueError(f"invalid BigQuery region identifier: {region!r}")
+    if not isinstance(days, int) or isinstance(days, bool) or not (1 <= days <= 365):
+        raise ValueError(f"days must be an integer between 1 and 365, got {days!r}")
+    refuse_forbidden_project(project)
+    clean_ids = [str(j).strip() for j in job_ids if str(j).strip()]
+    if not clean_ids:
+        return {}
     from google.cloud import bigquery
     client = bigquery.Client(project=project)
-    quoted = ", ".join(f"'{j}'" for j in job_ids)
-    sql = f"""
-    SELECT job_id, total_bytes_billed, total_slot_ms
-    FROM `{project}.region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT
-    WHERE creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(),
-                                        INTERVAL {days} DAY)
-      AND job_id IN ({quoted})
-    """
-    return {row.job_id: (row.total_bytes_billed or 0, row.total_slot_ms or 0)
-            for row in client.query(sql).result()}
+    try:
+        sql = (
+            "SELECT job_id, total_bytes_billed, total_slot_ms "
+            f"FROM `{project}.{region}`.INFORMATION_SCHEMA.JOBS_BY_PROJECT "
+            "WHERE creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY) "
+            "  AND job_id IN UNNEST(@job_ids)"
+        )
+        cfg = bigquery.QueryJobConfig(
+            query_parameters=[
+                bigquery.ScalarQueryParameter("days", "INT64", days),
+                bigquery.ArrayQueryParameter("job_ids", "STRING", clean_ids),
+            ]
+        )
+        return {row.job_id: (row.total_bytes_billed or 0, row.total_slot_ms or 0)
+                for row in client.query(sql, job_config=cfg).result(timeout=60)}
+    finally:
+        client.close()
 
 
 def main(run_rows: str, project: str) -> None:
-    rows = list(csv.DictReader(open(run_rows, encoding="utf-8")))
+    with open(run_rows, encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
     ids = [r["job_id"] for r in rows if (r.get("job_id") or "").strip()]
     print(f"{len(rows)} answers, {len(ids)} with a job_id\n")
     found = costs(project, ids)

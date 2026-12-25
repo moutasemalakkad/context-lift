@@ -68,8 +68,9 @@ jobs:
 | `golds-csv` | Gold set CSV for `lint --golds`, `gate` (non-zero gate exits fail CI), and `round`. |
 | `predictions-control`, `predictions-treatment` | Offline baseline and candidate CSVs for `$0` CI rounds. |
 | `runner`, `budget`, `target-lift` | Optional live LLM runner, USD ceiling, and resolvable-lift target. |
-| `sign-key`, `attestation-out`, `otel-out` | HMAC-SHA256 signing key and paths for `attestation.json` and OTLP JSON export. |
-| `extras` | Pip extras to install (default `duckdb,yaml`; set e.g. `bigquery,lookml,yaml` for BigQuery + LookML). |
+| `timeout`, `k`, `max-bytes` | Per-query SQL timeout (default `60` s), repetitions per arm (`k`), and BigQuery byte ceiling. |
+| `sign-key`, `attestation-out`, `otel-out` | HMAC-SHA256 signing key (masked in workflow logs) and paths for `attestation.json` and OTLP JSON export. |
+| `extras` | Pip extras to install (default `duckdb,yaml`; validated against `[a-z0-9_,-]+`). |
 | `post-comment`, `fail-on-refusal` | Toggle idempotent paginated PR commenting and exit-code gating. |
 
 ## Pre-commit hooks
@@ -103,23 +104,49 @@ timeout: 60
 reps: 3
 policy:
   min_lift: 2.0
+  min_ci_low: 0.0
   max_regressions: 0
+  min_holdout_n: 30
+  min_k_reps: 3
+  require_signed: true
+  max_cost_delta_usd: 0.05
+  max_latency_delta_ms: 500
   require_holdout: true
   require_lint_clean: true
   require_leak_clean: true
+  max_gate_defects: 0
+  max_holdout_reads: 1
   allowed_verdicts:
     - REAL GAIN
 ```
 
-## Signed attestations, PR summaries, and OpenTelemetry
+## JUnit XML, SARIF v2.1.0, and `pytest-sql-eval`
+
+Export native CI artifacts for GitHub Code Scanning, GitLab, Jenkins, or Buildkite without third-party plugins:
 
 ```sh
-# 1. Produce a signed attestation (HMAC-SHA256)
-export CONTEXTLIFT_SIGN_KEY="$CI_ATTESTATION_HMAC_KEY"
-contextlift round --out round.json --attestation-out .contextlift/attestation.json
+# OASIS SARIF v2.1.0 for GitHub Security / Code Scanning
+contextlift lint --spec spec/ --dbt . --db warehouse.duckdb --format sarif > lint.sarif
+contextlift scan --tree --format sarif > secrets.sarif
 
-# 2. Verify signature and chain before deploying or serving over MCP
-contextlift verify-attestation .contextlift/attestation.json --require-signature --prev previous_attestation.json
+# JUnit XML for CI test-result panels
+contextlift gate --db warehouse.duckdb --golds golds.csv --timeout 60 --junit-out gate-junit.xml
+contextlift round --db warehouse.duckdb --spec spec/ --golds golds_clean.csv --junit-out round-junit.xml ...
+```
+
+If your team tests SQL agents inside `pytest`, install the sibling plugin `pip install pytest-sql-eval` and run `pytest --sql-db warehouse.duckdb --sql-compare .sql-base.json --sql-max-regressions 0 --sql-audit-golds` (see [packages/pytest-sql-eval/README.md](../../packages/pytest-sql-eval/README.md)).
+
+## Signed attestations, key rotation, PR summaries, and OpenTelemetry
+
+```sh
+# 1. Produce a signed attestation (HMAC-SHA256 with optional key ID for rotation)
+export CONTEXTLIFT_SIGN_KEY="$CI_ATTESTATION_HMAC_KEY"
+contextlift round --key-id k2 --out round.json --attestation-out .contextlift/attestation.json
+
+# 2. Verify signature (supports keyring rotation + TTL + spec binding) before serving
+export CONTEXTLIFT_VERIFY_KEYS="k2=$NEW_KEY,k1=$OLD_KEY"
+contextlift verify-attestation .contextlift/attestation.json \
+  --spec spec/ --require-signature --require-certified --max-age-seconds 86400 --prev previous_attestation.json
 
 # 3. Render one Markdown/JSON PR comment and export OTLP metrics
 contextlift pr-summary --report round.json --lint lint.json --format markdown --out pr_summary.md

@@ -2,11 +2,11 @@
 
 `contextlift` measures whether curated business context improves SQL agent execution accuracy on real databases and identifies what to fix next. The CLI is the sole interface; run `contextlift next --workspace DIR` whenever unsure what comes next.
 
-For the full v0.3 command loop, cost tiers, and verdict rules, read [.claude/skills/contextlift/SKILL.md](.claude/skills/contextlift/SKILL.md).
+For the full v0.4 command loop, cost tiers, and verdict rules, read [.claude/skills/contextlift/SKILL.md](.claude/skills/contextlift/SKILL.md).
 
 ## Operating rules
 
-- **Always record runs**: Every command accepts `--json` (read fields, never parse prose) and `--workspace DIR` (or `CONTEXTLIFT_WORKSPACE`). A `contextlift.yaml` beside the work supplies defaults (`db`, `spec`, `golds`, `budget`, `reps`), and CLI flags win.
+- **Always record runs**: Every command accepts `--json` (read fields, never parse prose; `doctor --json` outputs structured preflight/explain JSON) and `--workspace DIR` (or `CONTEXTLIFT_WORKSPACE`). A `contextlift.yaml` beside the work supplies defaults (`db`, `spec`, `golds`, `budget`, `reps`, `domain`, `curate`, `holdout`, `policy`), and CLI flags win. CI exporters: `--junit-out` on `gate`/`round`, `--format sarif` on `lint`/`scan`.
 - **Bound untrusted SQL**: pass `--timeout 60` on SQLite and `duckdb` commands (`gate`, `score`, `ablate`, `round`); BigQuery defaults to 60 s and requires `--estimate-only` before paid `--budget USD` runs. Never raise `--max-bytes` silently.
 - **Respect security rails**: never pass `--trust-config` without inspecting `contextlift.yaml`, never pass `--allow-lint-refusals` or `--yes` unless the user explicitly asked in this conversation, and never pass `--force` to bypass holdout read guards.
 - **Protect the holdout**: run `gate --clean-out golds_clean.csv` then `split`. Never inspect `holdout.csv` during rule drafting (`triage`, `draft-rules`, `suggest`, `curate-examples`). Score holdout once at the end.

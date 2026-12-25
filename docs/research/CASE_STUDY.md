@@ -98,7 +98,7 @@ holdout: 6.4% to 19.0%, fixed 79 / broke 4, p < 0.0001.
 
 ## thelook, on BigQuery, 2026-09-03
 
-Archived here from an earlier revision of [QUICKSTART.md](QUICKSTART.md) so the
+Archived here from an earlier revision of [QUICKSTART.md](../quickstart.md) so the
 numbers keep a home alongside the later thelook runs. Public data,
 `bigquery-public-data.thelook_ecommerce`, 18 curate questions, one model, one
 rules file as the only difference between the arms.
@@ -646,7 +646,7 @@ line carries the measurement.
 The tool's own output on the first run said *"one repetition per arm: a single
 sample, not a measurement; run each arm again before quoting this."* So it was:
 450 questions x 3 reps = 1,350 observations per arm.
-Evidence: [`docs/evidence/perturbation-bird-3reps.txt`](evidence/perturbation-bird-3reps.txt).
+Evidence: [`docs/evidence/perturbation-bird-3reps.txt`](../evidence/perturbation-bird-3reps.txt).
 
 ```
 defect                     1 rep    3 reps   rank 1rep -> 3rep
@@ -685,8 +685,8 @@ defect costing nothing on a clean schema may cost a great deal on a
 
 ## Statistical notes: paired intervals and question-level denominators
 
-Every headline lift reported in [`README.md`](../README.md) and
-[`docs/assets/results.json`](assets/results.json) is computed **per question**
+Every headline lift reported in [`README.md`](../../README.md) and
+[`docs/assets/results.json`](../assets/results.json) is computed **per question**
 (`100 * (fixed - broke) / n`), paired with a 95% score interval (Tango's paired
 difference interval with continuity correction), which `ablate` prints from
 v0.2.0 onward.
@@ -729,7 +729,7 @@ arm's cost per correct answer from `$0.0002` to `$0.0004` by shrinking its
 denominator of correct answers.
 
 The original section and verbatim output from
-[`docs/evidence/classes-thelook-cost.txt`](evidence/classes-thelook-cost.txt)
+[`docs/evidence/classes-thelook-cost.txt`](../evidence/classes-thelook-cost.txt)
 are preserved below strictly as an archived record of the withdrawn claim,
 matching the retraction standard in `docs/METHODOLOGY.md` section 4.
 
@@ -738,7 +738,7 @@ matching the retraction standard in `docs/METHODOLOGY.md` section 4.
 ### Archived withdrawn text (2026-09-14)
 
 Run it (re-run required with fixed `_cmd_classes`): `make classes-thelook PROJECT=<project>`. Evidence:
-[`docs/evidence/classes-thelook-cost.txt`](evidence/classes-thelook-cost.txt).
+[`docs/evidence/classes-thelook-cost.txt`](../evidence/classes-thelook-cost.txt).
 
 Every result above measures whether authored context helps *in total*. This
 one asked a narrower question: **which class of it is doing the work?** One arm

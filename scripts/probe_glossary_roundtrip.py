@@ -63,7 +63,7 @@ def main() -> int:
         found["steps"].append({"step": name, **rest})
         print(f"  {name}: " + ", ".join(f"{k}={v}" for k, v in rest.items()))
 
-    print(f"probe: does a term written by this code read back as the same term?")
+    print("probe: does a term written by this code read back as the same term?")
     print(f"  project {args.project}, glossary {PROBE_GLOSSARY} (throwaway)")
 
     try:
@@ -161,13 +161,13 @@ def _delete_glossary(transport, args, found: dict) -> bool:
                 request=types.DeleteGlossaryCategoryRequest(name=category.name))
         client.delete_glossary(
             request=types.DeleteGlossaryRequest(name=name)).result()
-        print(f"  deleted the probe glossary, its terms and its categories")
+        print("  deleted the probe glossary, its terms and its categories")
         return True
     except Exception as error:  # noqa: BLE001 - reported, never swallowed
         found["cleanup_error"] = f"{type(error).__name__}: {str(error)[:200]}"
         print(f"  COULD NOT DELETE {PROBE_GLOSSARY}: {found['cleanup_error']}",
               file=sys.stderr)
-        print(f"  delete it by hand; nothing else depends on it",
+        print("  delete it by hand; nothing else depends on it",
               file=sys.stderr)
         return False
 

@@ -24,10 +24,10 @@ _ASSET_MD_RE = re.compile(
     r"""(?P<prefix>!\[[^\]]*\]\()(?P<path>docs/assets/[^)\s]+)(?P<suffix>\))"""
 )
 _LINK_HREF_RE = re.compile(
-    r"""(?P<prefix>href=["'])(?P<path>(?:docs/|examples/|CONTRIBUTING\.md)[^"'\s]*)(?P<suffix>["'])"""
+    r"""(?P<prefix>href=["'])(?P<path>(?:docs/|examples/|CONTRIBUTING\.md|SECURITY\.md|CHANGELOG\.md|LICENSE)[^"'\s]*)(?P<suffix>["'])"""
 )
 _LINK_MD_RE = re.compile(
-    r"""(?P<prefix>(?<!\!)\[[^\]]+\]\()(?P<path>(?:docs/|examples/|CONTRIBUTING\.md)[^)\s]*)(?P<suffix>\))"""
+    r"""(?P<prefix>(?<!\!)\[[^\]]+\]\()(?P<path>(?:docs/|examples/|CONTRIBUTING\.md|SECURITY\.md|CHANGELOG\.md|LICENSE)[^)\s]*)(?P<suffix>\))"""
 )
 
 

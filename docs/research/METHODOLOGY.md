@@ -1,7 +1,7 @@
 # Methodology
 
 Why this library measures what it measures, the alternatives rejected, and the
-known limitations. The short version lives in the [README](../README.md); this is
+known limitations. The short version lives in the [README](../../README.md); this is
 the reference.
 
 ## 1. Execution accuracy, not string match
@@ -26,7 +26,7 @@ Four rules, each tracking a fact about SQL:
 | compare the **full** result set | a first-N sample produces false MISMATCH when both queries return many rows in different orders | sampling rows |
 | **column order ignored** (search real column permutations, pruned by per-column value multisets, after a cheap per-row-sorted rejection filter) | `SELECT a, b` and `SELECT b, a` denote the same answer; O(c log c) per row | enumerating O(c!) column permutations |
 | **multiset** semantics, switching to **positional** when the gold has `ORDER BY` | an unordered query is a set; an ordered query is a sequence | always-set (misses a broken `ORDER BY`/`LIMIT`); always-positional (false MISMATCH on unordered queries) |
-| **1e-4 relative float tolerance (exact integers and non-float Decimals stay exact)** | `AVG`/`STDDEV` jitter across engines and across runs without losing INT64 or Decimal precision | exact float equality |
+| **1e-5 relative (1e-12 absolute) float tolerance (exact integers and non-float Decimals stay exact)** | `AVG`/`STDDEV` jitter across engines and across runs without losing INT64 or Decimal precision, using bipartite matching fallback for non-transitive float chains | exact float equality |
 
 NULL is carried as a sentinel string so rows sort and hash cleanly; `NULL` is not
 equal to `0` or to empty string.
@@ -54,12 +54,20 @@ one, and the option is recorded in the run's manifest.
 
 ## 3. Exclusion rules
 
-Two outcomes are dropped from the denominator because they carry no signal about a
-prediction:
-- **EMPTY_BOTH** — gold and prediction both return nothing. Counting it as correct
-  would reward a model that returns nothing; counting it wrong punishes a correct
-  empty answer. The gate (§5) should remove empty golds first, so this is rare.
-- **GOLD_ERROR** — the gold query itself failed to run; it can't grade anything.
+Outcomes where the gold query cannot grade a prediction are dropped from the
+denominator unconditionally (never depending on the predicted SQL, which avoids
+outcome-dependent missingness):
+- **GOLD_EMPTY** and **EMPTY_BOTH**: the gold query returned 0 rows (whether
+  the prediction returned rows or also returned 0 rows). Counting an empty gold
+  as grading signal either rewards empty predictions or introduces asymmetric
+  missingness across arms. The gate (§5) removes empty golds first, so these are
+  rare on gated sets.
+- **GOLD_ERROR**: the gold query itself failed to execute; it cannot grade
+  anything.
+- **ROW_CAP_HIT**: the gold query itself hit `--row-cap` (default 10,000 rows),
+  making full-result equality undecidable. When the gold stays under `--row-cap`
+  and only the prediction overflows, the verdict is `PRED_ROW_CAP_EXCEEDED` and
+  counts as wrong.
 
 A failed *prediction* is different: it is a real wrong answer and counts as
 incorrect.

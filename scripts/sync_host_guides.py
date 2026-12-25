@@ -76,12 +76,12 @@ is worse than a rule written down.
 """
 
 
-def read_skill() -> tuple[dict, str]:
+def read_skill(skill_path: pathlib.Path = SKILL) -> tuple[dict, str]:
     """(frontmatter, body). The frontmatter feeds the manifest."""
-    text = SKILL.read_text()
+    text = skill_path.read_text()
     match = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.DOTALL)
     if not match:
-        raise SystemExit(f"{SKILL} has no YAML frontmatter to read name and "
+        raise SystemExit(f"{skill_path} has no YAML frontmatter to read name and "
                          "description from")
     fields: dict[str, str] = {}
     for line in match.group(1).split("\n"):
@@ -91,30 +91,32 @@ def read_skill() -> tuple[dict, str]:
     return fields, match.group(2)
 
 
-def version() -> str:
+def version(root: pathlib.Path = ROOT) -> str:
     """The package version, so the extension and the wheel cannot disagree."""
-    text = (ROOT / "pyproject.toml").read_text()
+    text = (root / "pyproject.toml").read_text()
     found = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
     return found.group(1) if found else "0.0.0"
 
 
-def build() -> dict[pathlib.Path, str]:
-    fields, body = read_skill()
+def build(root: pathlib.Path = ROOT) -> dict[pathlib.Path, str]:
+    skill_path = root / ".claude" / "skills" / "contextlift" / "SKILL.md"
+    extension_dir = root / ".gemini" / "extensions" / "contextlift"
+    fields, body = read_skill(skill_path)
     name = fields.get("name", "contextlift")
-    if name != EXTENSION.name:
+    if name != extension_dir.name:
         raise SystemExit(f"the skill is named {name!r} but the extension "
-                         f"directory is {EXTENSION.name!r}; the reference "
+                         f"directory is {extension_dir.name!r}; the reference "
                          "expects them to match")
     manifest = {
         "name": name,
-        "version": version(),
+        "version": version(root),
         "description": fields.get("description", ""),
         "contextFileName": "GEMINI.md",
     }
     return {
-        EXTENSION / "gemini-extension.json":
+        extension_dir / "gemini-extension.json":
             json.dumps(manifest, indent=2) + "\n",
-        EXTENSION / "GEMINI.md": BANNER + body.rstrip() + BYPASS_NOTE,
+        extension_dir / "GEMINI.md": BANNER + body.rstrip() + BYPASS_NOTE,
     }
 
 
@@ -123,22 +125,26 @@ def main() -> int:
     ap.add_argument("--check", action="store_true",
                     help="exit 1 if a committed file would change, and write "
                          "nothing. This is what CI and the test run.")
+    ap.add_argument("--root", type=pathlib.Path, default=ROOT,
+                    help="repository root directory (defaults to this repo)")
     args = ap.parse_args()
 
-    wanted = build()
+    root = args.root.resolve()
+    extension_dir = root / ".gemini" / "extensions" / "contextlift"
+    wanted = build(root)
     stale = [p for p, text in wanted.items()
              if not p.is_file() or p.read_text() != text]
     if args.check:
         for path in stale:
-            print(f"stale: {path.relative_to(ROOT)}", file=sys.stderr)
+            print(f"stale: {path.relative_to(root)}", file=sys.stderr)
         if stale:
             print("run: python scripts/sync_host_guides.py", file=sys.stderr)
         return 1 if stale else 0
 
-    EXTENSION.mkdir(parents=True, exist_ok=True)
+    extension_dir.mkdir(parents=True, exist_ok=True)
     for path, text in wanted.items():
         path.write_text(text)
-        print(f"wrote {path.relative_to(ROOT)}  {len(text)} characters")
+        print(f"wrote {path.relative_to(root)}  {len(text)} characters")
     return 0
 
 

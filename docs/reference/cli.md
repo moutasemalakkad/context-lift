@@ -14,11 +14,11 @@ Eight verbs complete one end-to-end measurement:
 | Verb | What it does |
 |:--|:--|
 | `demo` | Run an offline 30-second end-to-end measurement on SQLite with canned predictions and zero API keys. |
-| `doctor` | Check installed extras (`postgres`, `snowflake`, `databricks`, `bigquery`, `duckdb`, `yaml`, `lookml`), credentials, and explain refusals (`--explain`). |
-| `gate` | Audit a gold answer key against 17 defect classes (including `TEXT_NUMERIC_SORT`) and 4 warnings; save `golds_clean.csv` (`--clean-out`). |
+| `doctor` | Check installed extras (`postgres`, `snowflake`, `databricks`, `bigquery`, `duckdb`, `yaml`, `lookml`), warehouse/LLM/signing/TLS config, structured `--json` output, and explain refusals (`--explain`). |
+| `gate` | Audit a gold answer key against 17 defect classes (including `TEXT_NUMERIC_SORT`) and 4 warnings; save `golds_clean.csv` (`--clean-out`) and optional JUnit XML (`--junit-out`). |
 | `split` | Create a deterministic hash-based `curate.csv` / `holdout.csv` split and ID lists. |
-| `lint` | Refuse written context defects, live enum mismatches (`--db`, `--db-role`), and cross-layer conflicts (`--dbt`, `--snowflake-semantic`, `--ossie`, `--lookml`) at `$0`. |
-| `round` | Run a paired control-vs-treatment evaluation with pre-flight power/leak/lint gates, sealed holdout tracking, merge policy enforcement, and signed `attestation.json` (`--dry-run` previews gates without spend; `--positive-control` allows intentional gold-SQL replay). |
+| `lint` | Refuse written context defects, live enum mismatches (`--db`, `--db-role`), and cross-layer conflicts (`--dbt`, `--snowflake-semantic`, `--ossie`, `--lookml`) at `$0`; supports `--format text|sarif`. |
+| `round` | Run a paired control-vs-treatment evaluation with pre-flight power/leak/lint gates, sealed holdout tracking, merge policy enforcement, JUnit XML (`--junit-out`), and signed `attestation.json` (`--key-id`, `--dry-run`, `--positive-control`). |
 | `bundle` | Build a self-contained, zero-JavaScript `verdict.html` report for the pinned comparison. |
 | `next` | Inspect `--workspace` and print the single next command to run with resolved paths. |
 
@@ -67,15 +67,15 @@ Eight verbs complete one end-to-end measurement:
 | `import` | Register externally produced predictions as a tracked arm in `--workspace`. |
 | `semantic` | Convert LookML, dbt, or Ossie models into starter rules and candidate questions. |
 | `compile` | Compile a `spec/` into `snowflake-yaml`, `dbt-yaml`, or `ossie` with honest certification headers (`--sign-key`, `--require-signature`). |
-| `serve-mcp` | Serve a certified `Arm` and attestation status over zero-dependency JSON-RPC 2.0 stdio MCP (`--require-signature`, `--require-certified`). |
+| `serve-mcp` | Serve a certified `Arm` and attestation status over zero-dependency JSON-RPC 2.0 stdio MCP (`--require-signature`, `--require-certified`, `--max-age-seconds`, `CONTEXTLIFT_VERIFY_KEYS`). |
 | `schema` | Export `CREATE TABLE` DDL text for prompt runners. |
 | `profile` | Build a value dictionary of distinct categorical column values. |
 | `index` | Rebuild `index.json` from recorded run folders under `--workspace`. |
 | `pin` | Override the default `baseline` or `candidate` arm in `--workspace` (`pin baseline|candidate ID`). |
 | `share` | Export allowlisted, leak-scanned summary counts and metrics (no customer SQL or text). |
-| `scan` | Scan staged diffs, history (`--all`), commit ranges (`--since`), or tracked files (`--tree`) for secrets using built-in + custom patterns. |
+| `scan` | Scan staged diffs, history (`--all`), commit ranges (`--since`), or tracked files (`--tree`) for secrets using built-in + custom patterns; supports `--format text|sarif`. |
 | `pr-summary` | Render one Markdown or JSON pull-request comment from saved `round`/`ablate`, `lint`, `attribute`, `cost`, and `safety` outputs. |
-| `verify-attestation` | Verify content hash, HMAC-SHA256 signature (`--require-signature`), and hash chain (`--prev`) on `attestation.json`. |
+| `verify-attestation` | Verify content hash, HMAC-SHA256 signature (`--require-signature`, `CONTEXTLIFT_VERIFY_KEYS`), spec binding (`--spec`, `--require-certified`), TTL (`--max-age-seconds`), and hash chain (`--prev`) on `attestation.json`. |
 | `export-otel` | Export an `attestation.json`, `round.json`, or `ablate.json` into OpenTelemetry OTLP JSON. |
 
 ## Troubleshooting and refusal decoder

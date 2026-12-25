@@ -43,7 +43,7 @@ framework stage separately recorded.
 ## What to expect
 
 Measured results from running this loop (the full campaign is
-[docs/CASE_STUDY.md](../../docs/CASE_STUDY.md)):
+[docs/research/CASE_STUDY.md](../../docs/research/CASE_STUDY.md)):
 
 - `gate` flags about a fifth of the published golds as unable to run
   (MySQL dialect); scoring against them would corrupt every number.

@@ -19,7 +19,6 @@ import html
 import json
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,7 +32,6 @@ DEFAULT_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 sys.path.insert(0, str(ROOT / "src"))
 
-from context_lift.attest import build_attestation, write_attestation  # noqa: E402
 from context_lift.bundle import collect, render  # noqa: E402
 from context_lift.cli import main as cli_main  # noqa: E402
 from context_lift.leakage import split_golds  # noqa: E402
@@ -441,7 +439,6 @@ def main(argv: list[str] | None = None) -> int:
             golds.append((qid, q, gold))
 
         curate_ids, holdout_ids = split_golds([g[0] for g in golds], 0.43, 0)
-        curate_set = set(curate_ids)
         holdout_list = list(holdout_ids)
         curate_list = list(curate_ids)
 
@@ -449,12 +446,10 @@ def main(argv: list[str] | None = None) -> int:
         # Wait: split_golds(28, 0.43, 0) produces 13 curate + 15 holdout
         ho_stay_right = set(holdout_list[:3])
         ho_broke = {holdout_list[3]}  # extra-column mismatch on treatment!
-        ho_fixed = set(holdout_list[4:])
 
         # Curate (13): 5 stay right, 7 fixed, 1 stay wrong -> 5/13 (38.5%) -> 12/13 (92.3%, REAL GAIN p=0.0156)
         cu_stay_right = set(curate_list[:5])
         cu_stay_wrong = set(curate_list[5:6])
-        cu_fixed = set(curate_list[6:])
 
         ctrl_rows: list[tuple[str, str]] = []
         treat_rows: list[tuple[str, str]] = []

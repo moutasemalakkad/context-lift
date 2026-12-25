@@ -247,7 +247,7 @@ write.
 **The same person wrote the questions and the context here.** That
 circularity is real and the held-out split narrows it rather than removing
 it. Only questions from a real query log remove it, which is what
-`contextlift mine --from-jobs` is for on an estate with traffic.
+`contextlift log` and `contextlift mine --queries log.csv` are for on an estate with traffic.
 
 ## The tool prices its own settings instead of asserting them
 
@@ -412,7 +412,7 @@ over-budget ladder prices each step for you.
 
 ## Your turn, on your own data
 
-The commands are in [QUICKSTART.md](QUICKSTART.md) section 3, starting from a
+The commands are in [docs/quickstart.md](../quickstart.md) (Level 2), starting from a
 warehouse rather than from an answer key you do not have yet. One thing from
 that section is worth repeating here, because it is the mistake that cost two
 customer rounds:

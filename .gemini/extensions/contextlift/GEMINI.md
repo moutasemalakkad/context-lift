@@ -18,7 +18,7 @@ contextlift demo                         # offline 30s demo on SQLite, $0
 contextlift next --workspace .contextlift
 ```
 
-Every command accepts `--json` (read fields, never parse prose) and `--workspace DIR` before or after the verb. A `contextlift.yaml` beside the work supplies defaults (`db`, `spec`, `golds`, `budget`, `reps`), and `--db` accepts SQLite, `duckdb://`, `bq://`, `postgresql://`, `snowflake://`, or `databricks://`. Show the cost sheet before any paid call; never add `--yes` or `--allow-lint-refusals` unless the user asked in this conversation, and never pass `--force`.
+Every command accepts `--json` (read fields, never parse prose; `doctor --json` emits structured preflight/explain JSON) and `--workspace DIR` before or after the verb. A `contextlift.yaml` beside the work supplies defaults (`db`, `spec`, `golds`, `budget`, `reps`, `domain`, `curate`, `holdout`, `policy`), and `--db` accepts SQLite, `duckdb://`, `bq://`, `postgresql://`, `snowflake://`, or `databricks://`. CI exporters support `--junit-out` (`gate`, `round`) and `--format sarif` (`lint`, `scan`). Show the cost sheet before any paid call; never add `--yes` or `--allow-lint-refusals` unless the user asked in this conversation, and never pass `--force`.
 
 - **Free**: `demo`, `doctor`, `init`, `xray`, `lint`, `split`, `arms`, `leak`, `build-examples`, `worklist`, `estate-shape`, `resolvable-lift`, `pr-summary`, `bundle`, `verify-attestation`, `export-otel`, `compile`, `serve-mcp`, `scan`, `share`, `next`.
 - **Cents**: `gate` (runs every gold once), `ingest-failures --db`, `review --html --db`, `review --diff --db`, `spec-push`, `sentinel`.
@@ -31,7 +31,7 @@ Every command accepts `--json` (read fields, never parse prose) and `--workspace
 3. **Seal the split**: `split --golds golds_clean.csv` creates disjoint working (`curate.csv`) and reserved (`holdout.csv`) halves.
 4. **Measure and attest**: `round --db warehouse.duckdb --spec spec/ --golds golds_clean.csv --runner ... --budget USD --out round.json --attestation-out .contextlift/attestation.json` (or replay CSVs at `$0`).
 5. **Diagnose on working set only**: **A count is not a cause.** Read three failing pairs side by side before writing anything and ask: is there one cause behind many of these? Check whether the gold itself was under-specified (`MISSING_PROJECTION`: Fix the gold instead) or already defined in dbt, LookML, Snowflake, or Ossie (a declared metric beats a rule somebody has to maintain). Use `triage`, `attribute`, `bisect`, and curate-only `suggest`.
-6. **Publish or serve**: `bundle` (`verdict.html`), `pr-summary`, `compile`, or `serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature`.
+6. **Publish or serve**: `bundle` (`verdict.html`), `pr-summary`, `compile`, or `serve-mcp --spec spec/ --attestation .contextlift/attestation.json --require-signature` (supports `CONTEXTLIFT_VERIFY_KEYS` keyring rotation and `--max-age-seconds`).
 
 ## Reading verdicts
 

@@ -2,7 +2,7 @@
 
 > GitHub-native Context CI for AI SQL agents, dbt semantic layers, and enterprise data warehouses. Pure Python stdlib core (zero core dependencies), Apache-2.0.
 
-contextlift measures whether written business context (Markdown rules, dbt MetricFlow YAML, Snowflake Semantic Views, Apache Ossie, LookML, or catalog docs) improves SQL execution accuracy on your real database. It runs fail-closed read-only SQL diffs (SQLite, DuckDB, BigQuery, plus beta Postgres, Snowflake, and Databricks connectors), paired McNemar tests with 95% Tango intervals on sealed holdouts, zero-LLM Cross-Layer Conflict Radar, AST rule blame attribution, offline Business Steward sign-off packs with SQL-hash-bound approvals, HMAC-SHA256 integrity seals, and a local stdio-only certified MCP runtime server.
+contextlift measures whether written business context (Markdown rules, dbt MetricFlow YAML, Snowflake Semantic Views, Apache Ossie, LookML, or catalog docs) improves SQL execution accuracy on your real database. It runs fail-closed read-only SQL diffs (SQLite, DuckDB, BigQuery, plus experimental Postgres, Snowflake, and Databricks connectors), paired McNemar and question-clustered sign-flip tests with 95% Tango intervals on sealed holdouts, zero-LLM Cross-Layer Conflict Radar, SQL-diff rule attribution, offline Business Steward sign-off packs with SQL-hash-bound approvals, HMAC-SHA256 integrity seals with keyring rotation, JUnit XML and SARIF v2.1.0 CI exports, and a local stdio-only certified MCP runtime server.
 
 ## Quickstart
 
@@ -36,3 +36,4 @@ contextlift measures whether written business context (Markdown rules, dbt Metri
 - [MCP Registry Manifest](server.json): Standard stdio MCP server definition for `contextlift serve-mcp`
 - [GitHub Action](action.yml): Composite PR gate action for GitHub Actions
 - [Pre-Commit Hooks](.pre-commit-hooks.yaml): Local `contextlift-lint`, `contextlift-gate`, and `contextlift-scan` hooks
+- [pytest-sql-eval](packages/pytest-sql-eval/README.md): Execution-accurate pytest plugin for SQL agents with read-only lexer and paired regression gating
