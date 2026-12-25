@@ -5,12 +5,12 @@ and zero-LLM multi-source Cross-Layer Conflict Radar."""
 from __future__ import annotations
 
 import json
+import pathlib
 import sqlite3
 
 from context_lift.cli import main
-from context_lift.lint import REFUSE, lint_cross_layer
-from context_lift.ossie import read_ossie
-from context_lift.semantic import read_dbt, read_lookml, read_snowflake_semantic
+from context_lift.lint import lint_cross_layer
+from context_lift.semantic import read_dbt, read_snowflake_semantic
 
 
 def _make_dbt_project(root):

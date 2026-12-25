@@ -25,11 +25,10 @@ import sqlite3
 
 import pytest
 
-from context_lift.bundle import _cost_per_correct, collect, render
+from context_lift.bundle import BUNDLE_HTML_CSP, _cost_per_correct, collect, render
 from context_lift.cli import main
 
-CSP = ('<meta http-equiv="Content-Security-Policy" '
-       'content="default-src \'none\'; style-src \'unsafe-inline\';">')
+CSP = f'<meta http-equiv="Content-Security-Policy" content="{BUNDLE_HTML_CSP}">'
 COLUMNS = ["id", "question", "gold_sql", "pred_sql"]
 
 

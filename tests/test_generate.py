@@ -190,7 +190,10 @@ def test_identical_repetitions_are_counted_as_copies():
 
 def test_the_check_catches_a_bad_draft_without_running_it(tmp_path):
     db = tmp_path / "t.db"
-    con = sqlite3.connect(db); con.execute("CREATE TABLE emp(name TEXT)"); con.commit(); con.close()
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE emp(name TEXT)")
+    con.commit()
+    con.close()
     executor = SQLiteExecutor(str(db))
 
     assert "no such column" in executor.check("SELECT nope FROM emp")
@@ -203,8 +206,11 @@ def test_a_command_runner_gets_the_error_back_as_a_second_call(tmp_path):
     estate were caught by a free dry run, and the runner never knew."""
     from context_lift.backends import command_backend
     db = tmp_path / "t.db"
-    con = sqlite3.connect(db); con.execute("CREATE TABLE emp(name TEXT)")
-    con.execute("INSERT INTO emp VALUES ('ann')"); con.commit(); con.close()
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE emp(name TEXT)")
+    con.execute("INSERT INTO emp VALUES ('ann')")
+    con.commit()
+    con.close()
     command = _runner(tmp_path, (
         "q = json.load(sys.stdin)\n"
         "if q.get('attempt') == 2:\n"

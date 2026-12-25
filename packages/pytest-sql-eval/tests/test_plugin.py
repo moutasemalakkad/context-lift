@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import csv
 import importlib.metadata
-import json
 import pathlib
 import sqlite3
 
@@ -399,3 +398,124 @@ def test_pytester_byo_direct_contextlift_executor(pytester):
     )
     res = _run_plugin(pytester, "-q")
     res.assert_outcomes(passed=1)
+
+
+# ---------------------------------------------------------------------------
+# 4. Enterprise hardening & scientific regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_dbapi_executor_loops_fetchmany_and_enforces_max_result_bytes():
+    class _ChunkedCursor:
+        description = [("x",)]
+
+        def __init__(self, rows):
+            self._rows = list(rows)
+            self._i = 0
+
+        def execute(self, sql):
+            return self
+
+        def fetchmany(self, n):
+            # Return at most 2 rows per call (like network drivers)
+            take = min(2, n)
+            chunk = self._rows[self._i:self._i + take]
+            self._i += len(chunk)
+            return chunk
+
+        def close(self):
+            pass
+
+    class _ChunkedConn:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def cursor(self):
+            return _ChunkedCursor(self._rows)
+
+    rows = [(f"row_{i}",) for i in range(10)]
+    ex = DBAPIExecutor(_ChunkedConn(rows), dialect="sqlite", row_cap=7)
+    res = ex.execute("SELECT x FROM t")
+    assert res.ok and res.truncated is True and len(res.rows) == 7
+
+    # Exact fit (not truncated)
+    ex_full = DBAPIExecutor(_ChunkedConn(rows), dialect="sqlite", row_cap=10)
+    res_full = ex_full.execute("SELECT x FROM t")
+    assert res_full.ok and res_full.truncated is False and len(res_full.rows) == 10
+
+    # Byte ceiling rejects oversized result sets cleanly
+    big_rows = [("x" * 1000,) for _ in range(5)]
+    ex_small = DBAPIExecutor(_ChunkedConn(big_rows), dialect="sqlite", max_result_bytes=1500)
+    res_small = ex_small.execute("SELECT x FROM t")
+    assert not res_small.ok and "max_result_bytes" in (res_small.error or "")
+
+
+def test_dbapi_executor_supports_sqlalchemy_connection_without_string_parsing():
+    class _FakeDialect:
+        name = "postgresql"
+
+    class _FakeEngine:
+        dialect = _FakeDialect()
+
+    class _FakeSAResult:
+        def __init__(self):
+            self._done = False
+
+        def keys(self):
+            return ["n"]
+
+        def fetchmany(self, n):
+            if self._done:
+                return []
+            self._done = True
+            return [(42,)]
+
+        def close(self):
+            pass
+
+    class _FakeSAConn:
+        engine = _FakeEngine()
+
+        def exec_driver_sql(self, sql):
+            return _FakeSAResult()
+
+    sa = _FakeSAConn()
+    assert infer_dialect(sa) == "postgres"
+    ex = DBAPIExecutor(sa)
+    assert ex.dialect == "postgres"
+    res = ex.execute("SELECT 42 AS n")
+    assert res.ok and res.positional_rows == ((42,),)
+
+
+def test_paired_summary_fails_closed_when_zero_paired_and_max_regressions_set():
+    base = [RecordedCase("t.py::test_a", "MATCH", True)]
+    curr = [RecordedCase("t.py::test_b", "MATCH", True)]
+    summary = build_paired_summary(base, curr, baseline_path=".base.json", max_regressions=0)
+    assert summary.n_paired == 0
+    assert summary.policy_failed is True
+
+
+def test_pytester_gold_empty_is_excluded_and_invalid_flags_fail_early(pytester):
+    db = _make_shop_sqlite(pytester.path / "shop.sqlite")
+    pytester.makepyfile(
+        test_empty="""
+        def test_zero_row_gold_excluded(sql_eval):
+            res = sql_eval.match(
+                "SELECT region FROM subs WHERE status = 'active'",
+                gold_sql="SELECT region FROM subs WHERE status = 'nonexistent'",
+            )
+            assert res.verdict == "GOLD_EMPTY" and res.ok is None
+        """
+    )
+    ok = _run_plugin(pytester, "--sql-db", str(db), "-q")
+    ok.assert_outcomes(passed=1)
+
+    # --sql-max-regressions without --sql-compare must fail with usage error
+    bad_combo = _run_plugin(pytester, "--sql-db", str(db), "--sql-max-regressions", "0")
+    assert bad_combo.ret == pytest.ExitCode.USAGE_ERROR
+
+    # --sql-compare with missing file must fail with usage error
+    missing_base = _run_plugin(
+        pytester, "--sql-db", str(db), "--sql-compare", str(pytester.path / "missing.json")
+    )
+    assert missing_base.ret == pytest.ExitCode.USAGE_ERROR

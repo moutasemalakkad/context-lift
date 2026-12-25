@@ -3,7 +3,6 @@
 """Evaluation, scoring, ablation, round, classes, bisect, climb, lint, and triage commands."""
 
 import argparse
-import contextlib
 import csv
 import dataclasses
 import datetime as dt
@@ -12,43 +11,25 @@ import os
 import pathlib
 import shutil
 import sys
-import time
 
 from ..confirm import confirm_paid
 from ..ablate import ablate, climb, pool
 from ..attribute import attribute, count_rule_lines_without_identifier, parse_rules
 from ..backends import CredentialsMissing, estimate_cost_usd, price_table
-from ..backends_db import (DEFAULT_MAX_BYTES, NEEDS_DATASET, dataset_names, datasets_to_read,
-                          demand_sql, is_bigquery, make_executor, parse_db_spec, query_log_sql,
-                          describe_tables, schema_text, write_demand, write_query_log)
-from ..executor import (BIGQUERY_PRICE_AS_OF, BIGQUERY_USD_PER_TIB,
-                       CREDENTIAL_REFUSAL_ADVICE, PLATFORM_REFUSAL_ADVICE,
-                       bigquery_usd, is_read_only, not_found_in, parse_bytes)
-from ..examples import build_example_bank, save_bank
-from ..gate import gate, summarize, summarize_warnings
+from ..backends_db import (is_bigquery, make_executor, parse_db_spec)
+from ..gate import gate
 from ..generate import estimate_run, generate_predictions, write_predictions
-from ..harness import (VERDICT_MEANINGS, subset, EvalReport, evaluate, load_report, rows_needing_judge,
+from ..harness import (subset, evaluate, load_report, rows_needing_judge,
                       save_report)
-from ..leakage import SPLIT_SEED, check_leakage, split_golds
-from .. import identity
-from ..mine import MinedQuery, PromptQuestionWriter, mine_candidates
-from ..mine import summarize as summarize_candidates
-from ..mine import write_candidates
-from ..mine import CANDIDATE_COLUMNS, candidate_row
-from ..routing import (RoutingReport, evaluate_routing, evaluate_routing_sets,
-                      normalize_table_name)
+from ..leakage import check_leakage, split_golds
+from ..routing import (evaluate_routing, evaluate_routing_sets)
 from ..triage import triage
 
-from . import common as _common
-from .common import *  # noqa: F401,F403
 from .common import (
-    _UNSET,
-    _across,
-    _add_dataset_scope_flags,
-    _add_run_flags,
-    _add_warehouse_flags,
-    _arm_paths,
-    _byte_size,
+    format_gate_report,
+    format_routing_report,
+    format_score_report,
+    spend_line,
     _catalog_store,
     _check_sheet_budget,
     _checkpoint_ids,
@@ -57,14 +38,9 @@ from .common import (
     _cost_before_sql,
     _emit_json,
     _executor_for,
-    _exit_on_signals,
     _format_estimate,
-    _format_reconciliation,
-    _format_sql_estimate,
-    _format_sql_time,
     _golds_ran_at,
     _holdout_gate,
-    _holdout_rows_for,
     _ids_from_report_or_csv,
     _ids_in,
     _is_saved_report,
@@ -76,55 +52,29 @@ from .common import (
     _load_question_rows,
     _load_questions,
     _load_routing_predictions,
-    _make_ca_runner,
     _make_runner,
-    _manifest_of,
-    _mark,
-    _metadata_scope,
-    _no_spend,
     _open_gold_cache,
     _output_tokens_per_call,
     _paid_gate,
-    _print_ceiling,
     _print_judged_note,
     _print_not_found_fix,
-    _progress_printer,
-    _push_counts,
-    _push_lock_path,
-    _question_ids_of,
     _read_context_rules,
     _read_spent,
-    _read_table_list,
-    _reconcile,
     _record_confirmation,
     _record_judge_spend,
     _record_sql_spend,
     _refuse_unheld_ids,
-    _repaint,
-    _report_demand,
-    _report_stopped,
-    _require_columns,
     _require_file,
     _resolve_workers,
-    _retry_note,
     _room_mapping,
-    _routing_mark,
     _score_for_cli,
-    _scored_against,
-    _service_account_line,
-    _short_entry,
     _spec_for,
     _split_from_files,
-    _split_ids,
     _sqls_of_predictions,
-    _stderr_line,
-    _tables_scope,
     _to_json,
     _unread_holdout_arm_count,
-    _watching,
     _workspace_db_spec,
     _workspace_reserved_ids,
-    _write_provenance,
 )
 
 
@@ -160,6 +110,7 @@ def _cmd_score(args: argparse.Namespace) -> int:
         getattr(args, "gold_cache", None),
         getattr(args, "db", None),
         hash_only=bool(getattr(args, "hash_only_cache", False)),
+        json_mode=bool(getattr(args, "json", False)),
     )
     sqls_to_price = []
     labels_to_price = []
@@ -322,6 +273,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         getattr(args, "db", None),
         reads=False,
         hash_only=bool(getattr(args, "hash_only_cache", False)),
+        json_mode=bool(getattr(args, "json", False)),
     )
     held = sum(1 for _, sql in golds if sql in (gold_cache or {}))
     notes = ([f"the gold cache holds {held} of these answers; gate runs them anyway "
@@ -344,12 +296,13 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     # Only the MISSING_LITERAL warning reads it, and only to tell a documented
     # business code from a question parameter nobody can guess.
     spec_context = ""
+    prose_stream = sys.stderr if getattr(args, "json", False) else sys.stdout
     if getattr(args, "spec", None):
         from ..export import read_spec
         spec_context = read_spec(args.spec).context_text()
         print(f"reading context from {args.spec}: {len(spec_context)} "
               "characters. A value it documents is answerable, so it is not "
-              "reported as missing")
+              "reported as missing", file=prose_stream)
     # What moved under the gold set. Both paths read metadata only and both
     # happen BEFORE any gold SQL is executed, because the whole point of
     # --since is to execute less of it.
@@ -362,22 +315,22 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             drift_mod.save(manifest, args.write_manifest)
             print(f"manifest -> {args.write_manifest}  "
                   f"({len(manifest['golds'])} gold(s), "
-                  f"{len(shapes.shapes)} table shape(s))")
+                  f"{len(shapes.shapes)} table shape(s))", file=prose_stream)
             for note in shapes.skipped:
-                print(f"  SKIPPED {note}")
+                print(f"  SKIPPED {note}", file=prose_stream)
         if args.since:
             drifts, unchanged, _ = drift_mod.compare(
                 drift_mod.load(args.since), shapes)
             print("\n".join(drift_mod.lines(drifts, unchanged, len(golds),
-                                            shapes.skipped)))
+                                            shapes.skipped)), file=prose_stream)
             moved = set(drift_mod.to_regate(drifts))
             if not moved:
                 print("\nnothing to re-gate, so no gold SQL was executed and "
-                      "nothing was billed.")
+                      "nothing was billed.", file=prose_stream)
                 save_gold_cache()
                 return 0
             golds = [gold for gold in golds if gold[0] in moved]
-            print(f"\nre-gating {len(golds)} gold(s) that drifted:")
+            print(f"\nre-gating {len(golds)} gold(s) that drifted:", file=prose_stream)
 
     findings = gate(golds, executor, check_stability=args.check_stability,
                     workers=workers, gold_cache=gold_cache,
@@ -424,9 +377,15 @@ def _cmd_gate(args: argparse.Namespace) -> int:
                 writer.writerow(csv_safe_row(row, skip_columns=("gold_sql", "pred_sql", "sql")))
     if args.clean_out:
         print(f"clean golds -> {args.clean_out} "
-              f"({len(golds) - len(flagged_ids)} of {len(golds)})")
+              f"({len(golds) - len(flagged_ids)} of {len(golds)})",
+              file=prose_stream)
     if args.flagged_out:
-        print(f"flagged golds -> {args.flagged_out} ({len(flagged_ids)})")
+        print(f"flagged golds -> {args.flagged_out} ({len(flagged_ids)})",
+              file=prose_stream)
+    if getattr(args, "junit_out", None):
+        from ..ci_formats import gate_to_junit_xml, write_junit_xml
+        write_junit_xml(args.junit_out, gate_to_junit_xml(findings))
+        print(f"junit xml -> {args.junit_out}", file=prose_stream)
     _record_sql_spend(args, executor)
     # Non-zero so a CI step fails when the answer key has defects.
     # non-zero on a defect is deliberate, so a CI step can guard on it. It also
@@ -522,7 +481,7 @@ def _cmd_audit_golds(args: argparse.Namespace) -> int:
 
 
 def _cmd_arms(args: argparse.Namespace) -> int:
-    from ..export import build_arms, read_spec
+    from ..export import build_arms
     from ..runners.ca_api import build_inline_context
 
     spec = _spec_for(args)
@@ -991,11 +950,9 @@ def _record_round_workspace_artifacts(
 
 
 def _cmd_round(args: argparse.Namespace) -> int:
-    from ..confirm import confirm_paid
-    from ..export import build_arms, read_spec
+    from ..export import build_arms
     from ..power import DEFAULT_TARGET_POINTS
     from ..round import Gold, free_gates, run
-    from ..runners.ca_api import CaApiRunner
 
     # Validate project config and merge policy upfront before any paid calls.
     from ..attest import validate_policy_config
@@ -1017,6 +974,16 @@ def _cmd_round(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"invalid merge policy in contextlift.yaml: {exc}", file=sys.stderr)
             return 2
+
+    if not getattr(args, "db", None):
+        print("round needs --db (SQLite, DuckDB, bq://, postgresql://, snowflake://, or databricks://)", file=sys.stderr)
+        return 2
+    try:
+        parse_db_spec(args.db)
+    except ValueError as exc:
+        from ..workspace import redact_uri_secrets
+        print(f"invalid --db: {redact_uri_secrets(str(exc))}", file=sys.stderr)
+        return 2
 
     # Project access is an intent guard, so it is set before any gate or
     # executor is constructed. An API key must not change this decision.
@@ -1364,6 +1331,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
         gold_cache_path,
         args.db,
         hash_only=bool(getattr(args, "hash_only_cache", False)),
+        json_mode=bool(getattr(args, "json", False)),
     )
     per_call_usd = (
         getattr(args, "usd_per_call", None)
@@ -1437,6 +1405,12 @@ def _cmd_round(args: argparse.Namespace) -> int:
         # run by `_open_gold_cache`'s own measurement, so losing it to an
         # exception costs more than the model spend it exists to protect.
         save_gold_cache()
+        close_exec = getattr(round_executor, "close", None)
+        if callable(close_exec):
+            try:
+                close_exec()
+            except Exception:  # noqa: BLE001
+                pass
     gold_error_ids = sorted({
         str(r.id).split("#")[0]
         for rep in (
@@ -1553,6 +1527,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
                 for row in result.rows
             )
         print(f"  wrote {out} ({len(result.rows)} scored rows)")
+    round_out_payload: dict | None = None
     if args.out:
         holdout_ci = (
             result.holdout.lift_interval()
@@ -1589,7 +1564,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
             (result.holdout.pareto if result.holdout is not None else None)
             or (result.curate.pareto if result.curate is not None else None)
         )
-        pathlib.Path(args.out).write_text(json.dumps({
+        round_out_payload = {
             "round": {
                 "verdict": result.verdict.word,
                 "reason": result.verdict.reason,
@@ -1651,9 +1626,8 @@ def _cmd_round(args: argparse.Namespace) -> int:
             },
             "pareto": round_pareto,
             "gates": [list(g.as_tuple()) for g in result.gates],
-        }, indent=1))
-        print(f"\n  wrote {args.out}")
-    if getattr(args, "workspace", None) and result.curate is not None:
+        }
+    if getattr(args, "workspace", None) and (result.curate is not None or result.holdout is not None):
         recorded_ctx_sha = _record_round_workspace_artifacts(
             pathlib.Path(args.workspace),
             args,
@@ -1673,6 +1647,7 @@ def _cmd_round(args: argparse.Namespace) -> int:
     # policy from contextlift.yaml (fail-closed; never swallowed), and emit
     # optional OTLP JSON export (isolated best-effort telemetry).
     policy_failed = False
+    pol: dict | None = None
     from ..attest import build_attestation, build_otel_export, write_attestation
     from ..ablate import safety as compute_safety
     from ..io_atomic import atomic_write_json
@@ -1704,6 +1679,17 @@ def _cmd_round(args: argparse.Namespace) -> int:
             else None
         )
         leak_gate_ok = all(g.passed for g in result.gates if g.name == "leak")
+        primary_pareto = getattr(primary_ab, "pareto", None) if primary_ab is not None else None
+        cost_delta_usd = (
+            primary_pareto.get("cost_delta_usd")
+            if isinstance(primary_pareto, dict)
+            else None
+        )
+        latency_delta_ms = (
+            primary_pareto.get("latency_delta_ms")
+            if isinstance(primary_pareto, dict)
+            else None
+        )
         att_doc = build_attestation(
             verdict=result.verdict.word,
             safety=h_safety.word if h_safety is not None else "UNKNOWN",
@@ -1735,6 +1721,9 @@ def _cmd_round(args: argparse.Namespace) -> int:
             gate_defects=len(gold_error_ids),
             leak_clean=leak_gate_ok,
             lint_clean=not result.lint_refusals,
+            k_reps=result.k_repeats,
+            cost_delta_usd=cost_delta_usd,
+            latency_delta_ms=latency_delta_ms,
             spec_path=getattr(args, "spec", None),
             golds_path=getattr(args, "golds", None),
             holdout_ids=result.holdout_ids,
@@ -1765,21 +1754,22 @@ def _cmd_round(args: argparse.Namespace) -> int:
             except Exception as exc:  # noqa: BLE001 - optional telemetry export only
                 print(f"  warning: otel export failed: {exc}", file=sys.stderr)
         pol = att_doc.get("policy") or {}
-        if args.out and pol.get("enforced"):
-            try:
-                round_out_path = pathlib.Path(args.out)
-                if round_out_path.is_file():
-                    round_payload = json.loads(round_out_path.read_text(encoding="utf-8"))
-                    if isinstance(round_payload, dict):
-                        round_payload["policy"] = pol
-                        round_out_path.write_text(json.dumps(round_payload, indent=1), encoding="utf-8")
-            except (OSError, ValueError):
-                pass
         if pol.get("enforced") and not pol.get("passed"):
             policy_failed = True
             print("\nmerge policy FAILED:")
             for v in pol.get("violations") or []:
                 print(f"  - {v}")
+
+    if args.out and round_out_payload is not None:
+        if isinstance(pol, dict) and pol.get("enforced"):
+            round_out_payload["policy"] = pol
+        atomic_write_json(args.out, round_out_payload, indent=1)
+        print(f"\n  wrote {args.out}")
+
+    if getattr(args, "junit_out", None):
+        from ..ci_formats import round_to_junit_xml, write_junit_xml
+        write_junit_xml(args.junit_out, round_to_junit_xml(result, policy=pol))
+        print(f"  junit xml -> {args.junit_out}")
 
     if getattr(args, "json", False):
         h_ci_extra = (
@@ -1843,17 +1833,35 @@ def _cmd_classes(args: argparse.Namespace) -> int:
         spec = rename_tables(spec, mapping)
     _control, treatment = build_arms(spec, args.tables, args.model)
 
+    def _resolve_working_ids(all_ids: list[str]) -> list[str]:
+        curate_file = getattr(args, "curate_ids", None)
+        if not curate_file and getattr(args, "workspace", None):
+            ws_curate = pathlib.Path(args.workspace) / "curate_ids.txt"
+            if ws_curate.is_file():
+                curate_file = str(ws_curate)
+        if curate_file:
+            _require_file(curate_file, "the working id file (--curate-ids)")
+            known = set(all_ids)
+            loaded = [
+                line.strip()
+                for line in pathlib.Path(curate_file).read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            return [qid for qid in loaded if qid in known]
+        return split_golds(all_ids, args.holdout_share, args.seed)[0]
+
     working = args.working
     if working is None and args.golds:
         _require_file(args.golds, "the gold set CSV (--golds)")
-        from ..leakage import split_golds
-        ids = [row["id"] for row in csv.DictReader(open(args.golds, newline=""))]
-        working = len(split_golds(ids, args.holdout_share, args.seed)[0])
+        with open(args.golds, newline="", encoding="utf-8-sig") as _gh:
+            ids = [row["id"] for row in csv.DictReader(_gh)]
+        working = len(_resolve_working_ids(ids))
     if working is None:
         print("give --golds or --working N: the refusal below 100 working "
               "questions needs to know how many there are")
         return 2
 
+    k_reps = max(1, int(getattr(args, "k", 1) or 1))
     removed = ladder(treatment)
     print("")
     print(f"  full arm {treatment.arm_id}")
@@ -1861,7 +1869,8 @@ def _cmd_classes(args: argparse.Namespace) -> int:
     if removed:
         print("")
         print(f"  cost: {len(removed)} more arm(s) over {working} question(s), "
-              f"which is {len(removed) * working} more model calls per repeat")
+              f"which is {len(removed) * working} more model calls per repeat"
+              + (f" ({len(removed) * working * k_reps} at K={k_reps})" if k_reps > 1 else ""))
     if not args.run or not removed:
         return 0
 
@@ -1869,9 +1878,7 @@ def _cmd_classes(args: argparse.Namespace) -> int:
     # questions, and the held-out set is read once per round; spending that
     # one read on a diagnostic is how a holdout becomes practice questions.
     from ..classes import price, priced_text
-    from ..confirm import confirm_paid
     from ..harness import evaluate
-    from ..leakage import split_golds
     from ..round import Gold, _ask_arm, _lookups, _read_checkpoint
 
     if getattr(args, "project", None):
@@ -1884,17 +1891,16 @@ def _cmd_classes(args: argparse.Namespace) -> int:
     executor = _executor_for(args, args.row_cap)
 
     _require_file(args.golds, "the gold set CSV (--golds)")
-    with open(args.golds, newline="", encoding="utf-8") as _gold_handle:
+    with open(args.golds, newline="", encoding="utf-8-sig") as _gold_handle:
         _gold_rows = list(csv.DictReader(_gold_handle))
     golds = [Gold(row["id"], row["question"], row["gold_sql"])
              for row in _gold_rows]
-    working_ids, _held = split_golds([g.id for g in golds],
-                                     args.holdout_share, args.seed)
+    working_ids = _resolve_working_ids([g.id for g in golds])
     subset = [g for g in golds if g.id in set(working_ids)]
 
     runner = _make_runner(args, "the classes chat calls", allow_csv=False)
     sheet = runner.cost_sheet(n_questions=len(subset),
-                              n_arms=len(removed) + 1, k=1)
+                              n_arms=len(removed) + 1, k=k_reps)
     print("")
     print(sheet.line())
     budget_stop = _check_sheet_budget(args, sheet, "classes")
@@ -1935,13 +1941,13 @@ def _cmd_classes(args: argparse.Namespace) -> int:
 
     from ..round import BudgetExceeded
     try:
-        full_rows = _ask_arm(subset, treatment, runner.answer, 1, progress,
+        full_rows = _ask_arm(subset, treatment, runner.answer, k_reps, progress,
                              args.checkpoint, done, answers, budget_state)
 
         arm_rows_by_name = {}
         looked_up: set[str] = set()
         for item in removed:
-            arm_rows = _ask_arm(subset, item.arm, runner.answer, 1, progress,
+            arm_rows = _ask_arm(subset, item.arm, runner.answer, k_reps, progress,
                                 args.checkpoint, done, answers, budget_state)
             arm_rows_by_name[item.name] = arm_rows
             looked_up |= _lookups(full_rows, arm_rows, answers,
@@ -2011,7 +2017,7 @@ def _cmd_classes(args: argparse.Namespace) -> int:
     # the ledger needs, so the cost comes back for a metadata read rather
     # than another paid round.
     if getattr(args, "cost", False) and args.project:
-        from ..cost import ledger_bytes, per_arm, usd_for_bytes
+        from ..cost import ledger_bytes, per_arm
         # Correctness comes from the scored REPORTS, not from the answer
         # records. THE BUG THIS FIXES, found 2026-09-14 by an outside review:
         # the record built in round.py carries arm, id, pred_sql, citations,
@@ -2067,7 +2073,6 @@ def _bisect_runner(args: argparse.Namespace):
     runner_choice = (getattr(args, "runner", None) or "").strip()
     choice = backend_choice or runner_choice or "ca-api"
     if choice in ("ca-api", "ca_api") and not getattr(args, "project", None):
-        from ..backends import refuse_forbidden_project
         raise SystemExit("bisect needs --project with the CA API runner: "
                          "the chat calls are billed to it")
     return _make_runner(args, "the bisect chat calls", allow_csv=False)
@@ -2089,7 +2094,6 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
     from ..bisect import (DEFAULT_REPS, arms_needed, bisect_question,
                          broke_in_run, record_spent, refusal,
                          report_pass_counts, rules_in, spend_note)
-    from ..confirm import confirm_paid
     from ..round import Gold
 
     _require_file(args.run, "the round's scored rows (--run)")
@@ -2137,13 +2141,13 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
               "two there is nothing to narrow and the round already names it")
         return 0
     per_question = arms_needed(len(rules))
-    # Halving, then one arm to confirm a half found by elimination, then one
-    # arm with the suspect removed to check that removing it fixes the break.
-    most_arms = per_question + 2
+    # Baseline empty-set check, halving, one arm to confirm a half found by
+    # elimination, and one arm with the suspect removed to verify the fix.
+    most_arms = per_question + 3
     print(f"  {len(rules)} rule line(s) -> at most {most_arms} arm(s) per "
-          f"question ({per_question} halving, one to confirm, one to check "
-          f"that removing the suspect fixes it), each asked {k} time(s) and "
-          "decided by a strict majority")
+          f"question (one baseline check, {per_question} halving, one to confirm, "
+          f"one to check that removing the suspect fixes it), each asked {k} "
+          "time(s) and decided by a strict majority")
 
     # The same marker the module strips, not a bare "#": two copies of the
     # repetition convention would disagree the day it changes, and the
@@ -2232,13 +2236,32 @@ def _cmd_bisect(args: argparse.Namespace) -> int:
     # The spent file is written even when nothing was found. The questions
     # were read either way, and a holdout read that goes unrecorded is the
     # leak this flag exists to stop.
+    # Record bisected holdout questions in the workspace holdout ledger and
+    # spent registry so future rounds know these reserved questions were read.
+    ws_dir = getattr(args, "workspace", None)
+    if ws_dir:
+        from ..ledger import record_holdout_read
+        ws_root = pathlib.Path(ws_dir)
+        ws_root.mkdir(parents=True, exist_ok=True)
+        record_holdout_read(
+            ws_root / "holdout_ledger.json",
+            wanted,
+            arm_id=f"bisect:{','.join(sorted(wanted)[:5])}",
+            note=f"bisect read {len(wanted)} broken reserved question(s)",
+        )
+        ws_spent = ws_root / "spent_holdout.txt"
+        record_spent(ws_spent, wanted, _read_spent(ws_spent))
+
     if args.spent_out:
         combined = record_spent(args.spent_out, wanted,
                                 _read_spent(args.spent_out))
         print(f"  {len(combined)} spent id(s) -> {args.spent_out}")
         print("  pass it to `split --spent` so they are never reserved again")
+    elif ws_dir:
+        print(f"  recorded {len(wanted)} spent id(s) in workspace ledger and "
+              f"{pathlib.Path(ws_dir) / 'spent_holdout.txt'}")
     else:
-        print("  no --spent-out given, so nothing recorded these as spent. "
+        print("  no --spent-out or --workspace given, so nothing recorded these as spent. "
               "They have still been read")
     return 0
 
@@ -2317,6 +2340,7 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
             getattr(args, "gold_cache", None),
             args.db,
             hash_only=bool(getattr(args, "hash_only_cache", False)),
+            json_mode=bool(getattr(args, "json", False)),
         )
         cache = cache if cache is not None else {}
         stop = _cost_before_sql(args, executor, _sqls_of_predictions(
@@ -2416,6 +2440,7 @@ def _cmd_attribute(args: argparse.Namespace) -> int:
             getattr(args, "gold_cache", None),
             args.db,
             hash_only=bool(getattr(args, "hash_only_cache", False)),
+            json_mode=bool(getattr(args, "json", False)),
         )
         cache = cache if cache is not None else {}
         stop = _cost_before_sql(args, executor, _sqls_of_predictions(
@@ -2759,6 +2784,7 @@ def _cmd_climb(args: argparse.Namespace) -> int:
             getattr(args, "gold_cache", None),
             args.db,
             hash_only=bool(getattr(args, "hash_only_cache", False)),
+            json_mode=bool(getattr(args, "json", False)),
         )
         cache = cache if cache is not None else {}
         stop = _cost_before_sql(args, executor, _sqls_of_predictions(csv_paths),
@@ -2902,9 +2928,14 @@ def _cmd_lint(args: argparse.Namespace) -> int:
 
     from ..workspace import redact_uri_secrets
 
-    if getattr(args, "json", False):
+    lint_fmt = getattr(args, "fmt", "text") or "text"
+    if lint_fmt == "sarif":
+        from ..ci_formats import dumps_sarif, lint_to_sarif
+        sys.stdout.write(dumps_sarif(lint_to_sarif(report, domain=getattr(args, "domain", None))))
+    elif getattr(args, "json", False):
         print(json.dumps({
             "passed": report.passed,
+            "domain": getattr(args, "domain", None),
             "rules_seen": report.rules_seen,
             "columns_seen": report.columns_seen,
             "skipped": [redact_uri_secrets(s) for s in report.skipped],
@@ -2930,6 +2961,7 @@ def _cmd_triage(args: argparse.Namespace) -> int:
             getattr(args, "gold_cache", None),
             args.db,
             hash_only=bool(getattr(args, "hash_only_cache", False)),
+            json_mode=bool(getattr(args, "json", False)),
         )
         stop = _cost_before_sql(args, executor, _sqls_of_predictions([args.predictions]),
                                 reused=frozenset(cache or ()), workers=workers)

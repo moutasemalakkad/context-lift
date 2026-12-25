@@ -129,7 +129,7 @@ def test_the_schema_step_is_offered_only_where_a_generate_needs_one(tmp_path):
     """A workspace whose predictions were imported never recorded a schema and
     is not waiting on one; the step exists so the page never has to tell the
     reader to go and run a command somewhere else."""
-    from context_lift.loop import shell_line, ALLOWED_COMMANDS, SETUP_STEPS, api_next, is_paid
+    from context_lift.loop import ALLOWED_COMMANDS, SETUP_STEPS, api_next, is_paid
     assert "schema" in ALLOWED_COMMANDS               # the button has to be able to launch it
     assert [k for k, _ in SETUP_STEPS].count("schema") == 1
     assert is_paid("schema", ["--db", "bq://p/d"]) is True     # it scans INFORMATION_SCHEMA
@@ -271,8 +271,9 @@ def test_authorize_is_the_one_place_the_three_launch_rules_live(tmp_path):
     without the workspace name typed."""
     from context_lift.loop import api_next, authorize
     ws = build_workspace(tmp_path)
-    ok = lambda cmds, **kw: authorize(ws, cmds, kw.get("budget"), kw.get("confirmed", False),
-                                      kw.get("unseal"))
+    def ok(cmds, **kw):
+        return authorize(ws, cmds, kw.get("budget"), kw.get("confirmed", False),
+                         kw.get("unseal"))
     assert "not one of the commands" in ok([["rm", "-rf", "/"]])
     assert "inside the workspace" in ok([["gate", "--db", "x.sqlite", "--clean-out", "/tmp/out.csv"]])
     nxt = api_next(ws)

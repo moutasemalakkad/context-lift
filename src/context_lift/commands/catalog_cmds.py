@@ -3,127 +3,29 @@
 """Knowledge Catalog and evaluation room management commands."""
 
 import argparse
-import contextlib
 import csv
-import dataclasses
 import datetime as dt
 import json
 import os
 import pathlib
-import shutil
-import sys
-import time
+import re
 
-from ..confirm import confirm_paid
-from ..ablate import ablate, climb, pool
-from ..attribute import attribute, count_rule_lines_without_identifier, parse_rules
-from ..backends import CredentialsMissing, estimate_cost_usd, price_table
-from ..backends_db import (DEFAULT_MAX_BYTES, NEEDS_DATASET, dataset_names, datasets_to_read,
-                          demand_sql, is_bigquery, make_executor, parse_db_spec, query_log_sql,
-                          describe_tables, schema_text, write_demand, write_query_log)
-from ..executor import (BIGQUERY_PRICE_AS_OF, BIGQUERY_USD_PER_TIB,
-                       CREDENTIAL_REFUSAL_ADVICE, PLATFORM_REFUSAL_ADVICE,
-                       bigquery_usd, is_read_only, not_found_in, parse_bytes)
-from ..examples import build_example_bank, save_bank
-from ..gate import gate, summarize, summarize_warnings
-from ..generate import estimate_run, generate_predictions, write_predictions
-from ..harness import (VERDICT_MEANINGS, subset, EvalReport, evaluate, load_report, rows_needing_judge,
-                      save_report)
-from ..leakage import SPLIT_SEED, check_leakage, split_golds
-from .. import identity
-from ..mine import MinedQuery, PromptQuestionWriter, mine_candidates
-from ..mine import summarize as summarize_candidates
-from ..mine import write_candidates
-from ..mine import CANDIDATE_COLUMNS, candidate_row
-from ..routing import (RoutingReport, evaluate_routing, evaluate_routing_sets,
-                      normalize_table_name)
-from ..triage import triage
 
-from . import common as _common
-from .common import *  # noqa: F401,F403
 from .common import (
-    _UNSET,
-    _across,
-    _add_dataset_scope_flags,
-    _add_run_flags,
-    _add_warehouse_flags,
-    _arm_paths,
-    _byte_size,
     _catalog_store,
     _check_sheet_budget,
-    _checkpoint_ids,
-    _cli_argv,
-    _conclusion_caveats,
-    _cost_before_sql,
-    _emit_json,
-    _executor_for,
     _exit_on_signals,
-    _format_estimate,
-    _format_reconciliation,
-    _format_sql_estimate,
-    _format_sql_time,
-    _golds_ran_at,
-    _holdout_gate,
     _holdout_rows_for,
-    _ids_from_report_or_csv,
-    _ids_in,
-    _is_saved_report,
-    _load_canary_baseline,
     _load_catalog,
-    _load_golds,
-    _load_predictions,
-    _load_predictions_with_meta,
-    _load_question_rows,
-    _load_questions,
-    _load_routing_predictions,
     _make_ca_runner,
-    _make_runner,
-    _manifest_of,
-    _mark,
-    _metadata_scope,
-    _no_spend,
-    _open_gold_cache,
-    _output_tokens_per_call,
     _paid_gate,
-    _print_ceiling,
-    _print_judged_note,
-    _print_not_found_fix,
-    _progress_printer,
-    _push_counts,
     _push_lock_path,
-    _question_ids_of,
-    _read_context_rules,
-    _read_spent,
     _read_table_list,
-    _reconcile,
-    _record_confirmation,
-    _record_judge_spend,
-    _record_sql_spend,
-    _refuse_unheld_ids,
-    _repaint,
-    _report_demand,
     _report_stopped,
     _require_columns,
-    _require_file,
-    _resolve_workers,
-    _retry_note,
     _room_mapping,
-    _routing_mark,
-    _score_for_cli,
-    _scored_against,
-    _service_account_line,
     _short_entry,
-    _spec_for,
-    _split_from_files,
-    _split_ids,
-    _sqls_of_predictions,
     _stderr_line,
-    _tables_scope,
-    _to_json,
-    _unread_holdout_arm_count,
-    _watching,
-    _workspace_db_spec,
-    _workspace_reserved_ids,
     _write_provenance,
 )
 
@@ -214,9 +116,12 @@ def _cmd_catalog_pull(args: argparse.Namespace) -> int:
             return 2
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    out_resolved = out.resolve()
     pages_dir = pathlib.Path(args.pages) if args.pages else None
+    pages_resolved = None
     if pages_dir:
         pages_dir.mkdir(parents=True, exist_ok=True)
+        pages_resolved = pages_dir.resolve()
     joiner = "." if args.name_style == "dot" else "__"
     lengths = []
     pages_written = 0
@@ -225,19 +130,27 @@ def _cmd_catalog_pull(args: argparse.Namespace) -> int:
     for table in tables:
         text = store.document_for(table)
         dataset, _, name = table.rpartition(".")
-        filename = f"{dataset}{joiner}{name}.md" if dataset else f"{name}.md"
+        safe_ds = re.sub(r"[^A-Za-z0-9._-]+", "_", dataset).strip(".") if dataset else ""
+        safe_nm = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip(".") or "table"
+        filename = f"{safe_ds}{joiner}{safe_nm}.md" if safe_ds else f"{safe_nm}.md"
+        out_target = (out / filename).resolve()
+        if not out_target.is_relative_to(out_resolved):
+            raise SystemExit(f"refusing to write catalog output outside {out}: {table!r}")
         if text:                      # no file for nothing: an empty file reads as a document
-            (out / filename).write_text(text)
+            out_target.write_text(text, encoding="utf-8")
         lengths.append((table, len(text)))
         line = f"  {table}: {len(text)} chars" + ("   (nothing found)" if not text else "")
         # the stored aspect, through the same read the push verifies with, for
         # every table and not only for --pages: it is the only thing that says
         # whether a short served body is a thin entry or an unserved page
         overview, note = _stored_overview_of(store, table)
-        if pages_dir:
+        if pages_dir and pages_resolved is not None:
             if overview:
                 page = unstamped(overview)
-                (pages_dir / filename).write_text(page if page.endswith("\n") else page + "\n")
+                page_target = (pages_dir / filename).resolve()
+                if not page_target.is_relative_to(pages_resolved):
+                    raise SystemExit(f"refusing to write overview page outside {pages_dir}: {table!r}")
+                page_target.write_text(page if page.endswith("\n") else page + "\n", encoding="utf-8")
                 pages_written += 1
                 line += f"   overview {len(overview)} chars -> {pages_dir / filename}"
             else:
@@ -417,7 +330,9 @@ def _cmd_catalog_push(args: argparse.Namespace) -> int:
         for key, text in pushed.items():
             entry_name = store.resolve(key)
             if not entry_name:
-                print(f"  {key}: no entry"); failed += 1; continue
+                print(f"  {key}: no entry")
+                failed += 1
+                continue
             pending.append((page_record(key, text, entry_name), stamp(text)[1]))
         mismatch = store.template_mismatch()
         if mismatch:

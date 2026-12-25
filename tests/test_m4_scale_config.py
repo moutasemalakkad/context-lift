@@ -27,7 +27,6 @@ from context_lift.config import (
 )
 from context_lift.generate import estimate_run, generate_predictions, write_predictions
 from context_lift.io_atomic import (
-    FileLock,
     JsonlCheckpoint,
     atomic_write_json,
     atomic_write_text,
@@ -41,7 +40,6 @@ from context_lift.packaged_tools import (
     spec_schema_rows_for,
 )
 from context_lift.push import (
-    PushAlreadyRunning,
     PushLock,
     PushResult,
     release_push_lock,

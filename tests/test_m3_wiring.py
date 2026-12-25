@@ -141,14 +141,26 @@ def _writes_its_own_sql(question_id, question, arm):
 # --- VM-01: a double-negative regression is never overfitting ----------------
 
 def test_a_regression_on_both_halves_is_never_called_overfit():
-    """Working -10 and significant, held out -50 and not significant. The gap
-    is +40 and its interval excludes zero, which is exactly the arithmetic
-    of a fit. It is not one: the context made BOTH halves worse."""
-    curate = _paired("c", broke=20, right=30, wrong=150)
-    holdout = _paired("h", broke=5, right=2, wrong=3)
+    """A context that made BOTH halves worse is a regression, never overfitting.
+
+    Under MOVER over honest Tango CIs:
+    - When working is -10% and held out is -50% (p=0.0625, CI still covers 0),
+      the gap CI honestly includes 0 and never triggers OVERFIT.
+    - When working is -5% and held out is -90% (p<0.05, CI excludes -5%), the
+      gap CI excludes 0 with positive gap, yet verdict is REAL LOSS (never
+      OVERFIT) and the gap line explicitly explains it is not overfitting.
+    """
+    curate_mild = _paired("c", broke=20, right=30, wrong=150)
+    holdout_ns = _paired("h", broke=5, right=2, wrong=3)
+    point_ns, low_ns, _ = generalization_gap(curate_mild, holdout_ns)
+    assert curate_mild.lift < 0 and holdout_ns.lift < curate_mild.lift
+    assert point_ns > 0 and low_ns <= 0.0
+    assert verdict(holdout_ns, curate_mild).word != "OVERFIT"
+
+    curate = _paired("c", broke=10, right=30, wrong=160)
+    holdout = _paired("h", broke=18, right=1, wrong=1)
     point, low, _high = generalization_gap(curate, holdout)
     assert curate.lift < 0 and holdout.lift < curate.lift
-    assert curate.mcnemar.p_value < 0.05 and holdout.mcnemar.p_value >= 0.05
     assert point > 0 and low > 0, "the fixture must reach the branch the guard protects"
 
     word = verdict(holdout, curate).word
@@ -552,11 +564,11 @@ def test_bisect_runs_on_a_non_ca_runner_with_three_answers_per_arm(tmp_path, mon
     assert code == 0, out
     assert "AttributeError" not in out
     assert "breaks q00" in out and '"count"' in out
-    # Two halving arms and one with the suspect removed, three answers each.
+    # Baseline empty-rule check, two halving arms, and one with the suspect removed, three answers each.
     arms = {arm for _qid, arm in fake.CALLS}
-    assert len(arms) == 3
-    assert len(fake.CALLS) == 3 * 3
-    assert "3 arm(s) asked in total, 3 answer(s) each" in out
+    assert len(arms) == 4
+    assert len(fake.CALLS) == 4 * 3
+    assert "4 arm(s) asked in total, 3 answer(s) each" in out
 
 
 def test_bisect_estimate_prices_k_answers_and_refuses_the_csv_runner(tmp_path, monkeypatch, capsys):
@@ -566,10 +578,10 @@ def test_bisect_estimate_prices_k_answers_and_refuses_the_csv_runner(tmp_path, m
     assert main(base + ["--runner", "m3_fake_bisect_runner:Runner", "--estimate-only",
                         "--k", "5"]) == 0
     out = capsys.readouterr().out
-    # 3 rules: two halving arms, one to confirm, one to verify removal.
-    assert "at most 4 arm(s) per question" in out
+    # 3 rules: one baseline empty-rule check, two halving arms, one to confirm, one to verify removal.
+    assert "at most 5 arm(s) per question" in out
     assert "each asked 5 time(s)" in out
-    assert "20 " in out, "the sheet prices 1 question x 4 arms x 5 answers"
+    assert "25 " in out, "the sheet prices 1 question x 5 arms x 5 answers"
 
     with pytest.raises(SystemExit) as refused:
         main(base + ["--runner", "csv", "--estimate-only"])

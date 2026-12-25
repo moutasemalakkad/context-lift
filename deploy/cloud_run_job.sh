@@ -30,11 +30,22 @@ PROJECT="${CONTEXTLIFT_RUN_PROJECT:-}"
 REGION="${CONTEXTLIFT_RUN_REGION:-us-central1}"
 SA="${CONTEXTLIFT_RUN_SA:-}"
 REPO="${CONTEXTLIFT_RUN_REPO:-contextlift}"
+IMAGE_TAG="${CONTEXTLIFT_RUN_TAG:-latest}"
 WORKSPACE_GCS="${CONTEXTLIFT_WORKSPACE_GCS:-}"
+MEMORY="${CONTEXTLIFT_RUN_MEMORY:-2Gi}"
+CPU="${CONTEXTLIFT_RUN_CPU:-2}"
+TASK_TIMEOUT="${CONTEXTLIFT_RUN_TIMEOUT:-3600s}"
+VPC_NETWORK="${CONTEXTLIFT_RUN_VPC_NETWORK:-}"
+VPC_SUBNET="${CONTEXTLIFT_RUN_VPC_SUBNET:-}"
+SECRETS="${CONTEXTLIFT_RUN_SECRETS:-}"
 
 need() {
   [ -n "$PROJECT" ] || { echo "set CONTEXTLIFT_RUN_PROJECT" >&2; exit 2; }
   [ -n "$SA" ] || { echo "set CONTEXTLIFT_RUN_SA, e.g. runner@$PROJECT.iam.gserviceaccount.com" >&2; exit 2; }
+}
+
+need_project() {
+  [ -n "$PROJECT" ] || { echo "set CONTEXTLIFT_RUN_PROJECT" >&2; exit 2; }
 }
 
 # Encode CLI arguments using gcloud's custom list delimiter (^DELIM^...) so
@@ -73,7 +84,7 @@ join_gcloud_args() {
   printf '^%s^%s' "$delim" "$joined"
 }
 
-IMAGE="$REGION-docker.pkg.dev/$PROJECT/$REPO/contextlift:latest"
+IMAGE="$REGION-docker.pkg.dev/$PROJECT/$REPO/contextlift:$IMAGE_TAG"
 JOB="${CONTEXTLIFT_RUN_JOB:-contextlift-job}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -150,6 +161,16 @@ run)    # Everything after `run` (and optional `--workspace-gcs`) is the
     )
   fi
 
+  if [ -n "$VPC_NETWORK" ]; then
+    EXTRA_JOB_FLAGS+=("--network=${VPC_NETWORK}")
+    if [ -n "$VPC_SUBNET" ]; then
+      EXTRA_JOB_FLAGS+=("--subnet=${VPC_SUBNET}")
+    fi
+  fi
+  if [ -n "$SECRETS" ]; then
+    EXTRA_JOB_FLAGS+=("--set-secrets=${SECRETS}")
+  fi
+
   # A stage under scripts/ is as much a part of this pipeline as a CLI verb,
   # and several of them are the only way to run a step (spec_schema,
   # attribute_committed, regate_literals). So one job serves both: a first
@@ -161,10 +182,13 @@ run)    # Everything after `run` (and optional `--workspace-gcs`) is the
   ENCODED_ARGS="$(join_gcloud_args "$@")"
   gcloud run jobs describe "$JOB" --region="$REGION" --project="$PROJECT" \
       >/dev/null 2>&1 && VERB=update || VERB=create
+  if [ "$VERB" = "update" ] && [ -z "$WORKSPACE_GCS" ]; then
+    EXTRA_JOB_FLAGS+=("--clear-volume-mounts" "--clear-volumes")
+  fi
   gcloud run jobs "$VERB" "$JOB" \
       --image="$IMAGE" --region="$REGION" --project="$PROJECT" \
       --service-account="$SA" \
-      --task-timeout=3600s --max-retries=0 --memory=2Gi --cpu=2 \
+      --task-timeout="$TASK_TIMEOUT" --max-retries=0 --memory="$MEMORY" --cpu="$CPU" \
       --set-env-vars="$ENV_VARS" \
       ${EXTRA_JOB_FLAGS[@]+"${EXTRA_JOB_FLAGS[@]}"} \
       --command="$CMD" --args="$ENCODED_ARGS"
@@ -178,13 +202,20 @@ sync)   # Sync a workspace directory between local disk and Cloud Storage.
   ;;
 
 logs)
+  need_project
+  LOG_LIMIT="${2:-80}"
+  if ! [[ "$LOG_LIMIT" =~ ^[0-9]+$ ]] || [ "$LOG_LIMIT" -lt 1 ]; then
+    echo "invalid log limit '$LOG_LIMIT': must be a positive integer" >&2
+    exit 2
+  fi
   gcloud logging read \
     "resource.type=cloud_run_job AND resource.labels.job_name=$JOB" \
-    --project="$PROJECT" --limit="${2:-80}" --format='value(textPayload)'
+    --project="$PROJECT" --limit="$LOG_LIMIT" --format='value(textPayload)'
   ;;
 
 whoami) # Prove the job runs as the SA and not as a person. This is the whole
         # point of the exercise, so it gets its own verb.
+  need_project
   echo "would run as: $SA"
   gcloud run jobs describe "$JOB" --region="$REGION" --project="$PROJECT" \
       --format='value(template.template.serviceAccount)' 2>/dev/null \

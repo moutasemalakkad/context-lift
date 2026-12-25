@@ -27,9 +27,11 @@ from context_lift.pr_summary import (
     load_pr_summary_inputs,
 )
 
+from context_lift.bundle import BUNDLE_HTML_CSP
+
 STRICT_CSP = (
     '<meta http-equiv="Content-Security-Policy" '
-    'content="default-src \'none\'; style-src \'unsafe-inline\';">'
+    f'content="{BUNDLE_HTML_CSP}">'
 )
 
 

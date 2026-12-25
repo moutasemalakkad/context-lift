@@ -8,7 +8,6 @@ API key, no cloud account, and no manual edits.
 """
 from __future__ import annotations
 
-import pathlib
 import shlex
 
 from context_lift import cli, demo

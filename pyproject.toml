@@ -91,7 +91,7 @@ yaml = ["pyyaml>=6"]
 # this project's exact arithmetic against a reference implementation, and it
 # skips identically on every machine, so the suite is not lying about them.
 dev = ["pytest>=8.0", "lkml>=1.3.7", "pyyaml>=6", "google-cloud-dataplex>=2.0",
-       "duckdb>=1.0", "google-cloud-geminidataanalytics>=0.2"]
+       "duckdb>=1.0", "google-cloud-geminidataanalytics>=0.13"]
 
 [tool.hatch.metadata.hooks.custom]
 path = "scripts/hatch_pypi_readme.py"
@@ -117,3 +117,7 @@ packages = ["src/context_lift"]
 # so `pytest` works the same in CI and from a bare checkout.
 pythonpath = ["src", "."]
 testpaths = ["tests"]
+
+[tool.ruff.lint.per-file-ignores]
+# Backwards-compatibility re-export facade for CLI handlers and helpers.
+"src/context_lift/cli.py" = ["F401"]

@@ -60,7 +60,7 @@ def _open_items() -> list[tuple[int, str]]:
             if line.startswith("- [ ] ")]
 
 
-pytestmark = pytest.mark.skipif(
+_needs_checklist = pytest.mark.skipif(
     not CHECKLIST or not pathlib.Path(CHECKLIST).is_file(),
     reason=("needs CONTEXTLIFT_CHECKLIST pointing at an external planning board "
             "(checklist.md), which lives outside this repo"))
@@ -70,6 +70,7 @@ def _verbs() -> set[str]:
     return set(_build_parser()._subparsers._group_actions[0].choices)
 
 
+@_needs_checklist
 def test_the_board_parses_into_items_at_all():
     """The guard on every check below: if the parser finds nothing, they all
     pass on an empty list and the board is unchecked.
@@ -95,6 +96,7 @@ def _done_items() -> list[tuple[int, str]]:
             if line.lower().startswith("- [x] ")]
 
 
+@_needs_checklist
 def test_every_verb_a_DONE_item_names_exists():
     """The check that has no ambiguity, and it is the inverse of the one you
     would reach for first.
@@ -122,6 +124,7 @@ def test_every_verb_a_DONE_item_names_exists():
           "looking.")
 
 
+@_needs_checklist
 def test_every_path_an_open_item_names_is_on_disk():
     bad = []
     for number, line in _open_items():
@@ -134,6 +137,7 @@ def test_every_path_an_open_item_names_is_on_disk():
           "there, say where it went.")
 
 
+@_needs_checklist
 def test_no_open_item_still_names_the_deleted_project_name():
     """The specific drift that caused this file. The 2026-09-13 rename moved the package to
     `context_lift`, the command to `contextlift` and 11 `TRUENESS_*`
@@ -156,6 +160,7 @@ _DEAD_COMMAND = re.compile(r"`trueness[ `]|uv run trueness |"
                            r"\.claude/skills/trueness|\.gemini/extensions/trueness")
 
 
+@_needs_checklist
 def test_no_line_anywhere_names_a_command_the_rename_deleted():
     """The gap that let M16's heading keep `trueness ask` for a week.
 

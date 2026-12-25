@@ -136,8 +136,8 @@ QUOTED_TODAY = [
 
 
 @pytest.mark.parametrize("name,line", QUOTED_TODAY,
-                         ids=[f"{n.split('.')[0]}:{l[:34]}"
-                              for n, l in QUOTED_TODAY])
+                         ids=[f"{n.split('.')[0]}:{ln[:34]}"
+                              for n, ln in QUOTED_TODAY])
 def test_today_sections_quote_their_run_verbatim(name, line, case_study):
     path = TODAY / name
     assert path.is_file(), f"{name} is missing, so the prose cites nothing"
@@ -278,7 +278,7 @@ def _flat(text: str) -> str:
 
 
 @pytest.mark.parametrize("name,line", PERTURB,
-                         ids=[f"{n.split('.')[0][:18]}:{l[:28]}" for n, l in PERTURB])
+                         ids=[f"{n.split('.')[0][:18]}:{ln[:28]}" for n, ln in PERTURB])
 def test_the_perturbation_rows_are_quoted_from_their_run(name, line, case_study):
     path = TODAY / name
     assert path.is_file(), f"{name} is missing"

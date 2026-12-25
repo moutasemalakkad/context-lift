@@ -29,13 +29,10 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 import uuid
-import webbrowser
 
-from .ablate import climb, pool, safety_word
+from .ablate import climb, pool
 from .bundle import GATE_MEANINGS, _arm_material, collect, holdout_readings
-from .contextmap import build_map, parse_schema
 from .review import answer_key_caveat
 from .triage import BUCKET_MEANINGS, COLUMN_COUNT, DID_NOT_RUN, ROW_COUNT, WRONG_VALUES, triage
 from .workspace import (answer_key_review, fully_scored, has_context, input_paths, only_holdout,
@@ -94,7 +91,9 @@ def _holdout_result(workspace: pathlib.Path, index: dict) -> dict | None:
     # by clock, not by run id: two runs of the same second differ only by the
     # command in the id, and "ablate" sorts before "score"
     runs_by_id = {r["run_id"]: r for r in index["runs"]}
-    started = lambda run_id: runs_by_id[run_id]["started_at"] or run_id
+
+    def started(run_id: str) -> str:
+        return runs_by_id[run_id]["started_at"] or run_id
     readings.sort(key=lambda r: r.get("started_at") or "")
     chosen = None
     for arm in index["arms"]:
@@ -676,8 +675,17 @@ SQL_COMMANDS = ("score", "gate", "triage", "ablate", "attribute", "climb", "mine
                 "schema", "profile", "draft-context", "log")
 
 
+def _last_flag_value(args: list[str], flag: str) -> str | None:
+    tokens = split_flags(args)
+    found: str | None = None
+    for idx, tok in enumerate(tokens):
+        if tok == flag and idx + 1 < len(tokens):
+            found = tokens[idx + 1]
+    return found
+
+
 def db_of(args: list[str]) -> str | None:
-    return args[args.index("--db") + 1] if "--db" in args and args.index("--db") + 1 < len(args) else None
+    return _last_flag_value(args, "--db")
 
 
 def generate_flags(db: str | None) -> list[str]:
@@ -688,8 +696,17 @@ def generate_flags(db: str | None) -> list[str]:
     a different variable that is often unset, so a proposal without
     `--project` failed at the first call."""
     flags: list[str] = []
-    if (db or "").startswith("bq://"):
+    low = (db or "").lower()
+    if low.startswith("bq://"):
         flags += ["--dialect", "BigQuery"]
+    elif low.startswith("duckdb://") or low.endswith((".duckdb", ".ddb")):
+        flags += ["--dialect", "DuckDB"]
+    elif low.startswith(("postgresql://", "postgres://")):
+        flags += ["--dialect", "PostgreSQL"]
+    elif low.startswith("snowflake://"):
+        flags += ["--dialect", "Snowflake"]
+    elif low.startswith("databricks://"):
+        flags += ["--dialect", "Databricks"]
     project = os.environ.get("CONTEXTLIFT_PROJECT")
     if project:
         flags += ["--project", project]
@@ -703,7 +720,7 @@ def is_paid(command: str, args: list[str]) -> bool:
     if "--estimate-only" in args:
         return False
     if command == "generate":
-        backend = args[args.index("--backend") + 1] if "--backend" in args else "gemini"
+        backend = _last_flag_value(args, "--backend") or "gemini"
         return backend != "echo"
     if command == "score" and "--judge-gemini" in args:
         return True
@@ -949,7 +966,7 @@ def discover(workspace: pathlib.Path) -> dict:
                     if "candidate" in name_lower or ("keep" in fields and "reason" in fields):
                         continue
                     csvs.append((0 if "question" in fields else 1, path))
-            elif path.suffix in (".sqlite", ".db", ".sqlite3"):
+            elif path.suffix in (".duckdb", ".ddb", ".sqlite", ".db", ".sqlite3"):
                 dbs.append(path)
             elif path.name == "catalog.txt":
                 catalogs.append(path)
@@ -968,7 +985,8 @@ def discover(workspace: pathlib.Path) -> dict:
     if catalogs:
         found["catalog"] = str(catalogs[0].relative_to(workspace))
     if dbs and not found["db"]:
-        found["db"] = str(dbs[0].relative_to(workspace))
+        rel_db = str(dbs[0].relative_to(workspace))
+        found["db"] = f"duckdb://{rel_db}" if dbs[0].suffix in (".duckdb", ".ddb") else rel_db
     return found
 
 
@@ -1850,7 +1868,8 @@ def api_next(
     key_caveat = answer_key_caveat((answer_key_review(index["runs"]) or {}).get("summary"),
                                    [a["model"] for a in index["arms"]
                                     if a.get("backend") != "command" and a.get("model")])
-    with_key_caveat = (lambda why: why + (f". Caveat: {key_caveat}" if key_caveat else ""))
+    def with_key_caveat(why: str) -> str:
+        return why + (f". Caveat: {key_caveat}" if key_caveat else "")
     reading = _holdout_result(workspace, index)
     if reading and reading.get("kind") == "ablate":
         # the reserved questions have been read: the loop has an end. It used
@@ -1876,8 +1895,7 @@ def api_next(
                          + ([{"kind": "machine",
                               "label": "See what each question has done across "
                                        f"all {rounds_closed} rounds",
-                              "argvs": [["history", "--workspace", str(workspace),
-                                         "--out", "history.csv"]],
+                              "argvs": [["history", "--out", "history.csv"]],
                               "confirm": [], "goes_to": "#history", "runnable": True,
                               "paid": False, "touches_holdout": False,
                               "label_note": "free, no cloud call. A question broken in "

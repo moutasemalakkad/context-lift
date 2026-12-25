@@ -27,7 +27,33 @@ on the dataset holding the customer's data, and that is their call, not ours.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+
+_BQ_PROJECT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$")
+_BQ_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,127}$")
+_BQ_LOCATION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _validate_bq_project(value: str, label: str = "project") -> str:
+    val = (value or "").strip()
+    if not _BQ_PROJECT_RE.fullmatch(val):
+        raise ValueError(f"invalid BigQuery {label} identifier: {value!r}")
+    return val
+
+
+def _validate_bq_ident(value: str, label: str = "identifier") -> str:
+    val = (value or "").strip()
+    if not _BQ_IDENT_RE.fullmatch(val):
+        raise ValueError(f"invalid BigQuery {label} identifier: {value!r}")
+    return val
+
+
+def _validate_bq_location(value: str) -> str:
+    val = (value or "").strip()
+    if not _BQ_LOCATION_RE.fullmatch(val):
+        raise ValueError(f"invalid BigQuery location: {value!r}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -71,10 +97,14 @@ class Plan:
 
 
 def _parts(table: str) -> tuple[str, str, str]:
-    pieces = table.split(".")
+    pieces = (table or "").split(".")
     if len(pieces) != 3:
         raise ValueError(f"a table needs project.dataset.table, got {table!r}")
-    return pieces[0], pieces[1], pieces[2]
+    return (
+        _validate_bq_project(pieces[0], "table project"),
+        _validate_bq_ident(pieces[1], "dataset"),
+        _validate_bq_ident(pieces[2], "table"),
+    )
 
 
 def view_name(eval_project: str, eval_dataset: str, table: str) -> str:
@@ -84,6 +114,8 @@ def view_name(eval_project: str, eval_dataset: str, table: str) -> str:
     on one estate carry the same table name often enough that a collision
     would silently point two views at one table.
     """
+    _validate_bq_project(eval_project, "eval_project")
+    _validate_bq_ident(eval_dataset, "eval_dataset")
     _, dataset, name = _parts(table)
     return f"{eval_project}.{eval_dataset}.{dataset}__{name}"
 
@@ -98,6 +130,9 @@ def plan(eval_project: str, eval_dataset: str, tables: list[str],
     """
     if not tables:
         raise ValueError("name at least one production table")
+    eval_project = _validate_bq_project(eval_project, "eval_project")
+    eval_dataset = _validate_bq_ident(eval_dataset, "eval_dataset")
+    location = _validate_bq_location(location)
     steps = [Step(
         what=f"create the evaluation dataset in {eval_project}",
         needs="bigquery.datasets.create on the evaluation project",

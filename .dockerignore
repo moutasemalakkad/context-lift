@@ -16,4 +16,11 @@ work/
 **/__pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+.claude/
+.gemini/
+.github/
+packages/
+uv.lock
+*.egg-info/
 tests/

@@ -14,8 +14,15 @@
 ARG PYTHON_IMAGE=python:3.12.8-slim-bookworm
 FROM ${PYTHON_IMAGE}
 
-# Cloud extras only. The core is stdlib, and `dev` belongs in CI rather than
-# in an image that runs paid rounds.
+ARG EXTRAS=bigquery,ca,catalog,yaml,gemini,lookml,duckdb,postgres,snowflake,databricks
+
+LABEL org.opencontainers.image.title="contextlift" \
+      org.opencontainers.image.description="Context CI for AI SQL agents, semantic layers, and enterprise warehouses" \
+      org.opencontainers.image.source="https://github.com/moutasemalakkad/context-lift" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# Cloud and warehouse extras only. The core is stdlib, and `dev` belongs in CI
+# rather than in an image that runs paid rounds.
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -33,7 +40,7 @@ COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY scripts/ ./scripts/
 COPY src/ ./src/
 RUN pip install --no-cache-dir --no-build-isolation \
-    '.[bigquery,ca,catalog,yaml,gemini,lookml,duckdb]'
+    ".[$EXTRAS]"
 
 # Run as a dedicated non-root user with a writable /workspace mount point for
 # local runs and Cloud Storage volume mounts.

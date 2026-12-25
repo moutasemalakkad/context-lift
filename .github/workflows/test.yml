@@ -12,12 +12,18 @@ on:
   # there was no way to re-run the workflow without inventing a commit.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     env:
-      # the floor in pyproject.toml; a break here is one a user would hit
-      UV_PYTHON: "3.10"
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       # the scan reads `git log --all -p`, so it needs the whole history
       - uses: actions/checkout@v4
@@ -29,10 +35,15 @@ jobs:
       - name: install
         run: make install
 
+      - name: lint (ruff)
+        if: matrix.python-version == '3.12'
+        run: uvx ruff check src packages scripts tests
+
       - name: test
         run: make test
 
       - name: verify host guides, docs site build, and tracked secret scan
+        if: matrix.python-version == '3.10'
         run: |
           uv run python scripts/sync_host_guides.py --check
           uv run python scripts/build_site.py --out /tmp/site-check
@@ -43,6 +54,7 @@ jobs:
       # secret. With no secret the scan says it scanned nothing and exits 0,
       # so a fork or a first clone stays green.
       - name: write the customer-string patterns, when the secret is set
+        if: matrix.python-version == '3.10'
         env:
           SECRET_PATTERNS: ${{ secrets.SECRET_PATTERNS }}
         run: |
@@ -70,8 +82,11 @@ jobs:
       # while reading zero lines. That is the same silent pass the missing
       # pattern file used to produce.
       - name: scan what this change adds
+        if: matrix.python-version == '3.10'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          BASE="$BASE_SHA"
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             echo "no base commit for this event (first push or a new branch);"
             echo "scanning the last commit instead"

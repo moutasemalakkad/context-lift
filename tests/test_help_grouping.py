@@ -11,7 +11,6 @@ unavailable. Nothing is renamed and nothing is removed.
 """
 from __future__ import annotations
 
-import argparse
 import io
 import contextlib
 

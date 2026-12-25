@@ -42,6 +42,21 @@ on:
         required: false
         type: string
         default: "1"
+      timeout:
+        description: "Per-query SQL execution timeout in seconds (default 60)"
+        required: false
+        type: string
+        default: "60"
+      k:
+        description: "Repetitions per question for contextlift round (default 1)"
+        required: false
+        type: string
+        default: "1"
+      max-bytes:
+        description: "Optional BigQuery byte ceiling (e.g. 1GB) for gate and round"
+        required: false
+        type: string
+        default: ""
       target-lift:
         description: "Optional minimum resolvable lift threshold in percentage points for contextlift round"
         required: false
@@ -104,15 +119,26 @@ jobs:
         env:
           CL_EXTRAS_RAW: ${{ inputs.extras }}
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
           if [ "$CL_EXTRAS_RAW" = "none" ]; then
             CL_EXTRAS=""
           elif [ -n "$CL_EXTRAS_RAW" ]; then
+            if ! [[ "$CL_EXTRAS_RAW" =~ ^[a-z0-9_,-]+$ ]]; then
+              echo "::error::Invalid extras input '$CL_EXTRAS_RAW': only lowercase extra names and commas are allowed." >&2
+              exit 2
+            fi
             CL_EXTRAS="$CL_EXTRAS_RAW"
           else
             CL_EXTRAS="duckdb,yaml"
           fi
-          if [ -n "$CL_EXTRAS" ]; then
+          if [ -f pyproject.toml ] && grep -q '^name = "contextlift"' pyproject.toml; then
+            if [ -n "$CL_EXTRAS" ]; then
+              python -m pip install -e ".[$CL_EXTRAS]"
+            else
+              python -m pip install -e .
+            fi
+          elif [ -n "$CL_EXTRAS" ]; then
             python -m pip install "contextlift[$CL_EXTRAS]"
           else
             python -m pip install contextlift
@@ -157,26 +183,40 @@ jobs:
           DB_PATH: ${{ inputs.db-path || '' }}
           RUNNER: ${{ inputs.runner || '' }}
           BUDGET: ${{ inputs.budget || '1' }}
+          TIMEOUT: ${{ inputs.timeout || '60' }}
+          K_REPS: ${{ inputs.k || '1' }}
+          MAX_BYTES: ${{ inputs.max-bytes || '' }}
           TARGET_LIFT: ${{ inputs.target-lift || '' }}
           SIGN_KEY: ${{ secrets.sign-key || '' }}
           STRICT_REPORT: ${{ inputs.strict-report || '' }}
         run: |
+          set -euo pipefail
+          if [ -n "$SIGN_KEY" ]; then
+            echo "::add-mask::$SIGN_KEY"
+          fi
           mkdir -p .contextlift-ci
           GATE_EXIT=0
           ROUND_EXIT=0
           if [ -n "$GOLDS_CSV" ] && [ -f "$GOLDS_CSV" ] && [ -n "$DB_PATH" ]; then
+            GATE_ARGS=(gate --db "$DB_PATH" --golds "$GOLDS_CSV" --timeout "${TIMEOUT:-60}" --json)
+            if [ -n "$MAX_BYTES" ]; then
+              GATE_ARGS+=(--max-bytes "$MAX_BYTES")
+            fi
             set +e
-            contextlift gate --db "$DB_PATH" --golds "$GOLDS_CSV" --timeout 60 --json > .contextlift-ci/gate.json
+            contextlift "${GATE_ARGS[@]}" > .contextlift-ci/gate.json
             GATE_EXIT=$?
             set -e
           fi
           if [ -z "$STRICT_REPORT" ] && [ -n "$RUNNER" ] && [ -n "$GOLDS_CSV" ] && [ -f "$GOLDS_CSV" ] && [ -n "$DB_PATH" ]; then
-            ROUND_ARGS=(--workspace .contextlift-ci/ws round --db "$DB_PATH" --spec "$SPEC_DIR" --golds "$GOLDS_CSV" --runner "$RUNNER" --yes --budget "${BUDGET:-1}" --out .contextlift-ci/round.json --attestation-out .contextlift-ci/attestation.json)
+            ROUND_ARGS=(--workspace .contextlift-ci/ws round --db "$DB_PATH" --spec "$SPEC_DIR" --golds "$GOLDS_CSV" --runner "$RUNNER" --timeout "${TIMEOUT:-60}" --k "${K_REPS:-1}" --yes --budget "${BUDGET:-1}" --out .contextlift-ci/round.json --attestation-out .contextlift-ci/attestation.json)
             if [ -n "$DOMAIN" ]; then
               ROUND_ARGS+=(--domain "$DOMAIN")
             fi
             if [ -n "$TARGET_LIFT" ]; then
               ROUND_ARGS+=(--target-lift "$TARGET_LIFT")
+            fi
+            if [ -n "$MAX_BYTES" ]; then
+              ROUND_ARGS+=(--max-bytes "$MAX_BYTES")
             fi
             set +e
             if [ -n "$SIGN_KEY" ]; then
@@ -196,22 +236,36 @@ jobs:
           TOLERATE_REPORT: ${{ inputs.tolerate-report || '' }}
           DOMAIN: ${{ inputs.domain || '' }}
         run: |
-          SUMMARY_ARGS=(--lint .contextlift-ci/lint.json --out .contextlift-ci/pr_summary.md)
-          if [ -f .contextlift-ci/gate.json ]; then
+          set -euo pipefail
+          is_valid_json() {
+            python - "$1" <<'PY' >/dev/null 2>&1
+          import json, pathlib, sys
+          json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          PY
+          }
+          SUMMARY_ARGS=(--out .contextlift-ci/pr_summary.md)
+          if [ -f .contextlift-ci/lint.json ] && is_valid_json .contextlift-ci/lint.json; then
+            SUMMARY_ARGS+=(--lint .contextlift-ci/lint.json)
+          fi
+          if [ -f .contextlift-ci/gate.json ] && is_valid_json .contextlift-ci/gate.json; then
             SUMMARY_ARGS+=(--safety .contextlift-ci/gate.json)
           fi
-          if [ -n "$STRICT_REPORT" ] && [ -f "$STRICT_REPORT" ]; then
+          if [ -n "$STRICT_REPORT" ] && [ -f "$STRICT_REPORT" ] && is_valid_json "$STRICT_REPORT"; then
             SUMMARY_ARGS+=(--report "$STRICT_REPORT")
-          elif [ -f .contextlift-ci/round.json ]; then
+          elif [ -f .contextlift-ci/round.json ] && is_valid_json .contextlift-ci/round.json; then
             SUMMARY_ARGS+=(--report .contextlift-ci/round.json)
           fi
-          if [ -n "$TOLERATE_REPORT" ] && [ -f "$TOLERATE_REPORT" ]; then
+          if [ -n "$TOLERATE_REPORT" ] && [ -f "$TOLERATE_REPORT" ] && is_valid_json "$TOLERATE_REPORT"; then
             SUMMARY_ARGS+=(--tolerate-report "$TOLERATE_REPORT")
           fi
           if [ -n "$DOMAIN" ]; then
             SUMMARY_ARGS+=(--domain "$DOMAIN")
           fi
-          contextlift pr-summary --format markdown "${SUMMARY_ARGS[@]}"
+          if [ "${#SUMMARY_ARGS[@]}" -gt 2 ]; then
+            contextlift pr-summary --format markdown "${SUMMARY_ARGS[@]}"
+          else
+            printf '<!-- contextlift-pr-summary -->\n### Context-Lift CI\n\nCheck exited before producing structured JSON output. Inspect workflow logs.\n' > .contextlift-ci/pr_summary.md
+          fi
           cat .contextlift-ci/pr_summary.md
           cat .contextlift-ci/pr_summary.md >> "$GITHUB_STEP_SUMMARY"
 

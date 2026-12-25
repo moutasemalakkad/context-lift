@@ -27,7 +27,6 @@ from typing import Any
 
 from .export import Spec, read_spec
 from .harness import EvalReport, load_report
-from .io_atomic import atomic_write_text
 from .leakage import check_leakage
 from .lint import lint, lint_with_db
 from .runners.command import safe_subprocess_env
@@ -132,6 +131,7 @@ def _screen_candidate(
     proposed_line: str,
     *,
     db: str | None = None,
+    executor: Any | None = None,
     holdout_golds: list[tuple[str, str, str]] | None = None,
 ) -> tuple[bool, list[str], bool, list[str], str]:
     """Screen a candidate rule line through lint (+ optional --db) and check_leakage."""
@@ -158,7 +158,12 @@ def _screen_candidate(
         examples=spec.examples,
         relationships=spec.relationships,
     )
-    lrep = lint_with_db(trial_spec, db=db) if db else lint(trial_spec)
+    if executor is not None:
+        lrep = lint_with_db(trial_spec, executor=executor, db=db)
+    elif db:
+        lrep = lint_with_db(trial_spec, db=db)
+    else:
+        lrep = lint(trial_spec)
     lint_notes = [f"[{f.severity}] {f.check}: {f.detail}" for f in lrep.findings]
 
     leak_clean = True
@@ -240,18 +245,29 @@ def suggest_patches(
             ],
             "tables": sorted(spec.schemas),
         }
-        proc = subprocess.run(
-            shlex.split(proposer_cmd, posix=(os.name != "nt")),
-            shell=False,
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=safe_subprocess_env(pass_env),
-            timeout=60,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            data = json.loads(proc.stdout)
+        try:
+            proc = subprocess.run(
+                shlex.split(proposer_cmd, posix=(os.name != "nt")),
+                shell=False,
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=safe_subprocess_env(pass_env),
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(f"proposer command timed out after 60s: {exc.cmd}") from exc
+        except OSError as exc:
+            raise SystemExit(f"failed to launch proposer command: {exc}") from exc
+        if proc.returncode != 0:
+            err = (proc.stderr or "").strip()[:240]
+            raise SystemExit(f"proposer command exited with code {proc.returncode}: {err}")
+        if proc.stdout.strip():
+            try:
+                data = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"proposer command returned invalid JSON: {exc}") from exc
             for item in (data if isinstance(data, list) else data.get("proposals", [])):
                 if isinstance(item, dict) and item.get("proposed_line"):
                     raw_proposals.append((
@@ -276,51 +292,65 @@ def suggest_patches(
                 f'- "{phrase} (scoped)" -> On `{first_table}`: apply `{first_col}` filter only when the question asks for {phrase}.',
             ))
 
-    # 3. Deterministic triage-driven templates
+    # 3. Deterministic triage-driven templates aligned to triage.py bucket names
     for bucket, count in sorted(bucket_counts.items(), key=lambda kv: -kv[1]):
-        if bucket == "COLUMN_COUNT":
+        if bucket in ("COLUMN_COUNT", "SHAPE"):
             raw_proposals.append((
                 "Clarify projection columns",
-                f"{count} curate failure(s) returned extra or missing columns (COLUMN_COUNT).",
+                f"{count} curate failure(s) returned extra or missing columns ({bucket}).",
                 f'- "Default projection" -> On `{first_table}`: return only the requested metric and grouping columns (no extra helper columns).',
             ))
-        elif bucket in ("EMPTY_RESULT", "WRONG_FILTER", "WRONG_VALUES"):
+        elif bucket in ("EMPTY_RESULT", "FILTER", "DATE", "WRONG_FILTER", "WRONG_VALUES"):
             raw_proposals.append((
                 f"Clarify filter / business exclusion ({bucket})",
                 f"{count} curate failure(s) fell in {bucket}; state the exact filter column and exclusions.",
                 f'- "Default filter" -> On `{first_table}`: filter `{first_col}` using the exact warehouse codes documented in schema.',
             ))
-        elif bucket in ("SQL_ERROR", "WRONG_JOIN", "ROW_COUNT"):
+        elif bucket in ("DID_NOT_RUN", "SCHEMA", "DIALECT", "GRAIN", "ROW_COUNT", "TIMEOUT", "SQL_ERROR", "WRONG_JOIN"):
             raw_proposals.append((
                 f"Document grain and join key ({bucket})",
-                f"{count} curate failure(s) fell in {bucket}; state table grain and join condition explicitly.",
+                f"{count} curate failure(s) fell in {bucket}; state table grain, dialect, and join condition explicitly.",
                 f'- "Reporting grain" -> On `{first_table}`: aggregate at the requested entity grain using `{first_col}` without fan-out.',
             ))
 
+    shared_executor = None
+    if db and raw_proposals:
+        from .backends_db import make_executor
+        shared_executor = make_executor(db, timeout_seconds=30.0)
+
     screened: list[CandidatePatch] = []
     filtered_out = 0
-    for title, rationale, line in raw_proposals:
-        l_ok, l_notes, leak_ok, leak_notes, diff = _screen_candidate(
-            spec,
-            target_file,
-            line,
-            db=db,
-            holdout_golds=holdout_golds,
-        )
-        if not leak_ok:
-            filtered_out += 1
-            continue
-        screened.append(CandidatePatch(
-            target_file=target_file,
-            title=title,
-            rationale=rationale,
-            proposed_line=line,
-            lint_passed=l_ok,
-            lint_findings=l_notes,
-            leak_clean=leak_ok,
-            leak_findings=leak_notes,
-            unified_diff=diff,
-        ))
+    try:
+        for title, rationale, line in raw_proposals:
+            l_ok, l_notes, leak_ok, leak_notes, diff = _screen_candidate(
+                spec,
+                target_file,
+                line,
+                db=db,
+                executor=shared_executor,
+                holdout_golds=holdout_golds,
+            )
+            if not leak_ok:
+                filtered_out += 1
+                continue
+            screened.append(CandidatePatch(
+                target_file=target_file,
+                title=title,
+                rationale=rationale,
+                proposed_line=line,
+                lint_passed=l_ok,
+                lint_findings=l_notes,
+                leak_clean=leak_ok,
+                leak_findings=leak_notes,
+                unified_diff=diff,
+            ))
+    finally:
+        close_fn = getattr(shared_executor, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # noqa: BLE001
+                pass
 
     return SuggestResult(
         curate_questions_analyzed=len(eval_rep.results),

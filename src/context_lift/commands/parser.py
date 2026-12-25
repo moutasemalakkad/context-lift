@@ -4,58 +4,81 @@
 
 import argparse
 import contextlib
-import csv
-import dataclasses
-import datetime as dt
 import json
 import os
 import pathlib
-import shutil
 import sys
-import time
 
-from ..confirm import confirm_paid
-from ..ablate import ablate, climb, pool
-from ..attribute import attribute, count_rule_lines_without_identifier, parse_rules
-from ..backends import CredentialsMissing, estimate_cost_usd, price_table
-from ..backends_db import (DEFAULT_MAX_BYTES, NEEDS_DATASET, dataset_names, datasets_to_read,
-                          demand_sql, is_bigquery, make_executor, parse_db_spec, query_log_sql,
-                          describe_tables, schema_text, write_demand, write_query_log)
-from ..executor import (BIGQUERY_PRICE_AS_OF, BIGQUERY_USD_PER_TIB,
-                       CREDENTIAL_REFUSAL_ADVICE, PLATFORM_REFUSAL_ADVICE,
-                       bigquery_usd, is_read_only, not_found_in, parse_bytes)
-from ..examples import build_example_bank, save_bank
-from ..gate import gate, summarize, summarize_warnings
-from ..generate import estimate_run, generate_predictions, write_predictions
-from ..harness import (VERDICT_MEANINGS, subset, EvalReport, evaluate, load_report, rows_needing_judge,
-                      save_report)
-from ..leakage import SPLIT_SEED, check_leakage, split_golds
+from ..backends_db import (DEFAULT_MAX_BYTES)
+from ..leakage import SPLIT_SEED
 from .. import identity
-from ..mine import MinedQuery, PromptQuestionWriter, mine_candidates
-from ..mine import summarize as summarize_candidates
-from ..mine import write_candidates
-from ..mine import CANDIDATE_COLUMNS, candidate_row
-from ..routing import (RoutingReport, evaluate_routing, evaluate_routing_sets,
-                      normalize_table_name)
-from ..triage import triage
 
 import io
-from .common import *  # noqa: F401,F403
 from .common import (
+    CONVENTION_MIN_TIMES,
+    DB_HELP,
+    DEFAULT_ROW_CAP,
     _add_dataset_scope_flags,
     _add_run_flags,
     _add_warehouse_flags,
     _byte_size,
 )
-from .eval_cmds import *
-from .eval_cmds import _cmd_score, _cmd_routing_gate, _cmd_score_routing, _cmd_gate, _cmd_audit_golds, _cmd_arms, _cmd_semantic, _record_round_workspace_artifacts, _cmd_round, _cmd_classes, _class_label, _bisect_runner, _cmd_bisect, _cmd_leak, _cmd_ablate, _cmd_attribute, _cmd_generate, _cmd_climb, _cmd_lint, _cmd_triage
-from .curate_cmds import *
-from .curate_cmds import _cmd_log, _cmd_mine, _harvest_review, _draft_review, _cmd_review, _cmd_split, _cmd_draft_rules, _cmd_rewrite_questions, _cmd_schema, _cmd_profile, _cmd_draft_context, _cmd_context_write, _cmd_curate_examples, _cmd_build_examples, _cmd_mine_context
-from .catalog_cmds import *
-from .catalog_cmds import _cmd_catalog_list, _stored_overview_of, _cmd_catalog_pull, _cmd_catalog_route, _cmd_catalog_push, _cmd_catalog_rollback, _cmd_spec_push, _cmd_evalroom, _cmd_sentinel
-from .workspace_cmds import *
-from .workspace_cmds import _cmd_demo, _cmd_doctor, _cmd_next, _cmd_bundle, _cmd_import, _cmd_history, _cmd_worklist, _cmd_share, _print_index, _cmd_index, _cmd_pin
-from .tools_cmds import *
+from .eval_cmds import (
+    _cmd_ablate,
+    _cmd_arms,
+    _cmd_attribute,
+    _cmd_audit_golds,
+    _cmd_bisect,
+    _cmd_classes,
+    _cmd_climb,
+    _cmd_gate,
+    _cmd_generate,
+    _cmd_leak,
+    _cmd_lint,
+    _cmd_round,
+    _cmd_routing_gate,
+    _cmd_score,
+    _cmd_score_routing,
+    _cmd_semantic,
+    _cmd_triage,
+)
+from .curate_cmds import (
+    _cmd_build_examples,
+    _cmd_context_write,
+    _cmd_curate_examples,
+    _cmd_draft_context,
+    _cmd_draft_rules,
+    _cmd_log,
+    _cmd_mine,
+    _cmd_mine_context,
+    _cmd_profile,
+    _cmd_review,
+    _cmd_rewrite_questions,
+    _cmd_schema,
+    _cmd_split,
+)
+from .catalog_cmds import (
+    _cmd_catalog_list,
+    _cmd_catalog_pull,
+    _cmd_catalog_push,
+    _cmd_catalog_rollback,
+    _cmd_catalog_route,
+    _cmd_evalroom,
+    _cmd_sentinel,
+    _cmd_spec_push,
+)
+from .workspace_cmds import (
+    _cmd_bundle,
+    _cmd_demo,
+    _cmd_doctor,
+    _cmd_history,
+    _cmd_import,
+    _cmd_index,
+    _cmd_next,
+    _cmd_pin,
+    _cmd_share,
+    _cmd_worklist,
+)
 from .tools_cmds import (
     _cmd_compile,
     _cmd_doc_coverage,
@@ -265,6 +288,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                         help="scan the entire git commit history")
     scan_p.add_argument("--since", default=None, metavar="REF",
                         help="scan commits reachable from HEAD since REF")
+    scan_p.add_argument("--format", dest="fmt", choices=("text", "sarif"), default="text",
+                        help="output format: text (default) or sarif (SARIF v2.1.0 JSON)")
     scan_p.set_defaults(func=_cmd_scan)
 
     room_p = sub.add_parser(
@@ -358,6 +383,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                                "per wrong answer) out of verdict.html and verdict.json")
     bundle_p.add_argument("--sign-key", default=None,
                           help="HMAC signing key to verify attestation.json (defaults to $CONTEXTLIFT_SIGN_KEY)")
+    bundle_p.add_argument("--attestation", default=None, metavar="FILE",
+                          help="path to attestation.json (default: DIR/attestation.json)")
     bundle_p.set_defaults(func=_cmd_bundle)
 
     write_p = sub.add_parser(
@@ -950,6 +977,9 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     gate_p.add_argument(
         "--flagged-out", default=None,
         help="write the flagged golds to this CSV, for the human fixing them")
+    gate_p.add_argument(
+        "--junit-out", default=None, metavar="FILE.xml",
+        help="write JUnit XML test results for CI systems")
     _add_run_flags(gate_p)
     gate_p.add_argument("--yes", action="store_true",
                         help="BigQuery: confirm billed gold execution without a TTY; needs --budget")
@@ -1493,6 +1523,9 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     round_p.add_argument(
         "--otel-out", default=None, metavar="FILE",
         help="write OpenTelemetry OTLP-compatible JSON metrics and spans here")
+    round_p.add_argument(
+        "--junit-out", default=None, metavar="FILE.xml",
+        help="write JUnit XML gate, verdict, and policy results for CI systems")
     round_p.set_defaults(func=_cmd_round)
 
     examples_p = sub.add_parser(
@@ -1605,6 +1638,11 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
     classes_p.add_argument("--spec", default=None, metavar="DIR")
     classes_p.add_argument("--golds", default=None,
                            help="to count the working questions")
+    classes_p.add_argument("--curate-ids", default=None, metavar="FILE",
+                           help="sealed working-question id file written by `split` "
+                                "(auto-detected in --workspace when omitted)")
+    classes_p.add_argument("--k", type=int, default=1, metavar="N",
+                           help="repetitions per question per class arm (default 1)")
     classes_p.add_argument("--working", type=int, default=None,
                            help="the working question count, if there is no golds file")
     classes_p.add_argument("--tables", nargs="+", default=None)
@@ -2103,6 +2141,8 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
         help="Explicit warehouse caller role / identity for RLS & masking policy honoring "
              "(Postgres SET ROLE, Snowflake role=, Databricks caller header, BigQuery metadata)")
     lint_p.add_argument("--json", action="store_true")
+    lint_p.add_argument("--format", dest="fmt", choices=("text", "sarif"), default="text",
+                        help="output format: text (default) or sarif (SARIF v2.1.0 JSON)")
     lint_p.set_defaults(func=_cmd_lint)
 
     triage_p = sub.add_parser(
@@ -2225,6 +2265,14 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                               help="fail if the attestation is unsigned")
     verify_att_p.add_argument("--prev", default=None, metavar="FILE",
                               help="previous attestation.json to verify the hash chain against")
+    verify_att_p.add_argument("--spec", default=None, metavar="DIR",
+                              help="verify that the attestation matches the current spec directory")
+    verify_att_p.add_argument("--domain", default=None, metavar="NAME",
+                              help="domain scope when checking against --spec")
+    verify_att_p.add_argument("--require-certified", action="store_true",
+                              help="fail unless signed, matches --spec, REAL GAIN, fresh holdout, and policy passed")
+    verify_att_p.add_argument("--max-age-seconds", type=float, default=None, metavar="SECONDS",
+                              help="fail if the attestation timestamp is older than SECONDS")
     verify_att_p.set_defaults(func=_cmd_verify_attestation)
 
     otel_p = sub.add_parser(
@@ -2301,6 +2349,10 @@ def _build_parser(show_all: bool = False) -> argparse.ArgumentParser:
                        help="refuse to start unless --attestation carries a verified HMAC-SHA256 signature")
     mcp_p.add_argument("--require-certified", action="store_true",
                        help="refuse to start unless attestation is signed, matches spec, is REAL GAIN, and passes policy")
+    mcp_p.add_argument("--max-age-seconds", type=float, default=None, metavar="SECONDS",
+                       help="refuse to start if --attestation is older than SECONDS")
+    mcp_p.add_argument("--audit-log", default=None, metavar="FILE.jsonl",
+                       help="append JSONL tool-call audit records to FILE.jsonl")
     mcp_p.add_argument("--domain", default=None, metavar="NAME")
     mcp_p.set_defaults(func=_cmd_serve_mcp)
 
@@ -2389,8 +2441,9 @@ def _config_has_dest(config: dict, dest: str) -> bool:
     """True if `config` (contextlift.yaml) supplies a non-None default for `dest`."""
     from ..config import _RUNNER_TO_ARG, _TOP_LEVEL_TO_ARG
 
-    for cfg_key, arg_name in _TOP_LEVEL_TO_ARG.items():
-        if arg_name == dest and config.get(cfg_key) is not None:
+    for cfg_key, arg_names in _TOP_LEVEL_TO_ARG.items():
+        cands = (arg_names,) if isinstance(arg_names, str) else tuple(arg_names)
+        if dest in cands and config.get(cfg_key) is not None:
             return True
     runner = config.get("runner")
     if isinstance(runner, dict):
@@ -2411,7 +2464,7 @@ def _parse_with_project_config(parser: argparse.ArgumentParser, given: list[str]
     """Parse `given` with optional `contextlift.yaml` defaults; CLI flags always win."""
     from ..config import apply_config_defaults, load_project_config
 
-    wants_help = any(t in ("-h", "--help", "--version") for t in given)
+    wants_help = any(t in ("-h", "--help", "-V", "--version") for t in given)
     config: dict = {}
     if not wants_help:
         config = load_project_config(search_dirs=_config_search_dirs(given))
@@ -2611,7 +2664,11 @@ def main(argv: list[str] | None = None) -> int:
     # identity.py.
     handler = getattr(args, "func", None)
     identity.set_stage(getattr(handler, "__name__", "").removeprefix("_cmd_"))
-    if getattr(args, "json", False) and handler is not None:
+    if (
+        getattr(args, "json", False)
+        and handler is not None
+        and getattr(args, "command", None) != "serve-mcp"
+    ):
         args.func = _wrap_json_handler(handler)
     from ..workspace import missing_file_message, record_run
     if not args.workspace:

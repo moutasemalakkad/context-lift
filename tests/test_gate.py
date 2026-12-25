@@ -760,7 +760,6 @@ def test_the_data_projects_flag_actually_reaches_the_check():
     """It shipped once parsed-and-ignored. The argument existed, the gate
     still flagged 191 of 400 golds, and only reading the defect counts caught
     it. This asserts the wiring, not the parsing."""
-    import argparse
 
     from context_lift.cli import _cmd_gate  # noqa: F401  - imported for the wiring
     from context_lift.gate import EXTRA_DATA_PROJECTS, set_data_projects

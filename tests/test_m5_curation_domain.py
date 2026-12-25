@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 from context_lift.executor import DuckDBExecutor, SQLiteExecutor
-from context_lift.export import Spec, TableSchema, read_spec
+from context_lift.export import Spec, TableSchema
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW_FILE = REPO_ROOT / ".github" / "workflows" / "contextlift-pr-gate.yml"
@@ -423,7 +423,7 @@ def test_worklist_never_recommends_removing_uncitable_rules_or_uncitable_runners
 # ---------------------------------------------------------------------------
 
 def test_pr_summary_markdown_and_json_formats():
-    from context_lift.lint import REFUSE, WARN, Finding
+    from context_lift.lint import WARN, Finding
     from context_lift.pr_summary import format_pr_summary
 
     kwargs = dict(

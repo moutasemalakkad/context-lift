@@ -53,7 +53,8 @@ def test_describe_tables_on_sqlite_reads_columns_in_order_with_no_descriptions(t
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE emp(name TEXT, age INT)")
     con.execute("CREATE TABLE dept(id INT, title TEXT)")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
 
     tables = describe_tables(make_executor(str(db)))
 
@@ -68,7 +69,8 @@ def test_draft_context_writes_one_file_per_table_and_the_recorder_lists_each(tmp
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE emp(name TEXT, age INT)")
     con.execute("CREATE TABLE dept(id INT, title TEXT)")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     out = tmp_path / "docs"
     workspace = tmp_path / "ws"
 

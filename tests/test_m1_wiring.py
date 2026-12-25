@@ -681,7 +681,7 @@ def test_bundle_csp_escapes_role_fixes_double_escape_and_sets_0o600(tmp_path):
     written_html = html_path.read_text(encoding="utf-8")
     assert (
         '<meta http-equiv="Content-Security-Policy" '
-        'content="default-src \'none\'; style-src \'unsafe-inline\';">'
+        f'content="{bundle.BUNDLE_HTML_CSP}">'
     ) in written_html
     if os.name != "nt":
         assert stat.S_IMODE(html_path.stat().st_mode) == 0o600

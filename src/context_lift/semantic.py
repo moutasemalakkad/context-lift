@@ -927,11 +927,52 @@ def _extract_dbt_accepted_values(tests_list: object) -> list[str]:
     return found
 
 
+def _dbt_filter_text(raw: object) -> str:
+    """Extract readable SQL/MetricFlow filter text from string, dict, or list."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, dict):
+        for key in ("where_sql_template", "where", "expr", "sql"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+    if isinstance(raw, list):
+        parts = [_dbt_filter_text(item) for item in raw]
+        return " AND ".join(p for p in parts if p)
+    return str(raw).strip()
+
+
+def _resolve_dbt_entity_joins(
+    foreign_entities: list[tuple[str, str, str]],
+    primary_entities: dict[str, tuple[str, str]],
+    model: SemanticModel,
+) -> None:
+    seen = {(j.left.lower(), j.right.lower(), j.on.lower()) for j in model.joins}
+    for left_tbl, ename, left_expr in foreign_entities:
+        if ename in primary_entities:
+            right_tbl, right_expr = primary_entities[ename]
+            if left_tbl != right_tbl:
+                on_clause = f"{left_tbl}.{left_expr} = {right_tbl}.{right_expr}"
+                key = (left_tbl.lower(), right_tbl.lower(), on_clause.lower())
+                if key not in seen:
+                    seen.add(key)
+                    model.joins.append(JoinPath(
+                        left=left_tbl,
+                        right=right_tbl,
+                        on=on_clause,
+                        relationship="many_to_one",
+                    ))
+
+
 def _ingest_dbt_yaml_doc(
     doc: dict,
     model: SemanticModel,
     measure_sql: dict[str, tuple[str, str]],
     primary_entities: dict[str, tuple[str, str]],
+    foreign_entities: list[tuple[str, str, str]] | None = None,
 ) -> None:
     """Fold one parsed dbt schema.yml / semantic_models.yml document into `model`."""
     # 1. dbt models + columns + accepted_values
@@ -967,8 +1008,43 @@ def _ingest_dbt_yaml_doc(
             if vals:
                 model.accepted_values[f"{tbl}.{cname}"] = vals
 
+    # 1b. dbt sources + source tables + columns + accepted_values
+    for src in (doc.get("sources") or []):
+        if not isinstance(src, dict):
+            continue
+        src_schema = str(src.get("schema") or src.get("name") or "").strip()
+        for tnode in (src.get("tables") or []):
+            if not isinstance(tnode, dict):
+                continue
+            raw_tbl = str(tnode.get("identifier") or tnode.get("name") or "").strip()
+            if not raw_tbl:
+                continue
+            tbl = f"{src_schema}.{raw_tbl}" if (src_schema and "." not in raw_tbl) else raw_tbl
+            tdesc = str(tnode.get("description") or "").strip()
+            if tdesc:
+                model.instructions.append(f"{tbl}: {tdesc}")
+            for col in (tnode.get("columns") or []):
+                if not isinstance(col, dict):
+                    continue
+                cname = str(col.get("name") or "").strip()
+                if not cname:
+                    continue
+                model.dimensions.append(Dimension(
+                    name=cname,
+                    kind=str(col.get("data_type") or ""),
+                    description=str(col.get("description") or "").strip(),
+                    sql=cname,
+                    source_table=tbl,
+                ))
+                vals = _extract_dbt_accepted_values(
+                    (col.get("data_tests") or []) + (col.get("tests") or [])
+                )
+                if vals:
+                    model.accepted_values[f"{tbl}.{cname}"] = vals
+
     # 2. MetricFlow semantic_models (entities -> joins, dimensions, measures -> metrics)
-    foreign_entities: list[tuple[str, str, str]] = []
+    local_foreign: list[tuple[str, str, str]] = []
+    target_foreign = foreign_entities if foreign_entities is not None else local_foreign
     for sm in (doc.get("semantic_models") or []):
         if not isinstance(sm, dict):
             continue
@@ -989,7 +1065,7 @@ def _ingest_dbt_yaml_doc(
             if etype == "primary":
                 primary_entities[ename] = (tbl, eexpr)
             elif etype in ("foreign", "unique"):
-                foreign_entities.append((tbl, ename, eexpr))
+                target_foreign.append((tbl, ename, eexpr))
 
         for dim in (sm.get("dimensions") or []):
             if not isinstance(dim, dict):
@@ -1025,16 +1101,8 @@ def _ingest_dbt_yaml_doc(
                     source_table=tbl,
                 ))
 
-    for left_tbl, ename, left_expr in foreign_entities:
-        if ename in primary_entities:
-            right_tbl, right_expr = primary_entities[ename]
-            if left_tbl != right_tbl:
-                model.joins.append(JoinPath(
-                    left=left_tbl,
-                    right=right_tbl,
-                    on=f"{left_tbl}.{left_expr} = {right_tbl}.{right_expr}",
-                    relationship="many_to_one",
-                ))
+    if foreign_entities is None:
+        _resolve_dbt_entity_joins(local_foreign, primary_entities, model)
 
     # 3. MetricFlow top-level metrics
     for met in (doc.get("metrics") or []):
@@ -1047,14 +1115,14 @@ def _ingest_dbt_yaml_doc(
         tparams = met.get("type_params") or {}
         if not isinstance(tparams, dict):
             tparams = {}
-        filt = str(met.get("filter") or "").strip()
+        filt = _dbt_filter_text(met.get("filter"))
         sql_expr = ""
         src_tbl = ""
         if mtype in ("simple", "cumulative"):
             meas_ref = tparams.get("measure")
             meas_name = meas_ref.get("name") if isinstance(meas_ref, dict) else str(meas_ref or "")
             if isinstance(meas_ref, dict) and meas_ref.get("filter") and not filt:
-                filt = str(meas_ref.get("filter"))
+                filt = _dbt_filter_text(meas_ref.get("filter"))
             if meas_name in measure_sql:
                 sql_expr, src_tbl = measure_sql[meas_name]
             else:
@@ -1267,14 +1335,22 @@ def read_dbt(path: str | pathlib.Path) -> SemanticModel:
         if isinstance(doc, dict):
             parsed_docs.append(doc)
 
-    # Pass 1: models & semantic_models first so measure_sql and primary_entities populate
+    # Pass 1: models, sources, and semantic_models across all files so
+    # measure_sql, primary_entities, and foreign_entities resolve cross-file.
+    foreign_entities: list[tuple[str, str, str]] = []
     for doc in parsed_docs:
         _ingest_dbt_yaml_doc(
-            {"models": doc.get("models"), "semantic_models": doc.get("semantic_models")},
+            {
+                "models": doc.get("models"),
+                "sources": doc.get("sources"),
+                "semantic_models": doc.get("semantic_models"),
+            },
             model,
             measure_sql,
             primary_entities,
+            foreign_entities=foreign_entities,
         )
+    _resolve_dbt_entity_joins(foreign_entities, primary_entities, model)
     # Pass 2: top-level metrics referencing measures across files
     for doc in parsed_docs:
         if doc.get("metrics"):
@@ -1483,7 +1559,7 @@ def semantic_model_to_spec(model: SemanticModel, label: str = "semantic"):
         ))
 
     for col_key, vals in sorted(model.accepted_values.items()):
-        quoted = ", ".join(f"'{v}'" for v in vals)
+        quoted = ", ".join("'" + str(v).replace("'", "''") + "'" for v in vals)
         rule_lines.append(f"- `{col_key}` valid values: `{col_key} IN ({quoted})`.")
         if "." in col_key:
             tbl, col = col_key.rsplit(".", 1)

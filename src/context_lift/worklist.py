@@ -220,9 +220,13 @@ def build(rows: list[dict], items: list[tuple[str, str, str]],
     cited on the same question both get the credit, because nothing here can
     say which of them did the work.
     """
-    by_question: dict[str, dict[str, dict]] = {}
+    # Group by base question id (stripping `#repN` when K > 1) so repeated runs
+    # of one question never inflate scored_questions or per-item fixed/broke counts.
+    by_base: dict[str, dict[str, dict[str, dict]]] = {}
     for row in rows:
-        by_question.setdefault(row["id"], {})[row["arm"]] = row
+        raw_id = str(row["id"])
+        base_id = raw_id.split("#", 1)[0]
+        by_base.setdefault(base_id, {}).setdefault(raw_id, {})[row["arm"]] = row
 
     counted = {
         name: Item(
@@ -236,35 +240,47 @@ def build(rows: list[dict], items: list[tuple[str, str, str]],
     text_of = {name: text for name, _kind, text in items}
 
     scored = 0
-    for question_id, arms in by_question.items():
-        control, treatment = arms.get("control"), arms.get("treatment")
-        if not control or not treatment:
-            continue
-        was = _as_bool(control.get("correct"))
-        now = _as_bool(treatment.get("correct"))
-        if was is None or now is None:
+    for _base_id, reps in by_base.items():
+        paired_reps: list[tuple[bool, bool, dict]] = []
+        for arms in reps.values():
+            control, treatment = arms.get("control"), arms.get("treatment")
+            if not control or not treatment:
+                continue
+            was = _as_bool(control.get("correct"))
+            now = _as_bool(treatment.get("correct"))
+            if was is None or now is None:
+                continue
+            paired_reps.append((was, now, treatment))
+        if not paired_reps:
             continue
         scored += 1
-        lookup = bool((treatment.get("matched_example") or "").strip())
-        for cited in _cited_names(treatment.get("citations")):
+        ctrl_rate = sum(1 for w, _n, _t in paired_reps if w) / len(paired_reps)
+        trmt_rate = sum(1 for _w, n, _t in paired_reps if n) / len(paired_reps)
+        lookup_any = any(bool((t.get("matched_example") or "").strip()) for _w, _n, t in paired_reps)
+        cited_union: set[str] = set()
+        for _w, _n, t in paired_reps:
+            cited_union.update(_cited_names(t.get("citations")))
+        for cited in sorted(cited_union):
             item = counted.get(cited)
             if item is None:
                 continue
             item.cited += 1
-            if lookup:
+            if lookup_any:
                 item.lookups += 1
-            elif not was and now:
+            elif trmt_rate > ctrl_rate:
                 item.fixed += 1
-            elif was and not now:
+            elif trmt_rate < ctrl_rate:
                 item.broke += 1
 
     # An item that repeats a scored question's own values may be fitted to it
     # rather than saying anything general. Printed beside every count so a
     # lift is read with it, never instead of it.
     question_literals: set[str] = set()
-    for arms in by_question.values():
-        for row in arms.values():
-            question_literals |= _literals(row.get("gold_sql"))
+    for reps in by_base.values():
+        for arms in reps.values():
+            for row in arms.values():
+                question_literals |= _literals(row.get("gold_sql"))
+                break
             break
     for name, item in counted.items():
         shared = _literals(text_of.get(name, "")) & question_literals

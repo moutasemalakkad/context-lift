@@ -11,7 +11,7 @@ import sqlite3
 
 import pytest
 
-from context_lift.attest import build_attestation, build_otel_export, verify_attestation, write_attestation
+from context_lift.attest import build_attestation, verify_attestation, write_attestation
 from context_lift.cli import main
 from context_lift.export import read_spec
 from context_lift.harness import EvalReport, QuestionResult, save_report

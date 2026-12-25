@@ -3,128 +3,16 @@
 """Workspace navigation, bundle, history, doctor, demo, index, and artifact commands."""
 
 import argparse
-import contextlib
 import csv
-import dataclasses
-import datetime as dt
 import json
-import os
 import pathlib
 import shutil
 import sys
-import time
 
-from ..confirm import confirm_paid
-from ..ablate import ablate, climb, pool
-from ..attribute import attribute, count_rule_lines_without_identifier, parse_rules
-from ..backends import CredentialsMissing, estimate_cost_usd, price_table
-from ..backends_db import (DEFAULT_MAX_BYTES, NEEDS_DATASET, dataset_names, datasets_to_read,
-                          demand_sql, is_bigquery, make_executor, parse_db_spec, query_log_sql,
-                          describe_tables, schema_text, write_demand, write_query_log)
-from ..executor import (BIGQUERY_PRICE_AS_OF, BIGQUERY_USD_PER_TIB,
-                       CREDENTIAL_REFUSAL_ADVICE, PLATFORM_REFUSAL_ADVICE,
-                       bigquery_usd, is_read_only, not_found_in, parse_bytes)
-from ..examples import build_example_bank, save_bank
-from ..gate import gate, summarize, summarize_warnings
-from ..generate import estimate_run, generate_predictions, write_predictions
-from ..harness import (VERDICT_MEANINGS, subset, EvalReport, evaluate, load_report, rows_needing_judge,
-                      save_report)
-from ..leakage import SPLIT_SEED, check_leakage, split_golds
-from .. import identity
-from ..mine import MinedQuery, PromptQuestionWriter, mine_candidates
-from ..mine import summarize as summarize_candidates
-from ..mine import write_candidates
-from ..mine import CANDIDATE_COLUMNS, candidate_row
-from ..routing import (RoutingReport, evaluate_routing, evaluate_routing_sets,
-                      normalize_table_name)
-from ..triage import triage
 
-from . import common as _common
-from .common import *  # noqa: F401,F403
 from .common import (
-    _UNSET,
-    _across,
-    _add_dataset_scope_flags,
-    _add_run_flags,
-    _add_warehouse_flags,
-    _arm_paths,
-    _byte_size,
-    _catalog_store,
-    _check_sheet_budget,
-    _checkpoint_ids,
-    _cli_argv,
-    _conclusion_caveats,
-    _cost_before_sql,
-    _emit_json,
-    _executor_for,
-    _exit_on_signals,
-    _format_estimate,
-    _format_reconciliation,
-    _format_sql_estimate,
-    _format_sql_time,
-    _golds_ran_at,
-    _holdout_gate,
-    _holdout_rows_for,
-    _ids_from_report_or_csv,
-    _ids_in,
-    _is_saved_report,
-    _load_canary_baseline,
-    _load_catalog,
-    _load_golds,
     _load_predictions,
-    _load_predictions_with_meta,
-    _load_question_rows,
-    _load_questions,
-    _load_routing_predictions,
-    _make_ca_runner,
-    _make_runner,
-    _manifest_of,
-    _mark,
-    _metadata_scope,
-    _no_spend,
-    _open_gold_cache,
-    _output_tokens_per_call,
-    _paid_gate,
-    _print_ceiling,
-    _print_judged_note,
-    _print_not_found_fix,
-    _progress_printer,
-    _push_counts,
-    _push_lock_path,
-    _question_ids_of,
-    _read_context_rules,
-    _read_spent,
-    _read_table_list,
-    _reconcile,
-    _record_confirmation,
-    _record_judge_spend,
-    _record_sql_spend,
-    _refuse_unheld_ids,
-    _repaint,
-    _report_demand,
-    _report_stopped,
-    _require_columns,
     _require_file,
-    _resolve_workers,
-    _retry_note,
-    _room_mapping,
-    _routing_mark,
-    _score_for_cli,
-    _scored_against,
-    _service_account_line,
-    _short_entry,
-    _spec_for,
-    _split_from_files,
-    _split_ids,
-    _sqls_of_predictions,
-    _stderr_line,
-    _tables_scope,
-    _to_json,
-    _unread_holdout_arm_count,
-    _watching,
-    _workspace_db_spec,
-    _workspace_reserved_ids,
-    _write_provenance,
 )
 
 
@@ -135,17 +23,56 @@ def _cmd_demo(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    from ..doctor import EXTRAS, explain, format_report, preflight
+    from ..doctor import EXTRAS, explain, format_report, permissions_in, preflight
     if args.explain:
-        for line in explain(args.explain):
+        lines = explain(args.explain)
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "command": "doctor",
+                "ok": True,
+                "exit_code": 0,
+                "explain": args.explain,
+                "permissions": permissions_in(args.explain),
+                "lines": lines,
+            }, indent=2))
+            return 0
+        for line in lines:
             print(line)
         return 0
     unknown = [extra for extra in (args.needs or []) if extra not in EXTRAS]
     if unknown:
-        print(f"unknown extra(s): {', '.join(unknown)}; known: {', '.join(sorted(EXTRAS))}")
+        msg = f"unknown extra(s): {', '.join(unknown)}; known: {', '.join(sorted(EXTRAS))}"
+        if getattr(args, "json", False):
+            print(json.dumps({"command": "doctor", "ok": False, "exit_code": 2, "error": msg}, indent=2))
+        else:
+            print(msg)
         return 2
-    text, code = format_report(preflight(
-        project=args.project, workspace=args.workspace, needs=tuple(args.needs or ())))
+    results = preflight(
+        project=args.project,
+        workspace=args.workspace,
+        needs=tuple(args.needs or ()),
+        check_config=True,
+        check_env_hints=True,
+    )
+    text, code = format_report(results)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "command": "doctor",
+            "ok": code == 0,
+            "exit_code": code,
+            "blocking_failures": sum(1 for r in results if not r.ok and r.blocking),
+            "warnings": sum(1 for r in results if not r.ok and not r.blocking),
+            "checks": [
+                {
+                    "name": r.name,
+                    "ok": r.ok,
+                    "blocking": r.blocking,
+                    "detail": r.detail,
+                }
+                for r in results
+            ],
+        }, indent=2))
+        return code
     print(text)
     return code
 
@@ -215,16 +142,31 @@ def _cmd_next(args: argparse.Namespace) -> int:
 def _cmd_bundle(args: argparse.Namespace) -> int:
     """One static verdict.html (no script) for the pinned comparison."""
     if not args.workspace:
-        print("bundle needs --workspace DIR (or $CONTEXTLIFT_WORKSPACE)")
+        print("bundle needs --workspace DIR (or $CONTEXTLIFT_WORKSPACE)", file=sys.stderr)
         return 2
     from ..bundle import bundle_inventory, write_bundle
-    html_path, json_path = write_bundle(args.workspace, args.out,
-                                        args.baseline, args.candidate,
-                                        include_rows=not args.no_rows,
-                                        sign_key=getattr(args, "sign_key", None))
+    html_path, json_path = write_bundle(
+        args.workspace,
+        args.out,
+        args.baseline,
+        args.candidate,
+        include_rows=not args.no_rows,
+        sign_key=getattr(args, "sign_key", None),
+        attestation_path=getattr(args, "attestation", None),
+    )
+    verdict_data = json.loads(json_path.read_text(encoding="utf-8"))
+    held = bundle_inventory(verdict_data)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "html_path": str(html_path),
+            "json_path": str(json_path),
+            "verdict": (verdict_data.get("verdict") or {}).get("word"),
+            "inventory": held,
+            "attestation": verdict_data.get("attestation"),
+        }, indent=2))
+        return 0
     print(f"verdict -> {html_path}  (data: {json_path})")
     # counted from the file just written, so the sentence and the file agree
-    held = bundle_inventory(json.loads(json_path.read_text(encoding="utf-8")))
     previews = ("0 row previews (--no-rows)" if args.no_rows
                 else f"{held['row_previews']} row previews ({held['rows']} rows)")
     where = (f"the bq:// spec with the billing project ({held['bq_spec']})"

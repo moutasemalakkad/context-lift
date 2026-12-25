@@ -58,6 +58,18 @@ inputs:
     description: "Maximum spend budget in USD for `contextlift round`."
     required: false
     default: "1"
+  timeout:
+    description: "Per-query SQL execution timeout in seconds (default 60)."
+    required: false
+    default: "60"
+  k:
+    description: "Repetitions per question for `contextlift round` (default 1)."
+    required: false
+    default: "1"
+  max-bytes:
+    description: "Optional BigQuery byte ceiling (e.g. 1GB) for `gate` and `round`."
+    required: false
+    default: ""
   target-lift:
     description: "Optional minimum resolvable lift threshold in percentage points for `contextlift round`."
     required: false
@@ -135,14 +147,22 @@ runs:
       run: |
         set -euo pipefail
         pkg="contextlift"
-        if [ -n "$CL_EXTRAS" ]; then
+        if [ -n "$CL_EXTRAS" ] && [ "$CL_EXTRAS" != "none" ]; then
+          if ! [[ "$CL_EXTRAS" =~ ^[a-z0-9_,-]+$ ]]; then
+            echo "::error::Invalid extras input '$CL_EXTRAS': only lowercase alphanumeric extra names and commas are allowed." >&2
+            exit 2
+          fi
           pkg="contextlift[$CL_EXTRAS]"
         fi
         resolved_ver="$CL_VERSION"
-        if [ -z "$resolved_ver" ] && [[ "$ACTION_REF" =~ ^v([0-9]+\.[0-9]+\.[0-9]+.*)$ ]]; then
+        if [ -z "$resolved_ver" ] && [[ "$ACTION_REF" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([a-z0-9.]*)?)$ ]]; then
           resolved_ver="${BASH_REMATCH[1]}"
         fi
         if [ -n "$resolved_ver" ]; then
+          if ! [[ "$resolved_ver" =~ ^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?$ ]]; then
+            echo "::error::Invalid version input '$resolved_ver': must be a valid PEP 440 version string." >&2
+            exit 2
+          fi
           pkg="${pkg}==${resolved_ver}"
         fi
         python -m pip install --quiet "$pkg"
@@ -164,6 +184,9 @@ runs:
         PRED_TREAT: ${{ inputs.predictions-treatment }}
         RUNNER: ${{ inputs.runner }}
         BUDGET: ${{ inputs.budget }}
+        TIMEOUT: ${{ inputs.timeout }}
+        K_REPS: ${{ inputs.k }}
+        MAX_BYTES: ${{ inputs.max-bytes }}
         TARGET_LIFT: ${{ inputs.target-lift }}
         SIGN_KEY: ${{ inputs.sign-key }}
         STRICT_REPORT: ${{ inputs.strict-report }}
@@ -174,8 +197,18 @@ runs:
         FAIL_ON_REFUSAL: ${{ inputs.fail-on-refusal }}
       run: |
         set -euo pipefail
+        if [ -n "$SIGN_KEY" ]; then
+          echo "::add-mask::$SIGN_KEY"
+        fi
         mkdir -p .contextlift-ci
         FAILED=0
+
+        is_valid_json() {
+          python - "$1" <<'PY' >/dev/null 2>&1
+        import json, pathlib, sys
+        json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+        PY
+        }
 
         LINT_ARGS=(lint --json)
         [ -n "$SPEC_DIR" ] && [ -e "$SPEC_DIR" ] && LINT_ARGS+=(--spec "$SPEC_DIR")
@@ -197,8 +230,9 @@ runs:
         fi
 
         if [ -n "$DB_PATH" ] && [ -n "$GOLDS_CSV" ]; then
-          GATE_ARGS=(gate --db "$DB_PATH" --golds "$GOLDS_CSV" --timeout 60 --json)
+          GATE_ARGS=(gate --db "$DB_PATH" --golds "$GOLDS_CSV" --timeout "${TIMEOUT:-60}" --json)
           [ -n "$DB_ROLE" ] && GATE_ARGS+=(--db-role "$DB_ROLE")
+          [ -n "$MAX_BYTES" ] && GATE_ARGS+=(--max-bytes "$MAX_BYTES")
           set +e
           contextlift "${GATE_ARGS[@]}" > .contextlift-ci/gate.json
           GATE_RC=$?
@@ -214,7 +248,7 @@ runs:
           CAN_RUN_CSV=1
         fi
         if [ -z "$REPORT_FILE" ] && [ -n "$DB_PATH" ] && [ -n "$GOLDS_CSV" ] && { [ "$CAN_RUN_CSV" -eq 1 ] || [ -n "$RUNNER" ]; }; then
-          ROUND_ARGS=(--workspace .contextlift-ci/ws round --db "$DB_PATH" --golds "$GOLDS_CSV" --yes --budget "${BUDGET:-1}" --out .contextlift-ci/round.json)
+          ROUND_ARGS=(--workspace .contextlift-ci/ws round --db "$DB_PATH" --golds "$GOLDS_CSV" --timeout "${TIMEOUT:-60}" --k "${K_REPS:-1}" --yes --budget "${BUDGET:-1}" --out .contextlift-ci/round.json)
           [ -n "$SPEC_DIR" ] && [ -e "$SPEC_DIR" ] && ROUND_ARGS+=(--spec "$SPEC_DIR")
           if [ "$CAN_RUN_CSV" -eq 1 ]; then
             ROUND_ARGS+=(--predictions-control "$PRED_CTRL" --predictions-treatment "$PRED_TREAT")
@@ -224,6 +258,7 @@ runs:
           [ -n "$DOMAIN" ] && ROUND_ARGS+=(--domain "$DOMAIN")
           [ -n "$TARGET_LIFT" ] && ROUND_ARGS+=(--target-lift "$TARGET_LIFT")
           [ -n "$DB_ROLE" ] && ROUND_ARGS+=(--db-role "$DB_ROLE")
+          [ -n "$MAX_BYTES" ] && ROUND_ARGS+=(--max-bytes "$MAX_BYTES")
           [ -n "$ATTEST_OUT" ] && ROUND_ARGS+=(--attestation-out "$ATTEST_OUT")
           [ -n "$OTEL_OUT" ] && ROUND_ARGS+=(--otel-out "$OTEL_OUT")
           set +e
@@ -237,18 +272,23 @@ runs:
           if [ "$ROUND_RC" -ne 0 ]; then
             FAILED=1
           fi
-          if [ -f .contextlift-ci/round.json ]; then
+          if [ -f .contextlift-ci/round.json ] && is_valid_json .contextlift-ci/round.json; then
             REPORT_FILE=".contextlift-ci/round.json"
           fi
         fi
 
-        PR_ARGS=(pr-summary --lint .contextlift-ci/lint.json --format markdown)
+        PR_ARGS=(pr-summary --format markdown)
+        [ -f .contextlift-ci/lint.json ] && is_valid_json .contextlift-ci/lint.json && PR_ARGS+=(--lint .contextlift-ci/lint.json)
         [ -n "$DOMAIN" ] && PR_ARGS+=(--domain "$DOMAIN")
-        [ -n "$REPORT_FILE" ] && [ -f "$REPORT_FILE" ] && PR_ARGS+=(--report "$REPORT_FILE")
-        [ -n "$TOLERATE_REPORT" ] && [ -f "$TOLERATE_REPORT" ] && PR_ARGS+=(--tolerate-report "$TOLERATE_REPORT")
-        [ -n "$ATTR_REPORT" ] && [ -f "$ATTR_REPORT" ] && PR_ARGS+=(--attribution "$ATTR_REPORT")
-        [ -f .contextlift-ci/gate.json ] && PR_ARGS+=(--safety .contextlift-ci/gate.json)
-        contextlift "${PR_ARGS[@]}" > .contextlift-ci/pr_summary.md
+        [ -n "$REPORT_FILE" ] && [ -f "$REPORT_FILE" ] && is_valid_json "$REPORT_FILE" && PR_ARGS+=(--report "$REPORT_FILE")
+        [ -n "$TOLERATE_REPORT" ] && [ -f "$TOLERATE_REPORT" ] && is_valid_json "$TOLERATE_REPORT" && PR_ARGS+=(--tolerate-report "$TOLERATE_REPORT")
+        [ -n "$ATTR_REPORT" ] && [ -f "$ATTR_REPORT" ] && is_valid_json "$ATTR_REPORT" && PR_ARGS+=(--attribution "$ATTR_REPORT")
+        [ -f .contextlift-ci/gate.json ] && is_valid_json .contextlift-ci/gate.json && PR_ARGS+=(--safety .contextlift-ci/gate.json)
+        if [ "${#PR_ARGS[@]}" -gt 3 ]; then
+          contextlift "${PR_ARGS[@]}" > .contextlift-ci/pr_summary.md
+        else
+          printf '<!-- contextlift-pr-summary -->\n### Context-Lift CI\n\nEvaluation exited before producing structured JSON output (lint exit=%s). Inspect workflow logs.\n' "$LINT_RC" > .contextlift-ci/pr_summary.md
+        fi
 
         echo "failed=${FAILED}" >> "$GITHUB_OUTPUT"
         cat .contextlift-ci/pr_summary.md >> "$GITHUB_STEP_SUMMARY"

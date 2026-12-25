@@ -24,6 +24,7 @@ that the two arms stop hashing alike.
 """
 from __future__ import annotations
 
+import json
 import pathlib
 
 from context_lift.export import (LABELS, CatalogWrite, Spec, TableSchema,
@@ -356,9 +357,6 @@ def test_the_write_report_type_carries_the_three_term_lists():
 # real catalog (scripts/probe_glossary_roundtrip.py), which is what catches a
 # belief the API does not share -- the two parents of a term being the
 # obvious example.
-
-import json
-import pathlib
 
 LIVE = (pathlib.Path(__file__).resolve().parent.parent
         / "docs" / "evidence" / "glossary-roundtrip.json")

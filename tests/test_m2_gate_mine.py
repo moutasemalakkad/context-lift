@@ -27,7 +27,6 @@ from context_lift.gate import (
     MISSING_LITERAL,
     MISSING_PARAMETER,
     PLACEHOLDER_COMMENT,
-    TEXT_AGGREGATE,
     filter_literals,
     gate_one,
     missing_literals,

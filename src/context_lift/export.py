@@ -47,6 +47,7 @@ nothing, so the core stays stdlib-only.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import pathlib
 import re
@@ -274,6 +275,16 @@ class Spec:
         ])
 
 
+def _ensure_within_root(path: pathlib.Path, root_resolved: pathlib.Path) -> pathlib.Path:
+    """Reject symlinks or path components that resolve outside `root_resolved`."""
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise SystemExit(
+            f"refusing to read {path}: resolves outside spec root {root_resolved}"
+        )
+    return resolved
+
+
 def read_spec(root: str | pathlib.Path) -> Spec:
     """Read a spec repo. Every directory is optional; an absent one is empty.
 
@@ -284,33 +295,42 @@ def read_spec(root: str | pathlib.Path) -> Spec:
     root = pathlib.Path(root)
     if not root.is_dir():
         raise SystemExit(f"spec repo not found: {root}")
+    root_resolved = root.resolve()
     spec = Spec(root=root)
 
     rules_dir = root / RULES_DIR
     if rules_dir.is_dir():
+        _ensure_within_root(rules_dir, root_resolved)
         for path in sorted(rules_dir.glob("*.md")):
+            _ensure_within_root(path, root_resolved)
             spec.rules.append((path.stem, path.read_text(encoding="utf-8")))
     # `sorted` above is the whole tier mechanism. It is not validated here,
     # because reading a spec must not refuse one: a file with no tier number
     # still has content worth sending. `lint.untiered_rule_files` names them.
 
     for path in _structured_files(root / SCHEMA_DIR):
+        _ensure_within_root(path, root_resolved)
         _read_schema(path, spec, spec.schemas)
 
     for path in _structured_files(root / AUTHORED_DIR):
+        _ensure_within_root(path, root_resolved)
         _read_schema(path, spec, spec.authored)
 
     for path in _structured_files(root / VOCABULARY_DIR):
+        _ensure_within_root(path, root_resolved)
         _read_vocabulary(path, spec)
 
     examples_dir = root / EXAMPLES_DIR
     if examples_dir.is_dir():
+        _ensure_within_root(examples_dir, root_resolved)
         for path in sorted(examples_dir.glob("*.jsonl")):
+            _ensure_within_root(path, root_resolved)
             _read_examples(path, spec)
 
     for suffix in (".yaml", ".yml", ".json"):
         path = root / (RELATIONSHIPS_FILE + suffix)
         if path.is_file():
+            _ensure_within_root(path, root_resolved)
             data = _load_structured(path) or []
             spec.relationships = [r for r in data if isinstance(r, dict)]
             break
@@ -789,6 +809,14 @@ def table_rules(spec: Spec) -> tuple[dict[str, str], list[tuple[str, str]]]:
     return by_table, above
 
 
+def _sql_mentions_table(sql: str, table: str) -> bool:
+    """Word/identifier-boundary table mention check (avoids `orders` matching `orders_v2`)."""
+    if not table:
+        return False
+    pattern = r"(?<![A-Za-z0-9_])" + re.escape(table) + r"(?![A-Za-z0-9_])"
+    return re.search(pattern, sql, re.IGNORECASE) is not None
+
+
 def place_examples(spec: Spec, tables: list[str]) -> tuple[dict[str, list], list]:
     """Each worked example on the table its SQL names first, and the rest.
 
@@ -804,7 +832,7 @@ def place_examples(spec: Spec, tables: list[str]) -> tuple[dict[str, list], list
     placed: dict[str, list] = {table: [] for table in tables}
     refused = []
     for example in spec.examples:
-        named = sorted(t for t in tables if t in example.sql)
+        named = sorted(t for t in tables if _sql_mentions_table(example.sql, t))
         if not named:
             refused.append((example.question[:60],
                             "its SQL names none of the tables being written"))
@@ -890,7 +918,7 @@ def write_catalog(catalog, spec: Spec, tables: list[str],
         # one without our label belongs to somebody else and is reported so
         # a person knows the catalog arm carries it.
         wanted = {slug(term.name) for term in spec.terms}
-        for row in (reader(glossary_id) if not dry_run else []) or []:
+        for row in (reader(glossary_id) if reader else []) or []:
             if row.get("term_id") in wanted:
                 continue
             if dict(row.get("labels") or {}).get(OWNER_LABEL) == OWNER_VALUE:
@@ -1029,6 +1057,34 @@ def write_catalog(catalog, spec: Spec, tables: list[str],
     return report
 
 
+def _replace_table_names(text: str, mapping: dict[str, str]) -> str:
+    """Single-pass longest-first table rename avoiding substring clobber and chained double-renames."""
+    if not mapping or not text:
+        return text
+    ordered = sorted(mapping, key=len, reverse=True)
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(old) for old in ordered) + r")(?![A-Za-z0-9_])"
+    )
+    return pattern.sub(lambda m: mapping[m.group(1)], text)
+
+
+def _rename_relationship(rel: dict, mapping: dict[str, str]) -> dict:
+    updated: dict = {}
+    for k, v in rel.items():
+        if isinstance(v, str):
+            updated[k] = mapping.get(v, _replace_table_names(v, mapping))
+        elif isinstance(v, list):
+            updated[k] = [
+                mapping.get(item, _replace_table_names(item, mapping)) if isinstance(item, str) else item
+                for item in v
+            ]
+        elif isinstance(v, dict):
+            updated[k] = _rename_relationship(v, mapping)
+        else:
+            updated[k] = v
+    return updated
+
+
 def rename_tables(spec: Spec, mapping: dict[str, str]) -> Spec:
     """The same spec, written about different table names.
 
@@ -1039,32 +1095,32 @@ def rename_tables(spec: Spec, mapping: dict[str, str]) -> Spec:
     the truth, and the second copy would drift.
 
     So the mapping lives here, applied once, and everything downstream sees
-    one set of names. Rules are rewritten too: `read_catalog` writes a rules
-    block whose first line is a table name, and a block naming a table the
-    arm does not carry is a rule the export cannot place.
+    one set of names. Rules, examples, schemas, authored schemas, and join
+    relationships are rewritten in a single longest-first pass so substring
+    names (e.g. `orders` vs `orders_v2`) never corrupt each other.
 
     A table with no entry in the mapping keeps its name, so a partial room -
     a few views over the tables that matter - works without listing the rest.
     """
-    renamed = Spec(root=spec.root, terms=list(spec.terms),
-                   examples=[], relationships=list(spec.relationships))
+    renamed = Spec(
+        root=spec.root,
+        terms=[
+            dataclasses.replace(t, definition=_replace_table_names(t.definition, mapping))
+            for t in spec.terms
+        ],
+        examples=[],
+        relationships=[_rename_relationship(r, mapping) for r in spec.relationships],
+    )
     for name, body in spec.rules:
-        for old, new in mapping.items():
-            body = body.replace(old, new)
-        renamed.rules.append((name, body))
+        renamed.rules.append((name, _replace_table_names(body, mapping)))
     for old_name, schema in spec.schemas.items():
         renamed.schemas[mapping.get(old_name, old_name)] = schema
     for old_name, schema in spec.authored.items():
         renamed.authored[mapping.get(old_name, old_name)] = schema
-    # An example's SQL names the tables it reads, and it is handed to the
-    # model as text. Left alone it would teach the model the production names
-    # while the arm carries only the views, and every answer would name a
-    # table the agent cannot see.
     for example in spec.examples:
-        sql = example.sql
-        for old, new in mapping.items():
-            sql = sql.replace(old, new)
-        renamed.examples.append(Example(question=example.question, sql=sql))
+        renamed.examples.append(
+            Example(question=example.question, sql=_replace_table_names(example.sql, mapping))
+        )
     return renamed
 
 

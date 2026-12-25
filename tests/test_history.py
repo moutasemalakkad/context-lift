@@ -117,5 +117,5 @@ def test_next_recommends_history_once_there_are_two_rounds_to_compare():
 
     from context_lift import loop
     source = inspect.getsource(loop)
-    assert '"history", "--workspace"' in source
+    assert '"history", "--out", "history.csv"' in source
     assert "rounds_closed >= 2" in source

@@ -89,6 +89,30 @@ def permissions_in(message: str) -> list[str]:
     return seen
 
 
+_WAREHOUSE_REFUSAL_HINTS: tuple[tuple[re.Pattern, str, str], ...] = (
+    (
+        re.compile(r"permission denied for (?:table|view|materialized view|relation|schema)", re.I),
+        "postgres",
+        "Postgres: GRANT USAGE ON SCHEMA <schema> TO <role>; GRANT SELECT ON ALL TABLES IN SCHEMA <schema> TO <role>;",
+    ),
+    (
+        re.compile(r"must be member of role|permission denied to set role", re.I),
+        "postgres",
+        "Postgres (--db-role): GRANT <target_role> TO <login_role>; (required for SET LOCAL ROLE)",
+    ),
+    (
+        re.compile(r"sql access control error|insufficient privileges to operate on|does not exist or not authorized", re.I),
+        "snowflake",
+        "Snowflake: GRANT USAGE ON WAREHOUSE <wh>, DATABASE <db>, SCHEMA <schema> TO ROLE <role>; GRANT SELECT ON ALL TABLES IN SCHEMA <db>.<schema> TO ROLE <role>;",
+    ),
+    (
+        re.compile(r"insufficient_permissions|permission_denied|use catalog|use schema", re.I),
+        "databricks",
+        "Databricks Unity Catalog: GRANT USE CATALOG ON CATALOG <cat> TO <principal>; GRANT USE SCHEMA ON SCHEMA <cat>.<schema> TO <principal>; GRANT SELECT ON TABLE <cat>.<schema>.<table> TO <principal>;",
+    ),
+)
+
+
 def explain(message: str) -> list[str]:
     """Turn a refusal into the roles that would have prevented it.
 
@@ -101,6 +125,12 @@ def explain(message: str) -> list[str]:
         if unknown:
             return [f"no role recorded for {unknown[0]}.",
                     "add it to PERMISSION_ROLES in doctor.py once a grant makes it work."]
+        wh_hints: list[str] = []
+        for pat, _kind, advice in _WAREHOUSE_REFUSAL_HINTS:
+            if pat.search(message or "") and advice not in wh_hints:
+                wh_hints.append(advice)
+        if wh_hints:
+            return wh_hints
         return ["no permission named in that message; paste the whole refusal."]
     lines = []
     for permission in found:
@@ -223,6 +253,8 @@ def preflight(
     environ: dict | None = None,
     can_import=None,
     have_credentials=None,
+    check_config: bool = False,
+    check_env_hints: bool = False,
 ) -> list[Result]:
     """Everything checkable before a call: credentials, extras, guards, disk.
 
@@ -282,6 +314,121 @@ def preflight(
             results.append(Result(
                 "credentials", True,
                 f"Application Default Credentials resolve, as {account}"))
+
+    if "postgres" in needs:
+        has_pg_auth = any(environ.get(v) for v in ("PGPASSWORD", "PGPASSFILE", "PGSSLCERT"))
+        results.append(Result(
+            "postgres auth env",
+            True,
+            "Postgres credential environment variable detected (PGPASSWORD/PGPASSFILE/PGSSLCERT)"
+            if has_pg_auth
+            else "no PGPASSWORD/PGPASSFILE set; pass credentials via env or ~/.pgpass instead of URI",
+            blocking=False,
+        ))
+    if "snowflake" in needs:
+        has_sf_auth = any(
+            environ.get(v)
+            for v in (
+                "SNOWFLAKE_PASSWORD",
+                "SNOWFLAKE_PRIVATE_KEY_PATH",
+                "SNOWFLAKE_PRIVATE_KEY_PEM",
+                "SNOWFLAKE_TOKEN",
+                "SNOWFLAKE_AUTHENTICATOR",
+            )
+        )
+        results.append(Result(
+            "snowflake auth env",
+            True,
+            "Snowflake credential environment variable detected"
+            if has_sf_auth
+            else "set SNOWFLAKE_PRIVATE_KEY_PATH, SNOWFLAKE_TOKEN, or SNOWFLAKE_PASSWORD (avoid URI passwords)",
+            blocking=False,
+        ))
+    if "databricks" in needs:
+        has_dbx_auth = bool(
+            environ.get("DATABRICKS_TOKEN")
+            or (environ.get("DATABRICKS_CLIENT_ID") and environ.get("DATABRICKS_CLIENT_SECRET"))
+        )
+        has_dbx_path = bool(environ.get("DATABRICKS_HTTP_PATH"))
+        results.append(Result(
+            "databricks auth env",
+            True,
+            "Databricks auth env detected" + ("" if has_dbx_path else " (set DATABRICKS_HTTP_PATH if not in URI)")
+            if has_dbx_auth
+            else "set DATABRICKS_TOKEN or DATABRICKS_CLIENT_ID + DATABRICKS_CLIENT_SECRET",
+            blocking=False,
+        ))
+
+    for ca_var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+        ca_val = (environ.get(ca_var) or "").strip()
+        if ca_val:
+            ca_ok = pathlib.Path(ca_val).is_file()
+            results.append(Result(
+                f"tls ca ({ca_var})",
+                ca_ok,
+                f"{ca_val} exists" if ca_ok else f"{ca_val} does not exist or is not a regular file",
+                blocking=True,
+            ))
+
+    sign_key = (environ.get("CONTEXTLIFT_SIGN_KEY") or "").strip()
+    if sign_key:
+        strong = len(sign_key.encode("utf-8")) >= 16
+        results.append(Result(
+            "attestation signing key",
+            strong,
+            "CONTEXTLIFT_SIGN_KEY is set (length >= 16 bytes)"
+            if strong
+            else "CONTEXTLIFT_SIGN_KEY is shorter than 16 bytes; use at least 32 random bytes in production",
+            blocking=False,
+        ))
+    verify_keys_raw = (environ.get("CONTEXTLIFT_VERIFY_KEYS") or "").strip()
+    if verify_keys_raw:
+        from .attest import parse_verify_keyring
+        parsed_ring = parse_verify_keyring(verify_keys_raw)
+        results.append(Result(
+            "attestation verify keyring",
+            bool(parsed_ring),
+            f"CONTEXTLIFT_VERIFY_KEYS defines {len(parsed_ring)} key(s)"
+            if parsed_ring
+            else "CONTEXTLIFT_VERIFY_KEYS is set but could not be parsed (expected JSON object or key_id=secret pairs)",
+            blocking=True,
+        ))
+
+    if check_env_hints:
+        llm_vars = [v for v in ("GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY") if environ.get(v)]
+        results.append(Result(
+            "llm api keys",
+            True,
+            f"configured: {', '.join(llm_vars)}" if llm_vars
+            else "none of GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY set (offline/Vertex/command runners only)",
+            blocking=False,
+        ))
+
+    if check_config:
+        from .config import discover_config_search_dirs, find_project_config, load_project_config
+        cfg_path = None
+        for d in discover_config_search_dirs(workspace=workspace):
+            cfg_path = find_project_config(d)
+            if cfg_path is not None:
+                break
+        if cfg_path is not None:
+            try:
+                cfg = load_project_config(path=cfg_path)
+            except ValueError as exc:
+                results.append(Result(
+                    "project config",
+                    False,
+                    f"{cfg_path}: {exc}",
+                    blocking=True,
+                ))
+            else:
+                pol_note = " (with valid policy)" if isinstance(cfg.get("policy"), dict) else ""
+                results.append(Result(
+                    "project config",
+                    True,
+                    f"{cfg_path} is valid{pol_note}",
+                    blocking=True,
+                ))
 
     if workspace is not None:
         path = pathlib.Path(workspace)

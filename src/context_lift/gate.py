@@ -100,6 +100,7 @@ from __future__ import annotations
 import calendar
 import datetime
 import re
+import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -107,7 +108,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .compare import compare
-from .executor import (PLATFORM_REFUSAL_ADVICE, Executor, is_read_only,
+from .executor import (CREDENTIAL_REFUSAL_ADVICE, PLATFORM_REFUSAL_ADVICE,
+                       Executor, credential_refused, is_read_only,
                        over_budget, platform_refused, table_missing)
 
 NON_SELECT = "NON_SELECT"
@@ -893,7 +895,7 @@ def _periods_in_words(question: str):
 
 
 def _is_month_boundary(year: int, month: int, day: int) -> bool:
-    if not (1 <= month <= 12):
+    if not (1 <= year <= 9999 and 1 <= month <= 12):
         return False
     return day == 1 or day == calendar.monthrange(year, month)[1]
 
@@ -923,7 +925,7 @@ def question_states_date(value: str, question: str) -> bool:
         iso = f"{year:04d}-{month:02d}-{day_num:02d}"
         if iso in days:
             return True
-        if not (1 <= month <= 12):
+        if not (1 <= year <= 9999 and 1 <= month <= 12):
             return False
         if (year, month) in months and _is_month_boundary(year, month, day_num):
             return True
@@ -982,7 +984,9 @@ def _is_exclusive_period_end(gold_sql: str, value: str, question: str) -> bool:
     if not match or match.group(3) != "01":
         return False
     year, month = int(match.group(1)), int(match.group(2))
-    if not (1 <= month <= 12):
+    if not (1 <= year <= 9999 and 1 <= month <= 12):
+        return False
+    if year == 1 and month == 1:
         return False
     text = strip_comments_preserving_strings(gold_sql or "")
     pattern = re.compile(
@@ -1250,13 +1254,16 @@ def projects_named(sql: str) -> list[str]:
 #
 # A module-level set rather than another argument threaded through nine call
 # sites. It is set once from the command line and read here.
+_DATA_PROJECTS_LOCK = threading.Lock()
+_GOLD_CACHE_LOCK = threading.Lock()
 EXTRA_DATA_PROJECTS: set[str] = set()
 
 
 def set_data_projects(names) -> None:
     """Name every project the agent under test can read."""
-    EXTRA_DATA_PROJECTS.clear()
-    EXTRA_DATA_PROJECTS.update(n.strip().lower() for n in (names or []) if n.strip())
+    with _DATA_PROJECTS_LOCK:
+        EXTRA_DATA_PROJECTS.clear()
+        EXTRA_DATA_PROJECTS.update(n.strip().lower() for n in (names or []) if n.strip())
 
 
 def _executor_dialect(executor: "Executor") -> str:
@@ -1290,7 +1297,9 @@ def _other_projects(gold_sql: str, executor: "Executor") -> list[str]:
         return []
     # the spec's dataset is "data_project.dataset" when it names one
     data_project = (getattr(executor, "dataset", None) or "").partition(".")[0].lower()
-    ours = ({billing, data_project} | EXTRA_DATA_PROJECTS) - {""}
+    with _DATA_PROJECTS_LOCK:
+        extra = set(EXTRA_DATA_PROJECTS)
+    ours = ({billing, data_project} | extra) - {""}
     return [named for named in projects_named(gold_sql) if named not in ours]
 
 
@@ -1562,8 +1571,9 @@ def selects_whole_row(sql: str) -> bool:
 # sum(Name) on a text column ran clean on SQLite and ranked countries
 # alphabetically; the gate passed it and a real answer was scored wrong.
 _NUMERIC_AGGREGATE_RE = re.compile(
-    r"\b(sum|avg|total)\s*\(\s*(?:DISTINCT\s+)?\"?([A-Za-z_]\w*)\"?\s*\)", re.IGNORECASE)
-_FROM_TABLE_RE = re.compile(r"\bFROM\s+\"?([A-Za-z_]\w*)\"?", re.IGNORECASE)
+    r"\b(sum|avg|total)\s*\(\s*(?:DISTINCT\s+)?(?:(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_]\w*))\s*\.\s*)?(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_]\w*))\s*\)",
+    re.IGNORECASE,
+)
 
 
 def _text_aggregates(gold_sql: str, executor: "Executor") -> list[str]:
@@ -1575,33 +1585,71 @@ def _text_aggregates(gold_sql: str, executor: "Executor") -> list[str]:
     if _executor_dialect(executor) != "sqlite":
         return []
     cleaned = _strip_comments_and_mask_strings(gold_sql or "")
-    aggregated = {column for _fn, column in _NUMERIC_AGGREGATE_RE.findall(cleaned)}
-    table = _FROM_TABLE_RE.search(cleaned)
-    if not aggregated or not table:
-        return []
-    table_escaped = table.group(1).replace('"', '""')
-    text_columns = []
-    for column in sorted(aggregated):
-        col_escaped = column.replace('"', '""')
-        probe = executor.execute(
-            f'SELECT SUM(CASE WHEN typeof("{col_escaped}") = \'text\' '
-            f'AND CAST("{col_escaped}" AS REAL) = 0 '
-            f'AND TRIM("{col_escaped}") NOT GLOB \'0*\' AND TRIM("{col_escaped}") NOT GLOB \'.0*\' '
-            f'AND TRIM("{col_escaped}") NOT GLOB \'-0*\' THEN 1 ELSE 0 END) AS not_numeric, '
-            f'COUNT("{col_escaped}") AS total FROM "{table_escaped}"')
-        probe_rows = _result_rows(probe)
-        if not probe.ok or not probe_rows:
+    agg_refs: list[tuple[str | None, str]] = []
+    seen_refs: set[tuple[str | None, str]] = set()
+    for m in _NUMERIC_AGGREGATE_RE.finditer(cleaned):
+        qual = m.group(2) or m.group(3) or m.group(4)
+        col = m.group(5) or m.group(6) or m.group(7)
+        if not col:
             continue
-        first = probe_rows[0]
-        if isinstance(first, Mapping):
-            not_numeric = first.get("not_numeric") or 0
-            total = first.get("total") or 0
+        key = (qual.lower() if qual else None, col)
+        if key not in seen_refs:
+            seen_refs.add(key)
+            agg_refs.append((qual, col))
+    if not agg_refs:
+        return []
+    cte_names = {name.lower() for name, _ in cte_bodies(gold_sql)}
+    tables: list[str] = []
+    alias_map: dict[str, str] = {}
+    for m in _SORT_TABLE_SCAN_RE.finditer(cleaned):
+        tbl = (m.group(1) or m.group(2) or m.group(3) or m.group(4) or "").strip()
+        if not tbl or tbl.lower() in cte_names:
+            continue
+        if tbl not in tables:
+            tables.append(tbl)
+        alias_map[tbl.lower()] = tbl
+        if "." in tbl:
+            alias_map[tbl.rsplit(".", 1)[-1].lower()] = tbl
+        alias = m.group(5) or m.group(6) or m.group(7) or m.group(8)
+        if alias and alias.lower() not in _NON_ALIAS_WORDS:
+            alias_map[alias.lower()] = tbl
+    if not tables:
+        return []
+    text_columns: list[str] = []
+    seen_cols: set[str] = set()
+    for qual, column in sorted(agg_refs, key=lambda pair: (pair[1], pair[0] or "")):
+        if column in seen_cols:
+            continue
+        if qual is not None:
+            resolved = alias_map.get(qual.lower())
+            candidate_tables = [resolved] if resolved else list(tables)
         else:
-            cells = _row_cells(first)
-            not_numeric = (cells[0] if len(cells) > 0 else 0) or 0
-            total = (cells[1] if len(cells) > 1 else 0) or 0
-        if total and not_numeric * 2 > total:
-            text_columns.append(column)
+            candidate_tables = list(tables)
+        col_escaped = column.replace('"', '""')
+        for tbl in candidate_tables:
+            bare_tbl = tbl.split(".")[-1].strip('`"[]')
+            table_escaped = bare_tbl.replace('"', '""')
+            probe = executor.execute(
+                f'SELECT SUM(CASE WHEN typeof("{col_escaped}") = \'text\' '
+                f'AND CAST("{col_escaped}" AS REAL) = 0 '
+                f'AND TRIM("{col_escaped}") NOT GLOB \'0*\' AND TRIM("{col_escaped}") NOT GLOB \'.0*\' '
+                f'AND TRIM("{col_escaped}") NOT GLOB \'-0*\' THEN 1 ELSE 0 END) AS not_numeric, '
+                f'COUNT("{col_escaped}") AS total FROM "{table_escaped}"')
+            probe_rows = _result_rows(probe)
+            if not probe.ok or not probe_rows:
+                continue
+            first = probe_rows[0]
+            if isinstance(first, Mapping):
+                not_numeric = first.get("not_numeric") or 0
+                total = first.get("total") or 0
+            else:
+                cells = _row_cells(first)
+                not_numeric = (cells[0] if len(cells) > 0 else 0) or 0
+                total = (cells[1] if len(cells) > 1 else 0) or 0
+            if total and not_numeric * 2 > total:
+                seen_cols.add(column)
+                text_columns.append(column)
+                break
     return text_columns
 
 
@@ -2040,6 +2088,9 @@ def _failure_class(error: str | None) -> tuple[str, str]:
             "not the problem: raise --max-bytes to the figure above, or narrow the "
             "question. The gold is dropped for now because nothing ran, so there is no "
             "answer key")
+    if credential_refused(error):
+        return NO_ACCESS, (f"credentials expired or rejected: {error}; "
+                           + CREDENTIAL_REFUSAL_ADVICE)
     if platform_refused(error):
         # a 403 from VPC Service Controls stopped one statement of a
         # 45-statement run while the other 41 went through, and it read
@@ -2097,7 +2148,8 @@ def gate_one(
         defects.append(PLACEHOLDER_COMMENT)
         notes.append("carries a placeholder marker (TODO/FIXME/...)")
 
-    if not is_read_only(gold_sql):
+    dialect = _executor_dialect(executor) or None
+    if not is_read_only(gold_sql, dialect=dialect):
         # Can't safely run a non-SELECT; report and stop here.
         defects.append(NON_SELECT)
         notes.append("not a read-only SELECT/WITH")
@@ -2242,7 +2294,8 @@ def gate_one(
         return GateFinding(gold_id, tuple(defects), "; ".join(notes + advice), tuple(warnings))
 
     if gold_cache is not None and not res.truncated:
-        gold_cache[gold_sql] = res
+        with _GOLD_CACHE_LOCK:
+            gold_cache[gold_sql] = res
 
     if res.truncated:
         defects.append(TRUNCATED)

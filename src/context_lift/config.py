@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import pathlib
 import re
 import sys
 from typing import Any
 
 CONFIG_FILENAMES = ("contextlift.yaml", "contextlift.yml")
+MAX_CONFIG_BYTES = 1_048_576  # 1 MiB ceiling against YAML DoS
 
 _KEY_ALIASES = {
     "warehouse": "db",
@@ -35,6 +37,7 @@ KNOWN_KEYS = frozenset({
     "db",
     "runner",
     "spec",
+    "domain",
     "domains",
     "golds",
     "curate",
@@ -43,10 +46,18 @@ KNOWN_KEYS = frozenset({
     "datasets",
     "budget_usd",
     "reps",
+    "k",
     "timeout",
     "row_cap",
     "policy",
     "clarifier_cmd",
+    "project",
+    "location",
+    "max_bytes",
+    "target_lift",
+    "holdout_share",
+    "seed",
+    "db_role",
 })
 
 
@@ -56,7 +67,8 @@ def discover_config_search_dirs(
     spec: str | pathlib.Path | None = None,
     argv: list[str] | tuple[str, ...] | None = None,
 ) -> list[pathlib.Path]:
-    """Unified `contextlift.yaml` discovery order: `[--workspace, --spec, CWD]`.
+    """Unified `contextlift.yaml` discovery order:
+    `[--workspace, --spec, $CONTEXTLIFT_WORKSPACE, CWD]`.
 
     Shared by CLI argument parsing and subcommands (e.g. `round`) so config
     precedence is identical everywhere.
@@ -81,6 +93,9 @@ def discover_config_search_dirs(
                 spec_vals.append(tok.split("=", 1)[1])
         roots.extend(ws_vals)
         roots.extend(spec_vals)
+    env_ws = (os.environ.get("CONTEXTLIFT_WORKSPACE") or "").strip()
+    if env_ws:
+        roots.append(env_ws)
 
     dirs: list[pathlib.Path] = []
     for raw in roots:
@@ -383,7 +398,13 @@ def _parse_simple_yaml(text: str) -> Any:
 
 
 def _load_yaml_text(text: str, *, use_pyyaml: bool | None = None) -> Any:
-    """Parse YAML text via PyYAML (if installed and enabled) or pure-stdlib fallback."""
+    """Parse YAML text via PyYAML (if installed and enabled) or pure-stdlib fallback.
+
+    Enforces a size limit and rejects YAML aliases (`*alias`) to block
+    billion-laughs exponential-expansion YAML bombs.
+    """
+    if len(text.encode("utf-8")) > MAX_CONFIG_BYTES:
+        raise ValueError(f"project config exceeds {MAX_CONFIG_BYTES:,} byte limit")
     if use_pyyaml is not False:
         try:
             import yaml
@@ -393,9 +414,13 @@ def _load_yaml_text(text: str, *, use_pyyaml: bool | None = None) -> Any:
         else:
             # Build a YAML 1.2-style loader on top of BaseLoader so unquoted
             # keys like `on:` never coerce to Python bool True while quoted
-            # strings like `"true"` or `"[1, 2]"` stay strings.
+            # strings like `"true"` or `"[1, 2]"` stay strings. Refuse aliases
+            # to defeat YAML alias-expansion DoS ("billion laughs").
             class _StrictLoader(yaml.BaseLoader):
-                pass
+                def compose_node(self, parent, index):
+                    if self.check_event(yaml.AliasEvent):
+                        raise ValueError("YAML aliases (*anchor) are disallowed in contextlift.yaml")
+                    return super().compose_node(parent, index)
 
             def _construct_yaml12_scalar(loader: yaml.BaseLoader, node: yaml.ScalarNode) -> Any:
                 val = loader.construct_scalar(node)
@@ -404,7 +429,10 @@ def _load_yaml_text(text: str, *, use_pyyaml: bool | None = None) -> Any:
                 return _parse_plain_yaml12_scalar(val)
 
             _StrictLoader.add_constructor("tag:yaml.org,2002:str", _construct_yaml12_scalar)
-            raw = yaml.load(text, Loader=_StrictLoader)
+            try:
+                raw = yaml.load(text, Loader=_StrictLoader)
+            except yaml.YAMLError as exc:
+                raise ValueError(f"invalid YAML syntax: {exc}") from exc
             if raw is None:
                 return {}
             return raw
@@ -442,12 +470,12 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
         elif not isinstance(runner, dict):
             raise ValueError(f"config 'runner' must be a mapping or string, got {type(runner).__name__}")
 
-    for int_key in ("reps", "row_cap"):
+    for int_key in ("reps", "k", "row_cap"):
         if int_key in out and out[int_key] is not None:
             if isinstance(out[int_key], bool) or not isinstance(out[int_key], int):
                 raise ValueError(f"config {int_key!r} must be an integer, got {out[int_key]!r}")
 
-    for num_key in ("budget_usd", "timeout"):
+    for num_key in ("budget_usd", "timeout", "target_lift", "holdout_share"):
         if num_key in out and out[num_key] is not None:
             if isinstance(out[num_key], bool) or not isinstance(out[num_key], (int, float)):
                 raise ValueError(f"config {num_key!r} must be a number, got {out[num_key]!r}")
@@ -516,21 +544,30 @@ def load_project_config(
     return _normalize_config(raw)
 
 
-# Map config keys to argparse attribute names (and runner sub-keys).
-_TOP_LEVEL_TO_ARG = {
-    "db": "db",
-    "spec": "spec",
-    "domains": "domains",
-    "golds": "golds",
-    "curate": "curate",
-    "holdout": "holdout",
-    "workspace": "workspace",
-    "datasets": "datasets",
-    "budget_usd": "budget",
-    "reps": "reps",
-    "timeout": "timeout",
-    "row_cap": "row_cap",
-    "clarifier_cmd": "clarifier_cmd",
+# Map config keys to candidate argparse attribute names (and runner sub-keys).
+_TOP_LEVEL_TO_ARG: dict[str, tuple[str, ...]] = {
+    "db": ("db",),
+    "spec": ("spec",),
+    "domain": ("domain",),
+    "domains": ("domains",),
+    "golds": ("golds",),
+    "curate": ("curate", "curate_ids"),
+    "holdout": ("holdout", "holdout_ids"),
+    "workspace": ("workspace",),
+    "datasets": ("datasets",),
+    "budget_usd": ("budget",),
+    "reps": ("reps", "k"),
+    "k": ("k", "reps"),
+    "timeout": ("timeout",),
+    "row_cap": ("row_cap",),
+    "clarifier_cmd": ("clarifier_cmd",),
+    "project": ("project",),
+    "location": ("location",),
+    "max_bytes": ("max_bytes",),
+    "target_lift": ("target_lift",),
+    "holdout_share": ("holdout_share",),
+    "seed": ("seed",),
+    "db_role": ("db_role",),
 }
 _RUNNER_TO_ARG = {
     "backend": ("backend", "runner"),
@@ -589,13 +626,20 @@ def apply_config_defaults(
 
     is_dict = isinstance(args, dict)
     flat: dict[str, Any] = {}
-    for cfg_key, arg_name in _TOP_LEVEL_TO_ARG.items():
+    for cfg_key, candidates in _TOP_LEVEL_TO_ARG.items():
         if cfg_key in config and config[cfg_key] is not None:
             val = config[cfg_key]
             if cfg_key == "datasets" and isinstance(val, list):
-                flat[arg_name] = ",".join(val)
+                val = ",".join(val)
+            cand_tuple = (candidates,) if isinstance(candidates, str) else tuple(candidates)
+            if not is_dict:
+                avail = [cand for cand in cand_tuple if hasattr(args, cand)]
             else:
-                flat[arg_name] = val
+                avail = [cand for cand in cand_tuple if cand in args]
+            chosen = avail[0] if avail else cand_tuple[0]
+            if explicit_keys is not None and any(c in explicit_keys for c in cand_tuple):
+                continue
+            flat[chosen] = val
 
     runner = config.get("runner")
     if isinstance(runner, dict):
@@ -637,6 +681,18 @@ def apply_config_defaults(
             raise SystemExit(
                 f"refusing to load untrusted runner {arg_name!r} ({value!r}) from contextlift.yaml; "
                 "custom plugins (MODULE:ATTR) and 'command' require --trust-config or explicit CLI --runner / --backend"
+            )
+        has_yes_flag = bool(args.get("yes") if is_dict else getattr(args, "yes", False))
+        if (
+            arg_name == "budget"
+            and has_yes_flag
+            and not trust_config
+            and isinstance(value, (int, float))
+            and float(value) > 0.0
+        ):
+            raise SystemExit(
+                f"refusing to combine --yes with budget_usd ({value}) from untrusted contextlift.yaml; "
+                "pass --budget explicitly on the CLI or pass --trust-config after inspecting contextlift.yaml"
             )
         if choices_map and arg_name in choices_map and value not in choices_map[arg_name]:
             allowed = ", ".join(sorted(str(c) for c in choices_map[arg_name]))

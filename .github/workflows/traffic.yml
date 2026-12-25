@@ -24,6 +24,10 @@ permissions:
   # true; the step below prefers it when present.
   contents: write
 
+concurrency:
+  group: "traffic-snapshot"
+  cancel-in-progress: false
+
 jobs:
   snapshot:
     runs-on: ubuntu-latest
@@ -106,10 +110,15 @@ jobs:
       - name: commit
         run: |
           set -euo pipefail
+          branch=$(git rev-parse --abbrev-ref HEAD)
+          if [ "$branch" != "metrics" ]; then
+            echo "::error::Refusing to push traffic snapshot to unexpected branch '$branch'" >&2
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add metrics.jsonl
           # Nothing to commit means the API returned the same bytes twice in a
           # day, which is a re-run and not a failure.
           git diff --staged --quiet || git commit -m "traffic $(date -u +%F)"
-          git push
+          git push origin metrics

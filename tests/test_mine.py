@@ -645,7 +645,8 @@ def test_mine_reads_several_logs_as_one(tmp_path, capsys):
     con.execute("CREATE TABLE jobs(id INT)")
     con.executemany("INSERT INTO orders VALUES (?)", [(1,), (2,)])
     con.executemany("INSERT INTO jobs VALUES (?)", [(1,)])
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     first = tmp_path / "a.csv"
     first.write_text("sql,times_seen\n\"SELECT id, COUNT(*) AS n FROM orders GROUP BY id\",5\n")
     second = tmp_path / "b.csv"
@@ -1423,8 +1424,8 @@ def test_mine_refuses_without_a_named_scope(tmp_path, capsys):
     assert "will not guess it" in err
     assert "--all-datasets" in err
     # The refusal has to carry the free commands, or it just blocks people.
-    assert "doc_coverage.py" in err
-    assert "estate_shape.py" in err
+    assert "doc-coverage" in err
+    assert "estate-shape" in err
 
 
 def test_sqlite_mine_auto_enables_all_datasets_without_flag(tmp_path, capsys):

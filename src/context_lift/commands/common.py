@@ -6,38 +6,23 @@ import argparse
 import contextlib
 import csv
 import dataclasses
-import datetime as dt
 import json
 import os
 import pathlib
-import shutil
 import sys
 import time
 
 from ..confirm import confirm_paid
-from ..ablate import ablate, climb, pool
-from ..attribute import attribute, count_rule_lines_without_identifier, parse_rules
-from ..backends import CredentialsMissing, estimate_cost_usd, price_table
+from ..backends import estimate_cost_usd
 from ..backends_db import (DEFAULT_MAX_BYTES, NEEDS_DATASET, dataset_names, datasets_to_read,
-                          demand_sql, is_bigquery, make_executor, parse_db_spec, query_log_sql,
-                          describe_tables, schema_text, write_demand, write_query_log)
+                          is_bigquery, make_executor, parse_db_spec, write_demand)
 from ..executor import (BIGQUERY_PRICE_AS_OF, BIGQUERY_USD_PER_TIB,
                        CREDENTIAL_REFUSAL_ADVICE, PLATFORM_REFUSAL_ADVICE,
                        bigquery_usd, is_read_only, not_found_in, parse_bytes)
-from ..examples import build_example_bank, save_bank
-from ..gate import gate, summarize, summarize_warnings
-from ..generate import estimate_run, generate_predictions, write_predictions
-from ..harness import (VERDICT_MEANINGS, subset, EvalReport, evaluate, load_report, rows_needing_judge,
-                      save_report)
-from ..leakage import SPLIT_SEED, check_leakage, split_golds
+from ..gate import summarize, summarize_warnings
+from ..harness import (VERDICT_MEANINGS, EvalReport, evaluate, load_report, save_report)
 from .. import identity
-from ..mine import MinedQuery, PromptQuestionWriter, mine_candidates
-from ..mine import summarize as summarize_candidates
-from ..mine import write_candidates
-from ..mine import CANDIDATE_COLUMNS, candidate_row
-from ..routing import (RoutingReport, evaluate_routing, evaluate_routing_sets,
-                      normalize_table_name)
-from ..triage import triage
+from ..routing import (RoutingReport, normalize_table_name)
 
 
 def _cli_override(name: str, current_fn):
@@ -830,15 +815,18 @@ def _record_sql_spend(args: argparse.Namespace, executor) -> None:
     args.telemetry = {**usage, "usd": spent, "elapsed_seconds": elapsed,
                       "workers": getattr(args, "workers", None) or 1,
                       "estimate": getattr(args, "sql_estimate", None)}
+    stream = sys.stderr if getattr(args, "json", False) else sys.stdout
     print(f"spent: {usage['queries']} queries, {usage['bytes_billed'] / 1e9:.3f} GB "
-          f"billed, ~${spent:.4f} on-demand, {elapsed / 60:.1f} minutes")
+          f"billed, ~${spent:.4f} on-demand, {elapsed / 60:.1f} minutes",
+          file=stream)
     expected = (getattr(args, "sql_estimate", None) or {}).get("calls")
     if expected is not None:
         cap = getattr(executor, "maximum_bytes_billed", None)
         ceiling = f" {cap / 1e9:g} GB" if cap else ""
         print(f"pre-pass: up to {expected} statements were expected to run, "
               f"{usage['queries']} ran, {int(usage.get('ceiling_kills') or 0)} killed at "
-              f"the{ceiling} --max-bytes ceiling (killed jobs are free)")
+              f"the{ceiling} --max-bytes ceiling (killed jobs are free)",
+              file=stream)
 
 
 def _checkpoint_ids(path: str | None) -> set[str]:
@@ -861,7 +849,8 @@ def _record_judge_spend(args: argparse.Namespace, backend) -> None:
     args.telemetry = {**(getattr(args, "telemetry", None) or {}),
                       "judge": {**usage, "estimated_cost_usd": spent,
                                 "price_table": backend.prices}}
-    print(spend_line(usage, spent, "judge spent"))
+    print(spend_line(usage, spent, "judge spent"),
+          file=sys.stderr if getattr(args, "json", False) else sys.stdout)
 
 
 def _sqls_of_predictions(paths: list[str]) -> list[str]:
@@ -871,7 +860,8 @@ def _sqls_of_predictions(paths: list[str]) -> list[str]:
 
 def _open_gold_cache(path: str | None, db: str | None,
                      reads: bool = True,
-                     hash_only: bool = False) -> tuple[dict | None, object]:
+                     hash_only: bool = False,
+                     json_mode: bool = False) -> tuple[dict | None, object]:
     """A gold cache that survives between commands, and a function to save it.
 
     The answer key runs unchanged in every arm and every repetition, so on a
@@ -895,12 +885,13 @@ def _open_gold_cache(path: str | None, db: str | None,
         return None, (lambda: None)
     from ..workspace import load_gold_cache, write_gold_cache
 
+    stream = sys.stderr if json_mode else sys.stdout
     cache, hash_entries, mismatch, stored_db = load_gold_cache(path, db)
     if mismatch:
         print(f"gold cache {path}: recorded for a different database "
-              f"({stored_db!r}), starting empty")
+              f"({stored_db!r}), starting empty", file=stream)
     if cache and reads:
-        print(f"gold cache {path}: {len(cache)} answer(s) reused, not executed")
+        print(f"gold cache {path}: {len(cache)} answer(s) reused, not executed", file=stream)
 
     def save() -> None:
         write_gold_cache(
@@ -911,9 +902,9 @@ def _open_gold_cache(path: str | None, db: str | None,
             prior_hashes=hash_entries if hash_only else None,
         )
         if hash_only:
-            print(f"gold cache -> {path}  ({len(cache)} answer hash(es), hash-only)")
+            print(f"gold cache -> {path}  ({len(cache)} answer hash(es), hash-only)", file=stream)
         else:
-            print(f"gold cache -> {path}  ({len(cache)} answer(s))")
+            print(f"gold cache -> {path}  ({len(cache)} answer(s))", file=stream)
 
     return cache, save
 
@@ -973,7 +964,6 @@ def _paid_gate(
     and then answers. It reads the controlling terminal, never stdin, so a
     host agent on auto-approve cannot answer on the caller's behalf.
     """
-    from ..confirm import confirm_paid
     decision = confirm_paid(
         "",
         budget=getattr(args, "budget", None),
@@ -1386,7 +1376,9 @@ def _golds_ran_at(path):
     import datetime
     import os
     try:
-        return datetime.datetime.utcfromtimestamp(os.path.getmtime(path))
+        return datetime.datetime.fromtimestamp(
+            os.path.getmtime(path), tz=datetime.timezone.utc
+        )
     except OSError:
         return None
 
@@ -2357,8 +2349,8 @@ def _split_from_files(args: argparse.Namespace) -> tuple[list[str], list[str]] |
                       f"its own from --holdout-share and --seed. Run `split` first "
                       "if you built worked examples from one half")
                 return None
-    ids = ([l.strip() for l in curate.read_text(encoding="utf-8").splitlines() if l.strip()],
-           [l.strip() for l in holdout.read_text(encoding="utf-8").splitlines() if l.strip()])
+    ids = ([line.strip() for line in curate.read_text(encoding="utf-8").splitlines() if line.strip()],
+           [line.strip() for line in holdout.read_text(encoding="utf-8").splitlines() if line.strip()])
     print(f"  split read from {source_desc}: "
           f"{len(ids[0])} working, {len(ids[1])} reserved")
     return ids
@@ -2385,7 +2377,7 @@ DEFAULT_ROW_CAP = 10_000
 
 
 # Shared with conventions.MIN_TIMES, named here so the help text can print it.
-from ..conventions import MIN_TIMES as CONVENTION_MIN_TIMES
+from ..conventions import MIN_TIMES as CONVENTION_MIN_TIMES  # noqa: E402, F401
 
 
 DB_HELP = (

@@ -172,7 +172,7 @@ def test_next_prints_paths_joined_to_the_workspace_so_the_line_runs_from_anywher
 
     out = capsys.readouterr().out
     assert code == 0
-    line = next(l for l in out.splitlines() if l.strip().startswith("$ "))
+    line = next(ln for ln in out.splitlines() if ln.strip().startswith("$ "))
     assert f"--workspace {ws.resolve()} gate" in line
     assert f"--golds {ws.resolve() / 'dataset' / 'questions.csv'}" in line
     assert f"--db {ws.resolve() / 'emp.sqlite'}" in line
@@ -998,7 +998,8 @@ def test_generate_with_a_command_backend_writes_predictions_and_the_routing_side
     import sys
     questions = _write_csv(tmp_path / "q.csv", ["id", "question", "gold_sql"],
                            [("q1", "names?", "SELECT name FROM main.emp")])
-    schema = tmp_path / "schema.txt"; schema.write_text("CREATE TABLE emp(name TEXT)")
+    schema = tmp_path / "schema.txt"
+    schema.write_text("CREATE TABLE emp(name TEXT)")
     runner = tmp_path / "agent.py"
     runner.write_text("import json, sys\nq = json.load(sys.stdin)\n"
                       "print(json.dumps({'sql': 'SELECT name FROM emp', 'table': 'main.emp'}))\n")
@@ -1028,7 +1029,8 @@ def test_a_runner_that_abstains_is_recorded_as_such_and_copies_are_named(tmp_pat
     import sys
     questions = _write_csv(tmp_path / "q.csv", ["id", "question", "gold_sql"],
                            [("q1", "names?", "SELECT name FROM main.emp")])
-    schema = tmp_path / "schema.txt"; schema.write_text("CREATE TABLE emp(name TEXT)")
+    schema = tmp_path / "schema.txt"
+    schema.write_text("CREATE TABLE emp(name TEXT)")
     runner = tmp_path / "agent.py"
     runner.write_text("import json, sys\nprint(json.dumps({'sql': '', 'abstained': True, 'note': 'no table fits'}))\n")
 
@@ -1113,7 +1115,8 @@ def test_a_refused_ids_reading_is_not_counted_as_a_look_at_the_reserved_half(tmp
     db = _seed_db(tmp_path)
     golds = _write_csv(tmp_path / "q.csv", ["id", "question", "gold_sql"],
                        [(f"q{i}", f"question {i}", "SELECT name FROM emp") for i in range(12)])
-    schema = tmp_path / "schema.txt"; schema.write_text("CREATE TABLE emp(name TEXT, age INT)")
+    schema = tmp_path / "schema.txt"
+    schema.write_text("CREATE TABLE emp(name TEXT, age INT)")
     workspace = tmp_path / "ws"
     ws = ["--workspace", str(workspace)]
     assert main(ws + ["split", "--golds", golds, "--out-curate", str(tmp_path / "c.txt"),
@@ -1141,7 +1144,8 @@ def test_ablate_ids_on_the_holdout_half_prints_no_training_caveat(tmp_path, caps
     db = _seed_db(tmp_path)
     golds = _write_csv(tmp_path / "q.csv", ["id", "question", "gold_sql"],
                        [(f"q{i}", f"question {i}", "SELECT name FROM emp") for i in range(12)])
-    schema = tmp_path / "schema.txt"; schema.write_text("CREATE TABLE emp(name TEXT, age INT)")
+    schema = tmp_path / "schema.txt"
+    schema.write_text("CREATE TABLE emp(name TEXT, age INT)")
     ws = ["--workspace", str(tmp_path / "ws")]
     assert main(ws + ["split", "--golds", golds, "--out-curate", str(tmp_path / "c.txt"),
                       "--out-holdout", str(tmp_path / "h.txt"),
@@ -1342,7 +1346,8 @@ def test_routing_commands_derive_the_gold_table_from_the_gold_sql(tmp_path, caps
                         ("q2", "?", "SELECT b FROM `p`.`ops`.`jobs`")])
 
     assert load_routing_golds(golds) == [("q1", "sales.orders|sales.items"), ("q2", "ops.jobs")]
-    catalog = tmp_path / "catalog.txt"; catalog.write_text("sales.orders\nsales.items\nops.jobs\n")
+    catalog = tmp_path / "catalog.txt"
+    catalog.write_text("sales.orders\nsales.items\nops.jobs\n")
     assert main(["routing-gate", "--golds", golds, "--catalog", str(catalog)]) == 0
     assert "2 questions, 3 golds" in capsys.readouterr().out
     preds = _write_csv(tmp_path / "routed.csv", ["id", "question", "gold_sql", "pred_table"],
@@ -1369,8 +1374,10 @@ def test_generate_infers_the_bigquery_dialect_from_the_workspace(tmp_path, capsy
     """Two paid arms on one estate asked for SQLite SQL because the default
     never looked at the warehouse the workspace already named."""
     questions = _write_csv(tmp_path / "q.csv", ["id", "question", "gold_sql"], [("q1", "?", "SELECT 1")])
-    schema = tmp_path / "schema.txt"; schema.write_text("CREATE TABLE t(a INT)")
-    workspace = tmp_path / "ws"; workspace.mkdir()
+    schema = tmp_path / "schema.txt"
+    schema.write_text("CREATE TABLE t(a INT)")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
     (workspace / "bigquery.txt").write_text("bq://billing/data.sales\n")
 
     assert main(["--workspace", str(workspace), "generate", "--questions", questions, "--schema", str(schema),
@@ -1428,7 +1435,7 @@ def test_catalog_list_writes_the_table_list_by_the_parent_entry_rule(tmp_path, c
     assert code == 0
     lines = out.read_text().splitlines()
     assert lines[0].startswith("# contextlift catalog-list") and "kept 3" in lines[1]
-    assert lines[2:] == sorted(lines[2:]) and all("." in l for l in lines[2:])
+    assert lines[2:] == sorted(lines[2:]) and all("." in ln for ln in lines[2:])
     assert "catalog -> " in capsys.readouterr().out
 
 
@@ -1531,7 +1538,8 @@ def test_catalog_route_refuses_a_pattern_without_the_placeholder_and_records_all
     monkeypatch.setattr("context_lift.catalog.transport_for", lambda *a, **k: _RoutingCatalog({}))
     questions = _write_csv(tmp_path / "q.csv", ["id", "question", "gold_sql"],
                            [("q1", "how many orders?", "SELECT COUNT(*) FROM sales.orders")])
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     (docs / "sales.orders.md").write_text("# sales.orders\n\n- an order is a paid basket\n")
     catalog = tmp_path / "catalog.txt"
     catalog.write_text("# from catalog-list\nsales.orders\nsales.items\n")
@@ -1571,7 +1579,8 @@ def test_catalog_route_keeps_the_entry_group_it_was_given(tmp_path, capsys, monk
 
     monkeypatch.setattr("context_lift.catalog.transport_for", lambda *a, **k: _TwoGroups({}))
     questions = _write_csv(tmp_path / "q.csv", ["id", "question"], [("q1", "how many orders?")])
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     (docs / "ops.jobs.md").write_text("# ops.jobs\n")
     route = ["catalog-route", "--project", "p", "--location", "us", "--questions", questions,
              "--docs", str(docs), "--routes-out", str(tmp_path / "routes.json"),
@@ -1590,8 +1599,10 @@ def test_catalog_route_keeps_the_entry_group_it_was_given(tmp_path, capsys, monk
 
 
 def test_catalog_push_dry_run_plans_and_writes_nothing_then_the_push_verifies(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     fake = _fake_catalog(monkeypatch, {"sales__orders": "old overview " * 200})
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     (docs / "sales.orders.md").write_text("# sales.orders\n\n## Rules\n\n- orders exclude cancelled\n\n"
                                           "## Columns\n| a | b | c |\n" + "| x | y | z |\n" * 200)
     (docs / "bare.md").write_text("no dataset")
@@ -1623,8 +1634,10 @@ def test_catalog_push_dry_run_plans_and_writes_nothing_then_the_push_verifies(tm
 def test_a_second_push_into_the_same_manifest_keeps_the_first_runs_records(tmp_path, capsys, monkeypatch):
     """The live push took 8 runs and wrote one manifest; the manifests after
     the first said "0 pages written" and held none of the page records."""
+    monkeypatch.chdir(tmp_path)
     _fake_catalog(monkeypatch, {"sales__orders": "old " * 400, "sales__items": "old " * 400})
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     for name in ("orders", "items"):
         (docs / f"sales.{name}.md").write_text(f"# sales.{name}\n" + "| x | y |\n" * 300)
     manifest = tmp_path / "push.json"
@@ -1645,9 +1658,11 @@ def test_a_second_push_into_the_same_manifest_keeps_the_first_runs_records(tmp_p
 def test_verify_only_skips_the_drafts_the_push_skipped(tmp_path, capsys, monkeypatch):
     """The push says "draft, not pushed" and the following --verify-only read
     the same page anyway, called it failed and exited 1."""
+    monkeypatch.chdir(tmp_path)
     from context_lift.draft import DRAFT_MARK
     fake = _fake_catalog(monkeypatch, {"sales__orders": "old " * 400, "sales__items": "old " * 400})
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     (docs / "sales.orders.md").write_text("# sales.orders\n" + "| x | y |\n" * 300)
     (docs / "sales.items.md").write_text(f"# sales.items\n{DRAFT_MARK}\n" + "| x | y |\n" * 300)
 
@@ -1666,8 +1681,10 @@ def test_verify_only_skips_the_drafts_the_push_skipped(tmp_path, capsys, monkeyp
 
 
 def test_catalog_push_refuses_when_a_reserved_answer_is_in_the_pages(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     fake = _fake_catalog(monkeypatch, {"sales__orders": "old overview " * 200})
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     (docs / "sales.orders.md").write_text("# page\n\nSELECT name FROM emp WHERE age > 30\n")
     holdout = _write_csv(tmp_path / "h.csv", ["id", "question", "gold_sql"],
                          [("q9", "names over 30?", "SELECT name FROM emp WHERE age > 30")])
@@ -1680,9 +1697,11 @@ def test_catalog_push_refuses_when_a_reserved_answer_is_in_the_pages(tmp_path, c
 def test_catalog_push_refuses_once_when_no_built_name_exists_at_all(tmp_path, capsys, monkeypatch):
     """113 failed page lines for one wrong flag is not a report; the push
     stops at phase 0 with the one reason."""
+    monkeypatch.chdir(tmp_path)
     fake = _fake_catalog(monkeypatch, {},
                          read_raises={GROUP_ENTRIES + "sales__orders", GROUP_ENTRIES + "sales__items"})
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     for name in ("orders", "items"):
         (docs / f"sales.{name}.md").write_text(f"# sales.{name}\n" + "| x | y |\n" * 300)
 
@@ -1697,6 +1716,7 @@ def test_catalog_push_refuses_once_when_no_built_name_exists_at_all(tmp_path, ca
 
 def test_an_interrupted_push_writes_the_manifest_so_far_and_says_how_to_continue(tmp_path, capsys, monkeypatch):
     """A push killed with SIGTERM after about 90 minutes had written no manifest."""
+    monkeypatch.chdir(tmp_path)
     fake = _fake_catalog(monkeypatch, {f"a__{n}": "old " * 600 for n in ("one", "two", "three")})
     real_write = fake.write_overview
 
@@ -1706,7 +1726,8 @@ def test_an_interrupted_push_writes_the_manifest_so_far_and_says_how_to_continue
         real_write(entry_name, text)
 
     fake.write_overview = write_or_interrupt
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     for name in ("one", "two", "three"):
         (docs / f"a.{name}.md").write_text(f"# a.{name}\n" + "| x | y |\n" * 300)
     manifest = tmp_path / "push.json"
@@ -1723,11 +1744,15 @@ def test_an_interrupted_push_writes_the_manifest_so_far_and_says_how_to_continue
 
 
 def test_a_second_push_on_the_same_workspace_is_refused_while_the_first_runs(tmp_path, capsys, monkeypatch):
-    import os, subprocess, sys
+    import os
+    import subprocess
+    import sys
     fake = _fake_catalog(monkeypatch, {"sales__orders": "old overview " * 200})
-    docs = tmp_path / "docs"; docs.mkdir()
+    docs = tmp_path / "docs"
+    docs.mkdir()
     (docs / "sales.orders.md").write_text("# sales.orders\n" + "| x | y |\n" * 300)
-    ws = tmp_path / "ws"; ws.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
     lock = ws / "catalog-push.lock"
     lock.write_text(json.dumps({"pid": os.getpid(), "started_at": "2026-09-05T10:00:00"}))
 
@@ -1736,7 +1761,8 @@ def test_a_second_push_on_the_same_workspace_is_refused_while_the_first_runs(tmp
     assert refused == 2 and fake.write_calls == 0
     assert (f"a catalog-push started at 2026-09-05T10:00:00 (pid {os.getpid()}) is still running on this "
             "workspace; two pushes on one group race each other") in capsys.readouterr().out
-    finished = subprocess.Popen([sys.executable, "-c", ""]); finished.wait()
+    finished = subprocess.Popen([sys.executable, "-c", ""])
+    finished.wait()
     lock.write_text(json.dumps({"pid": finished.pid, "started_at": "2026-09-05T09:00:00"}))
 
     assert main(["--workspace", str(ws)] + PUSH + ["--docs", str(docs)]) == 0
@@ -1746,7 +1772,9 @@ def test_a_second_push_on_the_same_workspace_is_refused_while_the_first_runs(tmp
 
 
 def test_sigterm_inside_the_push_guard_becomes_system_exit_143():
-    import os, signal, time
+    import os
+    import signal
+    import time
     from context_lift.cli import _exit_on_signals
     before = signal.getsignal(signal.SIGTERM)
 
@@ -1762,7 +1790,6 @@ def test_sigterm_inside_the_push_guard_becomes_system_exit_143():
 def _fake_workspace_run(workspace, run_id, command, started_at, inputs=None,
                         outputs=None, exit_code=0, telemetry=None):
     """One runs/<id>/manifest.json written by hand, with real hashes."""
-    import hashlib
     run_dir = workspace / "runs" / run_id
     (run_dir / "outputs").mkdir(parents=True)
     manifest = {"schema_version": 1, "run_id": run_id, "command": command,
@@ -1819,12 +1846,14 @@ def test_a_push_that_was_killed_still_says_the_catalog_changed_between_the_arms(
 def test_ablate_says_when_the_catalog_was_pushed_to_between_the_arms(tmp_path, capsys, monkeypatch):
     """A push is a change of the catalog; the manifests know when it happened
     and the arms know when they ran."""
-    fake = _fake_catalog(monkeypatch, {"sales__orders": "old overview " * 200})
+    _fake_catalog(monkeypatch, {"sales__orders": "old overview " * 200})
     db = _seed_db(tmp_path)
     ws = ["--workspace", str(tmp_path / "ws")]
     questions = _write_csv(tmp_path / "q.csv", ["id", "question", "gold_sql"], [("q1", "names?", "SELECT name FROM emp")])
-    schema = tmp_path / "schema.txt"; schema.write_text("CREATE TABLE emp(name TEXT)")
-    docs = tmp_path / "docs"; docs.mkdir()
+    schema = tmp_path / "schema.txt"
+    schema.write_text("CREATE TABLE emp(name TEXT)")
+    docs = tmp_path / "docs"
+    docs.mkdir()
     (docs / "sales.orders.md").write_text("# sales.orders\n" + "| x | y |\n" * 300)
 
     def arm(name, answer):
@@ -1837,7 +1866,8 @@ def test_ablate_says_when_the_catalog_was_pushed_to_between_the_arms(tmp_path, c
         return str(report)
 
     before = arm("a", "SELECT age FROM emp")
-    import time; time.sleep(1.1)              # run ids are second-resolution
+    import time
+    time.sleep(1.1)              # run ids are second-resolution
     assert main(ws + PUSH + ["--docs", str(docs)]) == 0
     time.sleep(1.1)
     after = arm("b", "SELECT name FROM emp")
@@ -2061,8 +2091,9 @@ def test_the_first_report_defines_its_own_jargon(tmp_path, capsys):
     predictions = _write_csv(tmp_path / "p.csv", ["id", "question", "gold_sql", "pred_sql"], [
         ("q1", "who", "SELECT name FROM emp", "SELECT name FROM emp"),
         ("q2", "how old", "SELECT age FROM emp", "SELECT name FROM emp"),
-        ("q3", "nobody", "SELECT name FROM emp WHERE age > 99", "SELECT name FROM emp"),
-        ("q4", "broken", "SELECT name FROM emp", "SELECT nope FROM emp")])
+        ("q3", "nobody", "SELECT name FROM emp", "SELECT name FROM emp WHERE age > 99"),
+        ("q4", "broken", "SELECT name FROM emp", "SELECT nope FROM emp"),
+        ("q5", "empty gold", "SELECT name FROM emp WHERE age > 99", "SELECT name FROM emp")])
 
     main(["score", "--db", str(db), "--predictions", predictions])
 
@@ -2071,17 +2102,18 @@ def test_the_first_report_defines_its_own_jargon(tmp_path, capsys):
     assert "the range the true share is probably in" in out
     # every verdict code carries its meaning on the same line
     assert "MISMATCH    wrong     ran, but returned different rows" in out
-    assert "one side returned no rows and the other returned some" in out
+    assert "the prediction returned no rows while the answer key returned some" in out
     assert "the agent's query did not run" in out
+    assert "the answer key returned no rows" in out
 
 
 def test_every_verdict_the_scorer_can_print_has_a_meaning():
     """A code with no meaning is the defect; a meaning with no code is dead
     text. Both directions checked, so neither drifts."""
-    from context_lift.harness import (GOLD_ERROR, PRED_ERROR, PRED_ROW_CAP_EXCEEDED,
+    from context_lift.harness import (GOLD_EMPTY, GOLD_ERROR, PRED_ERROR, PRED_ROW_CAP_EXCEEDED,
                                   REFUSED, ROW_CAP_HIT, VERDICT_MEANINGS)
 
-    printable = {"MATCH", "MISMATCH", "EMPTY_ONE", "EMPTY_BOTH", PRED_ERROR,
+    printable = {"MATCH", "MISMATCH", "EMPTY_ONE", "EMPTY_BOTH", GOLD_EMPTY, PRED_ERROR,
                  GOLD_ERROR, REFUSED, ROW_CAP_HIT, PRED_ROW_CAP_EXCEEDED}
 
     assert set(VERDICT_MEANINGS) == printable

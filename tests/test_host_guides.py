@@ -39,20 +39,24 @@ def test_the_committed_extension_is_not_stale():
         f"from. Run: python scripts/sync_host_guides.py\n{result.stderr}")
 
 
-def test_editing_the_skill_makes_the_check_fail(tmp_path, monkeypatch):
-    """A drift check that cannot fail is not a check. Proven by editing the
-    source and watching --check reject the committed output."""
-    original = SKILL.read_text()
-    try:
-        SKILL.write_text(original + "\n\nA sentence that is not in the copy.\n")
-        result = subprocess.run([sys.executable, str(SCRIPT), "--check"],
-                                capture_output=True, text=True, timeout=60)
-        assert result.returncode == 1
-        assert "stale" in result.stderr
-        # and it wrote nothing while checking
-        assert "not in the copy" not in GUIDE.read_text()
-    finally:
-        SKILL.write_text(original)
+def test_editing_the_skill_makes_the_check_fail(tmp_path):
+    """A drift check that cannot fail is not a check. Proven by editing an
+    isolated copy of the source and watching --check reject the stale output."""
+    import shutil
+    shutil.copy2(ROOT / "pyproject.toml", tmp_path / "pyproject.toml")
+    skill_copy = tmp_path / ".claude" / "skills" / "contextlift" / "SKILL.md"
+    skill_copy.parent.mkdir(parents=True)
+    skill_copy.write_text(SKILL.read_text() + "\n\nA sentence that is not in the copy.\n")
+    ext_copy = tmp_path / ".gemini" / "extensions" / "contextlift"
+    shutil.copytree(EXTENSION, ext_copy)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--root", str(tmp_path), "--check"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 1
+    assert "stale" in result.stderr
+    # and it wrote nothing while checking
+    assert "not in the copy" not in (ext_copy / "GEMINI.md").read_text()
 
 
 def test_the_manifest_has_the_two_required_fields():

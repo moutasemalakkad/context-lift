@@ -113,16 +113,16 @@ example-bird-enterprise: ## tour the fresh 11-database BIRD result (offline, fre
 
 probe-glossary-tiers:  ## can a catalog term live under a team category? needs PROJECT= and ADC
 	@test -n "$(PROJECT)" || { echo "usage: make probe-glossary-tiers PROJECT=your-project"; exit 1; }
-	@uv run python scripts/probe_glossary_tiers.py --project $(PROJECT) \
+	@uv run --no-project python scripts/probe_glossary_tiers.py --project $(PROJECT) \
 		--out docs/evidence/glossary-tiers.json
 
 answer-cost:  ## what the agent's own SQL cost, from the job ids a run records
 	@test -n "$(RUN)" -a -n "$(PROJECT)" || { echo "usage: make answer-cost RUN=run-rows.csv PROJECT=your-project"; exit 1; }
-	@uv run python scripts/answer_cost.py "$(RUN)" "$(PROJECT)"
+	@uv run --no-project python scripts/answer_cost.py "$(RUN)" "$(PROJECT)"
 
 classes-thelook:  ## what each class of context is worth, and what each costs (needs PROJECT= and ADC; RESUME=file.ckpt replays a paid run for free)
 	@test -n "$(PROJECT)" || { echo "usage: make classes-thelook PROJECT=your-project [RESUME=/tmp/classes.ckpt]"; exit 1; }
-	@uv run contextlift classes --spec examples/thelook/spec \
+	@uv run --no-project contextlift classes --spec examples/thelook/spec \
 		--golds examples/thelook/golds.csv \
 		--db bq://$(PROJECT) --project $(PROJECT) --cost --run \
 		--budget $(or $(BUDGET),20) --yes \
@@ -131,7 +131,7 @@ classes-thelook:  ## what each class of context is worth, and what each costs (n
 
 check-board:  ## check the planning board against the code (needs CHECKLIST=path)
 	@test -n "$(CHECKLIST)" || { echo "usage: make check-board CHECKLIST=path/to/checklist.md"; exit 1; }
-	@CONTEXTLIFT_CHECKLIST="$(CHECKLIST)" uv run pytest -q tests/test_checklist_matches_the_code.py
+	@CONTEXTLIFT_CHECKLIST="$(CHECKLIST)" uv run --no-project pytest -q tests/test_checklist_matches_the_code.py
 
 results-chart:  ## redraw the README's brand wordmark and verdict SVGs from docs/assets/results.json
 	@uv run --no-project python scripts/make_brand_assets.py
@@ -148,6 +148,7 @@ check-wheel:  ## build the wheel and prove `uvx contextlift demo` and all 3 foll
 	@rm -rf dist
 	@UV_INDEX_URL=$(INDEX) uv build
 	@WORK=$$(mktemp -d); \
+	 trap 'rm -rf "$$WORK"' EXIT; \
 	 env -u VIRTUAL_ENV uv venv -q "$$WORK/.venv"; \
 	 env -u VIRTUAL_ENV uv pip install -q --python "$$WORK/.venv/bin/python" \
 	   --index-url $(INDEX) dist/*.whl; \
@@ -177,4 +178,5 @@ check-wheel:  ## build the wheel and prove `uvx contextlift demo` and all 3 foll
 	   | "$$WORK/.venv/bin/python" - "$$WORK/demo.log" "$$WORK"
 
 clean: ## remove venv, caches, and scratch example DBs
-	rm -rf .venv .pytest_cache **/__pycache__ *.egg-info examples/*.db
+	rm -rf .venv .pytest_cache .ruff_cache *.egg-info examples/*.db
+	find . -type d -name __pycache__ -prune -exec rm -rf {} +

@@ -41,12 +41,24 @@
           "name": "--attestation",
           "description": "Optional path to attestation.json verifying the served spec.",
           "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--max-age-seconds",
+          "description": "Optional freshness TTL in seconds for --attestation.",
+          "isRequired": false
         }
       ],
       "environmentVariables": [
         {
           "name": "CONTEXTLIFT_SIGN_KEY",
           "description": "HMAC-SHA256 verification key for signed attestation.json bundles.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "CONTEXTLIFT_VERIFY_KEYS",
+          "description": "Optional JSON object or comma-separated key_id=secret keyring for key rotation.",
           "isRequired": false,
           "isSecret": true
         }

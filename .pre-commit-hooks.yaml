@@ -10,7 +10,7 @@
 
 - id: contextlift-gate
   name: Context-Lift Answer-Key Gate
-  description: Audit gold SQL files for 16 answer-key defect classes before evaluation.
+  description: Audit gold SQL files for answer-key defect classes before evaluation (pass --db, --golds, and --timeout 60 in hook args or contextlift.yaml).
   entry: contextlift gate
   language: python
   additional_dependencies: ["duckdb>=1"]

@@ -21,9 +21,7 @@ differ, which is exactly the situation nobody could see before.
 """
 from __future__ import annotations
 
-import pathlib
 
-import pytest
 
 from context_lift.round import Gold, _arm_table_key, project_mismatches
 from context_lift.runners import Arm

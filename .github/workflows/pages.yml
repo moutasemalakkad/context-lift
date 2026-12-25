@@ -30,15 +30,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build static docs and showcase site
-        run: |
-          python3 scripts/build_site.py --out _site
-          mkdir -p _site/assets
-          cp docs/assets/wordmark-dark.svg docs/assets/wordmark-light.svg \
-             docs/assets/verdicts-dark.svg docs/assets/verdicts-light.svg \
-             docs/assets/pr-summary.png docs/assets/verdict-bundle.png \
-             docs/assets/steward-review.png docs/assets/social-card.png \
-             docs/assets/demo.gif docs/assets/results.json _site/assets/
-          cp docs/site/verdict.html docs/site/steward_review.html _site/
+        run: python3 scripts/build_site.py --out _site
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

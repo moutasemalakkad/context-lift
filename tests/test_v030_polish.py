@@ -18,7 +18,6 @@ from context_lift.cli import main
 from context_lift.harness import EvalReport, QuestionResult
 from context_lift.metrics import proportion
 from context_lift.pr_summary import (
-    build_pr_summary,
     format_pr_summary,
     load_pr_summary_inputs,
 )

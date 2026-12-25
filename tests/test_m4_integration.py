@@ -17,13 +17,11 @@ import time
 import pytest
 
 from context_lift import cli, identity, loop, triage, workspace
-from context_lift.ablate import ablate
-from context_lift.backends import echo_backend
 from context_lift.bundle import collect as collect_bundle
 from context_lift.harness import REFUSED, VERDICT_MEANINGS, evaluate
 from context_lift.history import build as build_history
 from context_lift.round import Arm, Gold, _tables_of, run as run_round
-from context_lift.runners import CommandRunner, Prediction, PromptRunner, Runner
+from context_lift.runners import Prediction
 
 
 def _seed_emp_db(path: pathlib.Path) -> str:
@@ -257,7 +255,7 @@ def test_paths_in_and_record_run_handle_overlong_strings_without_oserror(tmp_pat
     assert workspace._paths_in(long_arg) == []
     assert workspace._paths_in([long_arg, f"label={long_arg}"]) == []
 
-    db = _seed_emp_db(tmp_path / "shop.db")
+    _seed_emp_db(tmp_path / "shop.db")
     q_csv = _write_csv(
         tmp_path / "q.csv",
         ["id", "question", "gold_sql"],

@@ -123,12 +123,18 @@ def documented_datasets(manifest: str | pathlib.Path) -> list[str]:
 
 def coverage_for_file(path: str | pathlib.Path, datasets: list[str]) -> tuple[int, int, int]:
     """Return (total_rows, documented_hits, passing_documented_hits) for a CSV."""
-    with pathlib.Path(path).open(newline="", encoding="utf-8") as handle:
+    with pathlib.Path(path).open(newline="", encoding="utf-8-sig") as handle:
         rows = list(csv.DictReader(handle))
-    hit = [
-        r for r in rows
-        if any("." + d + "." in (r.get("gold_sql") or "") for d in datasets)
-    ]
+    ds_lower = {d.strip().lower() for d in datasets if d.strip()}
+
+    def _touches_documented(sql: str) -> bool:
+        for tname in tables_named(sql):
+            parts = tname.lower().split(".")
+            if len(parts) >= 2 and parts[-2] in ds_lower:
+                return True
+        return False
+
+    hit = [r for r in rows if _touches_documented(r.get("gold_sql") or "")]
     passing = [
         r for r in hit
         if (r.get("gate_status") or "ok").startswith("ok")
@@ -180,8 +186,8 @@ def doc_coverage_main(argv: list[str] | None = None, out: Callable[[str], None] 
 # ---------------------------------------------------------------------------
 
 RESOLVABLE_LIFT_SETS = [
-    ("Acme reserved, 2026-09-12", 29),
-    ("Acme, all deep golds", 43),
+    ("Enterprise reserved sample", 29),
+    ("Enterprise full gold set", 43),
     ("thelook", 104),
     ("BEAVER DW holdout (CASE_STUDY.md)", 596),
 ]
@@ -204,7 +210,7 @@ def resolvable_lift_report(out: Callable[[str], None] = print) -> None:
         out(f"    {d} disagreements, all one way -> p = {two_sided_p(d, 0):.4f}")
     out("")
     out(
-        "  the 2026-09-12 Acme round: 1 fixed, 3 broke, "
+        "  small sample illustration: 1 fixed, 3 broke, "
         f"p = {two_sided_p(1, 3):.4f}"
     )
     out("  four disagreements cannot reach 0.05 in any arrangement.")

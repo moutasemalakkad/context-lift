@@ -16,6 +16,7 @@ from context_lift.csv_safe import strip_csv_guard_row
 from context_lift.executor import DEFAULT_ROW_CAP, Executor, read_only_violation
 from context_lift.gate import gate_one
 from context_lift.harness import (
+    GOLD_EMPTY,
     GOLD_ERROR,
     PRED_ERROR,
     PRED_ROW_CAP_EXCEEDED,
@@ -158,8 +159,15 @@ class SqlEval:
         do_audit = self._audit_golds if audit_gold is None else audit_gold
         gold_defects: tuple[str, ...] = ()
         gold_warnings: tuple[str, ...] = ()
+        gold_cache: dict[str, Any] = {}
         if do_audit:
-            finding = gate_one(self.nodeid, gold_sql, self.executor, question=question)
+            finding = gate_one(
+                self.nodeid,
+                gold_sql,
+                self.executor,
+                gold_cache=gold_cache,
+                question=question,
+            )
             gold_defects = finding.defects
             gold_warnings = finding.warnings
 
@@ -192,7 +200,9 @@ class SqlEval:
             )
             return res
 
-        gold_exec = self.executor.execute(gold_sql)
+        gold_exec = gold_cache.get(gold_sql)
+        if gold_exec is None:
+            gold_exec = self.executor.execute(gold_sql)
         if not gold_exec.ok:
             res = SqlEvalResult(
                 verdict=GOLD_ERROR,
@@ -212,6 +222,23 @@ class SqlEval:
                 ok=None,
                 detail="gold query hit the executor row cap",
                 gold_rows=len(gold_exec.rows),
+                gold_defects=gold_defects,
+                gold_warnings=gold_warnings,
+            )
+            self._recorder.record(
+                self.nodeid, verdict=res.verdict, ok=res.ok, detail=res.detail, gold_defects=gold_defects
+            )
+            return res
+
+        # Exclude 0-row golds unconditionally regardless of prediction so empty
+        # gold rows never create outcome-dependent missingness across arms.
+        if not gold_exec.rows:
+            res = SqlEvalResult(
+                verdict=GOLD_EMPTY,
+                ok=None,
+                detail=VERDICT_MEANINGS.get(GOLD_EMPTY, "answer key returned no rows"),
+                gold_rows=0,
+                pred_rows=0,
                 gold_defects=gold_defects,
                 gold_warnings=gold_warnings,
             )
@@ -366,6 +393,37 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "sql_golds(path): parametrize a test with one GoldCase per row in a contextlift golds CSV",
     )
+    compare_path = config.getoption("--sql-compare")
+    max_reg = config.getoption("--sql-max-regressions")
+    save_path = config.getoption("--sql-save-baseline")
+
+    if max_reg is not None:
+        if max_reg < 0:
+            raise pytest.UsageError(
+                f"--sql-max-regressions must be a non-negative integer, got {max_reg}"
+            )
+        if not compare_path:
+            raise pytest.UsageError(
+                "--sql-max-regressions requires --sql-compare FILE"
+            )
+    if compare_path:
+        p = pathlib.Path(compare_path)
+        if not p.is_file():
+            raise pytest.UsageError(f"--sql-compare baseline file not found: {p}")
+        try:
+            load_baseline(p)
+        except (OSError, ValueError) as exc:
+            raise pytest.UsageError(f"invalid --sql-compare baseline {p}: {exc}") from exc
+
+    if hasattr(config, "workerinput") and (compare_path or save_path or max_reg is not None):
+        import warnings
+        warnings.warn(
+            "pytest-sql-eval baseline save/compare is single-process only; "
+            "run without pytest-xdist (-n 0) for accurate paired session summaries.",
+            UserWarning,
+            stacklevel=2,
+        )
+
     config.stash[_RECORDER_KEY] = _SessionRecorder()
 
 
@@ -389,14 +447,20 @@ def sql_eval_connection() -> Any:
 
 
 def _is_executor(obj: Any) -> bool:
-    """Return True if obj is a contextlift Executor rather than a DB-API connection.
+    """Return True if obj is a contextlift Executor rather than a DB-API or SQLAlchemy connection.
 
     DB-API 2.0 connections (sqlite3, duckdb, psycopg, snowflake, databricks)
-    expose ``.cursor()``; several (sqlite3, duckdb) also expose ``.execute()``,
-    which fools structural ``isinstance(obj, Executor)`` protocol checks.
+    expose ``.cursor()``; several (sqlite3, duckdb) and SQLAlchemy connections
+    also expose ``.execute()``, which fools structural ``isinstance(obj, Executor)``
+    protocol checks.
     """
     if isinstance(obj, DBAPIExecutor):
         return True
+    mod = type(obj).__module__.lower()
+    if mod.startswith("sqlalchemy"):
+        return False
+    if callable(getattr(obj, "exec_driver_sql", None)):
+        return False
     if callable(getattr(obj, "cursor", None)):
         return False
     return callable(getattr(obj, "execute", None))
@@ -408,12 +472,15 @@ def _sql_eval_executor(request: pytest.FixtureRequest, sql_eval_connection: Any)
         if _is_executor(sql_eval_connection):
             yield sql_eval_connection
             return
-        if callable(getattr(sql_eval_connection, "cursor", None)):
+        if (
+            callable(getattr(sql_eval_connection, "cursor", None))
+            or callable(getattr(sql_eval_connection, "exec_driver_sql", None))
+        ):
             yield DBAPIExecutor(sql_eval_connection, row_cap=DEFAULT_ROW_CAP)
             return
         raise pytest.UsageError(
-            "sql_eval_connection must return a DB-API 2.0 connection (with .cursor()) "
-            "or a contextlift Executor (with .execute() returning ExecResult)"
+            "sql_eval_connection must return a DB-API 2.0 connection (with .cursor()), "
+            "a SQLAlchemy connection (with .exec_driver_sql()), or a contextlift Executor"
         )
 
     db_spec = request.config.getoption("--sql-db")

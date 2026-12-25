@@ -15,6 +15,7 @@ import io
 import json
 import pathlib
 import re
+import shlex
 from dataclasses import dataclass
 
 from .csv_safe import csv_safe_row
@@ -249,22 +250,35 @@ def run_init(
     safe_db = redact_uri_secrets(detected_db) if detected_db else None
     db_credentials_redacted = bool(detected_db and safe_db != detected_db)
 
+    def _yaml_scalar(value: str) -> str:
+        # Quote values containing whitespace or YAML-significant tokens while
+        # keeping ordinary URIs (`sqlite:///...`, `duckdb://...`) unquoted.
+        if (
+            not value
+            or re.search(r"[\s{}\[\],\"'`\\]|:\s|:$|(?:^|\s)#", value)
+            or value[0] in "&*?|>!%@-+"
+        ):
+            return json.dumps(value)
+        return value
+
     cfg_path = root / "contextlift.yaml"
     if not cfg_path.exists() or force:
         if safe_db:
-            db_line = f"db: {safe_db}\n"
+            db_val = _yaml_scalar(safe_db)
+            db_line = f"db: {db_val}\n"
             if db_credentials_redacted:
                 db_line = (
                     "# Credentials were stripped from --db; supply password/token via environment "
                     "variables (e.g. PGPASSWORD, SNOWFLAKE_PASSWORD, DATABRICKS_TOKEN).\n"
-                    f"db: {safe_db}\n"
+                    f"db: {db_val}\n"
                 )
         else:
             db_line = "# db: duckdb://warehouse.duckdb\n"
+        spec_val = _yaml_scalar(f"{spec_rel}/")
         cfg_text = (
             "# contextlift project configuration (CLI flags always override)\n"
             f"{db_line}"
-            f"spec: {spec_rel}/\n"
+            f"spec: {spec_val}\n"
             "golds: golds.csv\n"
             "workspace: .contextlift\n"
             "timeout: 60\n"
@@ -280,20 +294,23 @@ def run_init(
         )
         atomic_write_text(cfg_path, cfg_text)
 
+    q_spec = shlex.quote(f"{spec_rel}/")
+    q_dbt = shlex.quote(dbt_cli_arg) if detected_dbt else ""
+    q_db = shlex.quote(safe_db) if safe_db else ""
     lint_cmd = (
-        f"contextlift lint --spec {spec_rel}/"
-        + (f" --dbt {dbt_cli_arg}" if detected_dbt else "")
-        + (f" --db {safe_db}" if safe_db else "")
+        f"contextlift lint --spec {q_spec}"
+        + (f" --dbt {q_dbt}" if detected_dbt else "")
+        + (f" --db {q_db}" if safe_db else "")
     )
     review_cmd = (
-        f"contextlift review --sheet review/review.csv --html"
-        + (f" --db {safe_db}" if safe_db else "")
+        "contextlift review --sheet review/review.csv --html"
+        + (f" --db {q_db}" if safe_db else "")
         if candidates
         else "contextlift review --candidates candidates.csv --out review/ && contextlift review --sheet review/review.csv --html"
     )
     round_cmd = (
-        f"contextlift --workspace .contextlift round --spec {spec_rel}/ --golds golds.csv"
-        + (f" --db {safe_db}" if safe_db else "")
+        f"contextlift --workspace .contextlift round --spec {q_spec} --golds golds.csv"
+        + (f" --db {q_db}" if safe_db else "")
     )
 
     return InitResult(

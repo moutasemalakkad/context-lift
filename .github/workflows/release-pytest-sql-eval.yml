@@ -8,13 +8,14 @@ on:
     tags: ["pytest-sql-eval-v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
-      id-token: write
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -47,7 +48,7 @@ jobs:
           uv pip install --python .venv-plugin/bin/python pytest duckdb -e . -e packages/pytest-sql-eval
           .venv-plugin/bin/pytest -q packages/pytest-sql-eval/tests
 
-      - name: build and validate wheel + sdist
+      - name: build and validate wheel + sdist + SHA256SUMS
         run: |
           uv build --out-dir dist-pytest-sql-eval packages/pytest-sql-eval
           uvx twine check dist-pytest-sql-eval/*
@@ -58,6 +59,11 @@ jobs:
           sdists = sorted(dist.glob("*.tar.gz"))
           wheels = sorted(dist.glob("*.whl"))
           assert len(sdists) == 1 and len(wheels) == 1, (sdists, wheels)
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              pkg_infos = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO")]
+              assert pkg_infos, "PKG-INFO missing from sdist"
+              pkg_info = tf.extractfile(pkg_infos[0]).read().decode("utf-8")
+              assert "Metadata-Version: 2.4" in pkg_info, pkg_info[:300]
           with zipfile.ZipFile(wheels[0]) as zf:
               meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
               meta = zf.read(meta_names[0]).decode("utf-8")
@@ -66,8 +72,9 @@ jobs:
               assert ep_names, "missing pytest11 entry_points.txt"
               ep = zf.read(ep_names[0]).decode("utf-8")
               assert "pytest11" in ep and "pytest_sql_eval.plugin" in ep
-          print("OK: wheel and pytest11 entry point verified")
+          print("OK: sdist, wheel, Metadata-Version: 2.4, and pytest11 entry point verified")
           PY
+          (cd dist-pytest-sql-eval && sha256sum *.whl *.tar.gz > SHA256SUMS)
 
       - name: smoke-test built wheel in a clean venv
         run: |
@@ -77,19 +84,42 @@ jobs:
           /tmp/plugin-wheel-venv/bin/pytest --help | grep -q -- "--sql-db"
           /tmp/plugin-wheel-venv/bin/pytest -q packages/pytest-sql-eval/tests
 
+      - name: upload plugin release distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-sql-eval-dist
+          path: dist-pytest-sql-eval/
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/pytest-sql-eval-v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - name: download plugin release distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: pytest-sql-eval-dist
+          path: dist-pytest-sql-eval/
+
+      - name: verify SHA256SUMS
+        run: (cd dist-pytest-sql-eval && sha256sum -c SHA256SUMS)
+
       - name: publish pytest-sql-eval to PyPI
-        if: startsWith(github.ref, 'refs/tags/pytest-sql-eval-v')
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist-pytest-sql-eval/
 
-      - name: create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/pytest-sql-eval-v')
+      - name: create GitHub Release with wheels and checksums
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             echo "GitHub Release ${GITHUB_REF_NAME} already exists"
+            gh release upload "${GITHUB_REF_NAME}" dist-pytest-sql-eval/*.whl dist-pytest-sql-eval/*.tar.gz dist-pytest-sql-eval/SHA256SUMS --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" --generate-notes
+            gh release create "${GITHUB_REF_NAME}" dist-pytest-sql-eval/*.whl dist-pytest-sql-eval/*.tar.gz dist-pytest-sql-eval/SHA256SUMS --generate-notes
           fi

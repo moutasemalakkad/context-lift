@@ -26,7 +26,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import pathlib
 import re
 from dataclasses import dataclass
@@ -129,7 +128,7 @@ _ANALYTICAL_OPERATORS = frozenset({
 # Token specification for structural SQL normalization.
 _SQL_LEX = re.compile(
     r"""
-    (?P<line_comment>--[^\n]*|\#[^\n]*)
+    (?P<line_comment>--[^\n]*|\#(?![>=#-])[^\n]*)
     |(?P<block_comment>/\*[\s\S]*?\*/)
     |(?P<str>(?<![A-Za-z0-9_])(?:rb|br|r|b)?'(?:\\.|''|[^'\\])*')
     |(?P<backtick>`[^`]+`)
@@ -2533,8 +2532,9 @@ def _stem_word(word: str) -> str:
 
 def question_content_tokens(question: str) -> list[str]:
     """Ordered normalized content tokens of a question (stop words and bare
-    numbers removed, light stemming and domain synonym folding applied)."""
-    raw_words = re.findall(r"[a-z0-9]+", (question or "").lower())
+    numbers removed, light stemming and domain synonym folding applied).
+    Supports Unicode word characters across non-English questions."""
+    raw_words = re.findall(r"[^\W_]+", (question or "").lower())
     out: list[str] = []
     for w in raw_words:
         if w.isdigit() or re.fullmatch(r"\d+(?:st|nd|rd|th)", w):
@@ -2608,6 +2608,25 @@ _INLINE_SQL = re.compile(
 )
 
 
+def _split_sql_statements(block: str) -> list[str]:
+    """Split a SQL code block on semicolons outside string literals and comments."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    for m in _SQL_LEX.finditer(block or ""):
+        tok = m.group()
+        if m.lastgroup == "op" and tok == ";":
+            chunk = "".join(buf).strip()
+            if chunk:
+                stmts.append(chunk)
+            buf = []
+        else:
+            buf.append(tok)
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
 def _extract_sql_candidates(text: str) -> list[str]:
     """Extract candidate SQL statements from mixed prose/markdown context."""
     candidates: list[str] = []
@@ -2617,7 +2636,7 @@ def _extract_sql_candidates(text: str) -> list[str]:
     # 1. Fenced code blocks.
     for match in _FENCED_BLOCK.finditer(text):
         block = match.group(1).strip()
-        for stmt in block.split(";"):
+        for stmt in _split_sql_statements(block):
             stmt = stmt.strip()
             if stmt and re.match(r"^(?:with|select)\b", stmt, re.I):
                 candidates.append(stmt)
@@ -2763,7 +2782,7 @@ def _compute_idf(docs: list[list[str]]) -> dict[str, float]:
 
 def check_leakage(
     golds: list[tuple[str, str, str]],
-    context: str,
+    context: str | None,
     retrieved: dict[str, str] | None = None,
     *,
     question_threshold: float = _QUESTION_SIMILARITY_THRESHOLD,
@@ -2785,8 +2804,9 @@ def check_leakage(
     masking literals) and normalized question similarity (verbatim substring
     plus content-token / bigram Jaccard and IDF cosine similarity).
     """
+    context_str = context or ""
     retrieved = retrieved or {}
-    everything = "\n".join([context] + [retrieved[k] for k in sorted(retrieved)])
+    everything = "\n".join([context_str] + [retrieved[k] or "" for k in sorted(retrieved)])
 
     # Precompute normalized SQL shapes and question units per unique text blob.
     blob_cache: dict[str, tuple[set[str], str, str, list[str], dict[str, float]]] = {}
@@ -2810,7 +2830,7 @@ def check_leakage(
 
     findings: list[LeakFinding] = []
     for gold_id, question, gold_sql in golds:
-        text = f"{context}\n{retrieved[gold_id]}" if gold_id in retrieved else everything
+        text = f"{context_str}\n{retrieved[gold_id] or ''}" if gold_id in retrieved else everything
         sql_shapes, flat_sql, q_flat, q_units, idf = _index_blob(text)
 
         shape = normalize_sql(gold_sql)
@@ -2891,11 +2911,9 @@ def _save_registry(registry: dict[str, str] | pathlib.Path | str | None,
     if isinstance(registry, dict):
         registry.update(assignments)
         return
-    path = pathlib.Path(registry)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(assignments, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    from .io_atomic import atomic_write_json
+
+    atomic_write_json(pathlib.Path(registry), assignments, indent=2, sort_keys=True)
 
 
 def split_golds(

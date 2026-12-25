@@ -3,128 +3,45 @@
 """Mining, review, split, rule drafting, schema, profile, and example curation commands."""
 
 import argparse
-import contextlib
 import csv
-import dataclasses
-import datetime as dt
 import json
-import os
 import pathlib
-import shutil
 import sys
-import time
 
 from ..confirm import confirm_paid
-from ..ablate import ablate, climb, pool
-from ..attribute import attribute, count_rule_lines_without_identifier, parse_rules
 from ..backends import CredentialsMissing, estimate_cost_usd, price_table
-from ..backends_db import (DEFAULT_MAX_BYTES, NEEDS_DATASET, dataset_names, datasets_to_read,
-                          demand_sql, is_bigquery, make_executor, parse_db_spec, query_log_sql,
-                          describe_tables, schema_text, write_demand, write_query_log)
-from ..executor import (BIGQUERY_PRICE_AS_OF, BIGQUERY_USD_PER_TIB,
-                       CREDENTIAL_REFUSAL_ADVICE, PLATFORM_REFUSAL_ADVICE,
-                       bigquery_usd, is_read_only, not_found_in, parse_bytes)
+from ..backends_db import (demand_sql, is_bigquery, make_executor, parse_db_spec, query_log_sql,
+                          describe_tables, schema_text, write_query_log)
+from ..executor import (PLATFORM_REFUSAL_ADVICE,
+                       bigquery_usd, is_read_only)
 from ..examples import build_example_bank, save_bank
-from ..gate import gate, summarize, summarize_warnings
-from ..generate import estimate_run, generate_predictions, write_predictions
-from ..harness import (VERDICT_MEANINGS, subset, EvalReport, evaluate, load_report, rows_needing_judge,
-                      save_report)
-from ..leakage import SPLIT_SEED, check_leakage, split_golds
-from .. import identity
+from ..harness import (load_report)
+from ..leakage import split_golds
 from ..mine import MinedQuery, PromptQuestionWriter, mine_candidates
 from ..mine import summarize as summarize_candidates
 from ..mine import write_candidates
 from ..mine import CANDIDATE_COLUMNS, candidate_row
-from ..routing import (RoutingReport, evaluate_routing, evaluate_routing_sets,
-                      normalize_table_name)
 from ..triage import triage
 
-from . import common as _common
-from .common import *  # noqa: F401,F403
 from .common import (
-    _UNSET,
+    DEFAULT_ROW_CAP,
+    spend_line,
     _across,
-    _add_dataset_scope_flags,
-    _add_run_flags,
-    _add_warehouse_flags,
-    _arm_paths,
-    _byte_size,
-    _catalog_store,
-    _check_sheet_budget,
-    _checkpoint_ids,
-    _cli_argv,
-    _conclusion_caveats,
     _cost_before_sql,
-    _emit_json,
     _executor_for,
-    _exit_on_signals,
-    _format_estimate,
-    _format_reconciliation,
-    _format_sql_estimate,
-    _format_sql_time,
-    _golds_ran_at,
-    _holdout_gate,
-    _holdout_rows_for,
-    _ids_from_report_or_csv,
-    _ids_in,
-    _is_saved_report,
-    _load_canary_baseline,
-    _load_catalog,
-    _load_golds,
-    _load_predictions,
-    _load_predictions_with_meta,
     _load_question_rows,
-    _load_questions,
-    _load_routing_predictions,
-    _make_ca_runner,
-    _make_runner,
-    _manifest_of,
-    _mark,
     _metadata_scope,
     _no_spend,
-    _open_gold_cache,
-    _output_tokens_per_call,
     _paid_gate,
     _print_ceiling,
-    _print_judged_note,
     _print_not_found_fix,
     _progress_printer,
-    _push_counts,
-    _push_lock_path,
-    _question_ids_of,
-    _read_context_rules,
     _read_spent,
-    _read_table_list,
-    _reconcile,
-    _record_confirmation,
-    _record_judge_spend,
     _record_sql_spend,
-    _refuse_unheld_ids,
-    _repaint,
     _report_demand,
-    _report_stopped,
-    _require_columns,
     _require_file,
-    _resolve_workers,
     _retry_note,
-    _room_mapping,
-    _routing_mark,
-    _score_for_cli,
-    _scored_against,
     _service_account_line,
-    _short_entry,
-    _spec_for,
-    _split_from_files,
-    _split_ids,
-    _sqls_of_predictions,
-    _stderr_line,
-    _tables_scope,
-    _to_json,
-    _unread_holdout_arm_count,
-    _watching,
-    _workspace_db_spec,
-    _workspace_reserved_ids,
-    _write_provenance,
 )
 
 
@@ -278,11 +195,11 @@ def _cmd_mine(args: argparse.Namespace) -> int:
                   "  --datasets A,B    the datasets to mine, named\n"
                   "  --all-datasets    mine the whole log anyway, deliberately\n\n"
                   "Two free things to read first:\n"
-                  "  uv run python scripts/doc_coverage.py CANDIDATES.csv\n"
+                  "  contextlift doc-coverage --manifest MANIFEST.yaml CANDIDATES.csv\n"
                   "      which datasets already have written documentation. Mine\n"
                   "      those: a gold on an undocumented dataset cannot be moved\n"
                   "      by the writing, so it measures nothing about it.\n"
-                  "  uv run python scripts/estate_shape.py GOLDS.csv\n"
+                  "  contextlift estate-shape GOLDS.csv\n"
                   "      questions per table, and how much of the reserved half a\n"
                   "      rule could reach. Under 2.00 per table or under 50%\n"
                   "      reachable, no context can show through.\n\n"
@@ -1123,9 +1040,8 @@ def _cmd_draft_rules(args: argparse.Namespace) -> int:
     file a person reviews and installs with context-write."""
     # kept by every exit before the call, and replaced once one is made
     args.telemetry = _no_spend()
-    from ..harness import load_report
     from ..rules import OUTPUT_TOKEN_CAP, build_rules_prompt, parse_rules, render_draft
-    from ..triage import BUCKET_MEANINGS, triage
+    from ..triage import BUCKET_MEANINGS
     report = load_report(args.report)
     with open(args.predictions, newline="") as handle:
         predictions = {row["id"]: row for row in csv.DictReader(handle)}
@@ -1442,9 +1358,13 @@ def _cmd_draft_context(args: argparse.Namespace) -> int:
         return 2
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    out_resolved = out.resolve()
     documents = draft_documents(described, style=args.name_style)
     for filename, text in documents.items():
-        (out / filename).write_text(text)
+        target = (out / filename).resolve()
+        if not target.is_relative_to(out_resolved):
+            raise SystemExit(f"refusing to write drafted document outside {out}: {filename!r}")
+        target.write_text(text, encoding="utf-8")
     counts = draft_summary(described, documents)
     print(f"drafted {counts['documents']} documents{_across(n_datasets)} -> {out}   "
           f"({counts['columns']} columns, {counts['described_columns']} with a description; "

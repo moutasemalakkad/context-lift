@@ -8,14 +8,14 @@ import json
 import pathlib
 from typing import Any, Sequence
 
-from context_lift.ablate import ablate, safety_word, verdict_word
+from context_lift.ablate import ablate, safety, verdict_word
 from context_lift.harness import VERDICT_MEANINGS, EvalReport, QuestionResult
 from context_lift.io_atomic import atomic_write_json
-from context_lift.metrics import paired_difference_interval, proportion
+from context_lift.metrics import proportion
 from context_lift.power import smallest_resolvable
 
 BASELINE_SCHEMA_VERSION = "1"
-EXCLUDED_VERDICTS = frozenset({"EMPTY_BOTH", "GOLD_ERROR", "ROW_CAP_HIT"})
+EXCLUDED_VERDICTS = frozenset({"EMPTY_BOTH", "GOLD_EMPTY", "GOLD_ERROR", "ROW_CAP_HIT"})
 
 
 @dataclass
@@ -58,10 +58,11 @@ class PairedSummary:
 
     @property
     def policy_failed(self) -> bool:
-        return (
-            self.max_regressions is not None
-            and len(self.regressions) > self.max_regressions
-        )
+        if self.max_regressions is None:
+            return False
+        if self.n_paired == 0:
+            return True
+        return len(self.regressions) > self.max_regressions
 
 
 def _short_test_name(nodeid: str) -> str:
@@ -185,13 +186,15 @@ def build_paired_summary(
     rep_curr = _to_eval_report(paired_curr)
     ab = ablate(rep_base, rep_curr, pair_common=True)
     word, p_val = verdict_word(ab)
-    safe, _safe_reason = safety_word(len(fixed), len(regressions), None, n_paired)
-    ci_lo, ci_hi = paired_difference_interval(len(regressions), len(fixed), n_paired)
-    res_pp = smallest_resolvable(n_paired)
+    n_def = ab.n_defended or n_paired
+    safe_obj = safety(ab)
+    safe = safe_obj.word
+    ci_lo, ci_hi = ab.lift_interval()
+    res_pp = smallest_resolvable(n_def)
 
     return PairedSummary(
         baseline_path=baseline_path,
-        n_paired=n_paired,
+        n_paired=n_def,
         base_correct=rep_base.execution.k,
         curr_correct=rep_curr.execution.k,
         regressions=regressions,
@@ -217,6 +220,10 @@ def format_paired_summary(summary: PairedSummary) -> list[str]:
             f"  no paired tests matched baseline {summary.baseline_path} "
             "(ensure test names match between runs)"
         )
+        if summary.max_regressions is not None:
+            lines.append(
+                "  policy      : FAIL (0 paired tests matched baseline under --sql-max-regressions)"
+            )
         return lines
 
     # Regressions always print first.

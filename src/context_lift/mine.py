@@ -571,9 +571,9 @@ def is_noise(sql: str, require_analytical: bool = False) -> bool:
     # dbt materialises through `<table>__dbt_tmp` and keeps `<table>__dbt_backup`
     # while a build runs; both exist for minutes and are never a gold. The
     # tool's own convention, so it belongs here with the BI-tool patterns.
-    if re.search(r"__dbt_(tmp|backup)\b", sql or "", re.I):
+    text = _strip_comments_and_mask_strings(sql or "")
+    if re.search(r"__dbt_(tmp|backup)\b", text, re.I):
         return True
-    text = strip_comments(sql or "")
     if _BI_TOOL_NOISE.search(text) or _METADATA.search(text):
         return True
     # a BI tool's filter dropdown: one column, LIKE UPPER('%') matching
@@ -595,14 +595,25 @@ def is_noise(sql: str, require_analytical: bool = False) -> bool:
     return False
 
 
+_IS_DISTINCT_FROM = re.compile(r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b", re.I)
 _FUNC_FROM = re.compile(
     r"\b(?:EXTRACT|TRIM|SUBSTRING|OVERLAY|POSITION)\s*\([^()]*\bFROM\b[^()]*\)",
     re.I,
 )
+_TABLE_IDENT_PAT = r"(?:[`\"][\w.\-]+[`\"]|[\w\-]+)(?:\s*\.\s*(?:[`\"][\w.\-]+[`\"]|[\w\-]+))*"
 _TABLE_REF_AFTER_KW = re.compile(
-    r"\b(?:FROM|JOIN)\s+((?:[`\"][\w.\-]+[`\"]|[\w\-]+)(?:\s*\.\s*(?:[`\"][\w.\-]+[`\"]|[\w\-]+))*)",
+    rf"\b(?:FROM|JOIN)\s+({_TABLE_IDENT_PAT})",
     re.I,
 )
+_COMMA_TABLE_AFTER_ALIAS = re.compile(
+    rf"^(?:\s+(?:AS\s+)?(?:[`\"][\w]+[`\"]|[A-Za-z_]\w*))?\s*,\s*({_TABLE_IDENT_PAT})",
+    re.I,
+)
+_CLAUSE_KW_LOWER = frozenset({
+    "where", "group", "order", "having", "limit", "offset", "union", "intersect",
+    "except", "join", "inner", "left", "right", "full", "cross", "outer", "natural",
+    "on", "using", "qualify", "window", "fetch", "for", "set", "select", "from",
+})
 
 
 def qualified_tables_named(sql: str) -> list[str]:
@@ -610,12 +621,14 @@ def qualified_tables_named(sql: str) -> list[str]:
     without quotes or backticks, first mention first: `project.dataset.table`
     keeps its project.
 
-    CTE aliases defined in WITH clauses and `FROM` inside function calls
-    (`EXTRACT(YEAR FROM order_date)`) are excluded so they are never counted
-    as warehouse tables.
+    CTE aliases defined in WITH clauses, `IS [NOT] DISTINCT FROM`, and `FROM`
+    inside function calls (`EXTRACT(YEAR FROM order_date)`) are excluded so
+    they are never counted as warehouse tables. Also handles comma-separated
+    `FROM a, b` joins.
     """
     cte_names = all_cte_names(sql or "")
     text = _strip_comments_and_mask_strings(sql or "")
+    text = _IS_DISTINCT_FROM.sub(" = ", text)
     # Remove `EXTRACT(part FROM col)` and similar function-local FROM clauses.
     while True:
         cleaned = _FUNC_FROM.sub(" ", text)
@@ -623,16 +636,31 @@ def qualified_tables_named(sql: str) -> list[str]:
             break
         text = cleaned
     found: list[str] = []
+
+    def _add(raw_ident: str) -> None:
+        name = re.sub(r"\s*\.\s*", ".", raw_ident.replace("`", "").replace('"', "")).lower()
+        if not name or name in _CLAUSE_KW_LOWER or ("." not in name and name in cte_names):
+            return
+        if name not in found:
+            found.append(name)
+
     for match in _TABLE_REF_AFTER_KW.finditer(text):
         # Skip table-valued functions like UNNEST(...) or GENERATE_SERIES(...)
         if text[match.end():].lstrip().startswith("("):
             continue
-        raw = match.group(1)
-        name = re.sub(r"\s*\.\s*", ".", raw.replace("`", "").replace('"', "")).lower()
-        if not name or ("." not in name and name in cte_names):
-            continue
-        if name not in found:
-            found.append(name)
+        _add(match.group(1))
+        # Also collect comma-joined tables (`FROM a [AS x], b [AS y]`)
+        pos = match.end()
+        while True:
+            cm = _COMMA_TABLE_AFTER_ALIAS.match(text[pos:])
+            if not cm:
+                break
+            after_cm = pos + cm.end()
+            if text[after_cm:].lstrip().startswith("("):
+                pos = after_cm
+                continue
+            _add(cm.group(1))
+            pos = after_cm
     return found
 
 
@@ -652,20 +680,22 @@ def _duckdb_user_schema_count(target) -> int | None:
         return len({row.get("table_schema") for row in res.rows if row.get("table_schema")})
     raw = str(target or "").strip()
     path = raw.removeprefix("duckdb://")
+    from .executor import DuckDBExecutor
+    ex = None
     try:
-        import duckdb
-    except ImportError:
-        return None
-    con = None
-    try:
-        con = duckdb.connect(path, read_only=(path != ":memory:"))
-        rows = con.execute(_DUCKDB_USER_SCHEMAS_SQL).fetchall()
-        return len({row[0] for row in rows if row and row[0]})
+        ex = DuckDBExecutor(path, timeout_seconds=10.0)
+        res = ex.execute(_DUCKDB_USER_SCHEMAS_SQL)
+        if not res.ok:
+            return None
+        return len({row.get("table_schema") for row in res.rows if row.get("table_schema")})
     except Exception:
         return None
     finally:
-        if con is not None:
-            con.close()
+        if ex is not None:
+            try:
+                ex.close()
+            except Exception:
+                pass
 
 
 def is_single_schema_database(target) -> bool:
@@ -899,13 +929,15 @@ def mine_candidates(
     exemplar_question: dict[str, str] = {}
     shape_accounts: dict[str, set[str]] = {}
 
+    from .gate import _executor_dialect
+    exec_dialect = _executor_dialect(executor) or None
     for item in queries:
         # ran_by carries every account of the shape, joined by ';': the shape
         # goes when ANY of them is excluded, or an eval account that shares a
         # shape with an analyst keeps its own traffic in the key
         if excluded_account(item.ran_by, excluded):
             continue
-        if not is_read_only(item.sql):
+        if not is_read_only(item.sql, dialect=exec_dialect):
             continue
         if is_noise(item.sql, require_analytical):
             continue
@@ -1565,7 +1597,7 @@ def budget_ladder(details: list[str]) -> list[str]:
     ceilings = {d and float(m.group(1)) for d in details
                 for m in [_DRY_RUN_GB.search(d or "")] if m}
     was = min(ceilings) if ceilings else None
-    lines = [f"  what raising --max-bytes would buy"
+    lines = ["  what raising --max-bytes would buy"
              + (f" (it was {was:g} GB)" if was else "") + ":"]
     seen: set[int] = set()
     for share in (0.50, 0.80, 0.95):
@@ -1582,7 +1614,7 @@ def budget_ladder(details: list[str]) -> list[str]:
     # refused queries the 95th percentile IS the outlier, so a rung-based
     # test went quiet exactly when the warning mattered most.
     biggest = figures[-1]
-    if len(figures) > 1 and biggest > 4 * figures[-2]:
+    if len(figures) > 1 and figures[-2] > 0 and biggest > 4 * figures[-2]:
         lines.append(f"    one shape wants {biggest:,.0f} GB on its own, {biggest / figures[-2]:.0f}x "
                      f"the next largest ({figures[-2]:,.0f} GB): a ceiling that includes it is "
                      f"paid for one gold")

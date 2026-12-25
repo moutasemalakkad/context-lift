@@ -342,13 +342,13 @@ def test_every_stage_that_shows_progress_also_starts_a_heartbeat():
         if not src.is_file():
             continue
         lines = src.read_text(encoding="utf-8").splitlines()
-        for number, line in enumerate(lines):
-            if not re.search(r"\bProgress\(", line):
+        for number, src_line in enumerate(lines):
+            if not re.search(r"\bProgress\(", src_line):
                 continue
             # the same block, generously: the construction and its heartbeat
             window = "\n".join(lines[max(0, number - 12):number + 14])
             if "Heartbeat(" not in window:
-                unwatched.append(f"{src.name}:{number + 1} {line.strip()[:70]}")
+                unwatched.append(f"{src.name}:{number + 1} {src_line.strip()[:70]}")
     assert not unwatched, (
         "these stages show progress with no heartbeat, so a hung item would "
         "produce silence:\n  " + "\n  ".join(unwatched))
